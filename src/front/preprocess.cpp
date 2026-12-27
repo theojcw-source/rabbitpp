@@ -2060,7 +2060,7 @@ struct Preprocessor {
                     if (m == c) return true;
                 return false;
             };
-            r = arg == "__load" || arg == "__load_lax"
+            r = arg == "__load" || arg == "__load_lax" || (target_has_neon_ops && arg == "__builtin_shufflevector")
                 || (arg.starts_with("__builtin_") && none_of(lacks, [&](const char* x) { return arg == x; })
                     && none_of(lacks_prefix, [&](const char* x) { return arg.starts_with(x); })
                     && (arg.starts_with("__builtin_ia32_") ? interner().in_base(interner().intern(arg))

@@ -1068,10 +1068,7 @@ Expr* Parser::vec_shuffle(bool fixed, const Vec<Expr*>& a, SrcLoc loc) {
     auto temp = [&](Expr* x, Type*& lanes) {
         i64 k = 0;
         if (!vec_shape(x->ty, lanes, k)) fatal(loc, "invalid vector shuffle operands");
-        if (k != n) {
-            if (fixed) fatal_unsupported(loc, Unsupported::shufflevector_lengths);
-            fatal(loc, "invalid vector shuffle operands");
-        }
+        if (k != n && !fixed) fatal(loc, "invalid vector shuffle operands");
         Type* t = unqual(x->ty);
         Var* v = new_temp(t, loc);
         seq = comma(seq, bin(ExprKind::Assign, t, var_ref(v, loc), x));
@@ -1087,15 +1084,15 @@ Expr* Parser::vec_shuffle(bool fixed, const Vec<Expr*>& a, SrcLoc loc) {
         if (k == n) {
             Vec<i64> idx;
             for (i64 i = 0; i < k; ++i) idx.push_back(const_int(a[usize(i) + 2]));
-            if (std::ranges::all_of(idx, [&](i64 i) { return i < 2 * n; }))
+            if (y->ty->size == x->ty->size && std::ranges::all_of(idx, [&](i64 i) { return i < 2 * n; }))
                 if (Expr* r = vec_shuffle_op(x, y, idx, elem, loc)) return comma(seq, r);
         }
         Var* out = new_temp(rt, loc);
         for (i64 i = 0; i < k; ++i) {
             i64 idx = const_int(a[usize(i) + 2]);
-            if (idx >= 2 * n) fatal(loc, "vector shuffle index out of range");
+            if (idx >= n + i64(y->ty->size / elem->size)) fatal(loc, "vector shuffle index out of range");
             Expr* lane =
-                idx < 0 ? cast(int_lit(0, int_type, loc), elem) : vec_lane(idx < n ? x : y, idx % n, loc);
+                idx < 0 ? cast(int_lit(0, int_type, loc), elem) : idx < n ? vec_lane(x, idx, loc) : vec_lane(y, idx - n, loc);
             seq = comma(seq, assign(vec_lane(out, i, loc), lane));
         }
         return comma(seq, var_ref(out, loc));
@@ -1120,8 +1117,73 @@ Expr* Parser::vec_shuffle(bool fixed, const Vec<Expr*>& a, SrcLoc loc) {
     return comma(seq, var_ref(out, loc));
 }
 
+// A shuffle of constant lanes as dup, ext, zip, uzp, trn or rev64, or as tbl of one or both vectors.
+Expr* Parser::neon_shuffle(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcLoc loc) {
+    i64 s = x->ty->size, es = elem->size, n = s / es, lg = std::countr_zero(u64(es));
+    if ((s != 16 && s != 8) || n < 2 || !runtime_func("__builtin_ftl_n2")) return nullptr;
+    bool ones = true, twos = true;  // every lane from x, from y
+    for (i64 i : idx) ones &= i < n, twos &= i < 0 || i >= n;
+    Var* out = new_temp(x->ty, loc);
+    Expr* seq = nullptr;
+    auto op = [&](i64 enc, Var* d, Var* a, Var* b) {
+        if (s == 8) enc = (enc ^ 0x40000000) | IR::nv_half | IR::nv_half_arg | (b ? IR::nv_half_arg << 1 : 0);
+        Vec<Expr*> args{int_lit(enc, long_type, loc), addr_of(var_ref(d, loc)), addr_of(var_ref(a, loc))};
+        if (b) args.push_back(addr_of(var_ref(b, loc)));
+        seq = comma(seq, rt_call(b ? "__builtin_ftl_n2" : "__builtin_ftl_n1", args, loc));
+    };
+    auto is = [&](auto lane) {
+        for (i64 k = 0; k < n; ++k)
+            if (idx[k] >= 0 && idx[k] != lane(k)) return false;
+        return true;
+    };
+    auto done = [&] { return comma(seq, var_ref(out, loc)); };
+    if (is([](i64 k) { return k; })) return var_ref(x, loc);
+    if (is([&](i64 k) { return n + k; })) return var_ref(y, loc);
+    Var *a = twos ? y : x, *b = ones ? x : y;
+    i64 base = twos ? n : 0, other = ones || twos ? base : n;
+    i64 first = -1;
+    for (i64 i : idx)
+        if (first < 0) first = i;
+    if (s == 16 && is([&](i64) { return first; }))
+        return op(0x4e000400 | (2 * (first % n) + 1) << (16 + lg), out, first < n ? x : y, nullptr), done();
+    struct Form { i64 enc, kind, half; };
+    static constexpr Form forms[] = {{0x4e003800, 0, 0}, {0x4e007800, 0, 1}, {0x4e001800, 1, 0},
+                                     {0x4e005800, 1, 1}, {0x4e002800, 2, 0}, {0x4e006800, 2, 1}};
+    for (const Form& f : forms)
+        if (is([&](i64 k) {
+                i64 l = f.kind == 0 ? k / 2 + f.half * n / 2 : f.kind == 1 ? k % (n / 2) * 2 + f.half : (k & ~i64{1}) + f.half;
+                return l + ((f.kind == 1 ? k >= n / 2 : k & 1) ? other : base);
+            }))
+            return op(f.enc | lg << 22, out, a, b), done();
+    if (es < 8 && is([&](i64 k) { return base + (k ^ (8 / es - 1)); })) return op(0x4e200800 | lg << 22, out, a, nullptr), done();
+    for (i64 m = 1; m < n; ++m) {
+        if (is([&](i64 k) { return k + m < n ? base + k + m : other + k + m - n; }))
+            return op(0x6e000000 | (m * es) << 11, out, a, b), done();
+        if (!ones && !twos && is([&](i64 k) { return k + m < n ? n + k + m : k + m - n; }))
+            return op(0x6e000000 | (m * es) << 11, out, y, x), done();
+    }
+    if (s != 16) return nullptr;
+    auto pick = [&](Var* d, Var* v, i64 from) {
+        Var* g = new_global("__ftl_vperm" + std::to_string(global_serial_++), x->ty);
+        for (i64 k = 0; k < s; ++k) {
+            i64 i = idx[k / es] - from;
+            g->data[usize(k)] = i < 0 || i >= n ? char(-1) : char(i * es + k % es);
+        }
+        g->has_init = true;
+        g->is_const = true;
+        op(0x4e000000, d, v, g);
+    };
+    if (ones || twos) return pick(out, a, base), done();
+    Var* hi = new_temp(x->ty, loc);
+    pick(out, x, 0);
+    pick(hi, y, n);
+    op(0x4ea01c00, out, out, hi);
+    return done();
+}
+
 Expr* Parser::vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcLoc loc) {
     using namespace IR;
+    if constexpr (target_has_neon_ops) return neon_shuffle(x, y, idx, elem, loc);
     i64 s = x->ty->size, es = elem->size, n = s / es;
     u64 isa = vec_isa();
     bool z = (isa & Avx512) && es >= 2 && (s == 64 || (s == 32 && es == 2)), two = false;

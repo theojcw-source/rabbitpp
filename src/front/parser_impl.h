@@ -4354,6 +4354,7 @@ class Parser {
     Expr* vec_sse(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& seq, SrcLoc loc);
     Expr* vec_convert_op(Var* x, Var* out, Type* fl, Type* tl, SrcLoc loc);
     Expr* vec_gvop(const Vec<Expr*>& a, SrcLoc loc);
+    Expr* neon_shuffle(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcLoc loc);
     Expr* vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcLoc loc);
     Expr* partial_order_test(Expr* o, bool ge);
     static bool effect_free(const Expr* e);

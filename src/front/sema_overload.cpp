@@ -753,6 +753,8 @@ Func* Parser::declare_func_impl(u32 name, Type* ty, SrcLoc loc, Vec<Var*>& param
     declare(name, EntryKind::Func, f, 0, loc);
     if (decl_seq_ != seq) f->seq = decl_seq_;
     if (f->runtime) runtime_[interner().name(name)] = f;
+    if constexpr (target_has_neon_ops)  // <arm_neon.h> declares these
+        if (interner().name(name).starts_with("__builtin_ftl_n")) runtime_[interner().name(name)] = f;
     return f;
 }
 
