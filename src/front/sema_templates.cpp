@@ -9304,7 +9304,11 @@ void Parser::parse_lazy(Func* f) {
     u32 sv_decltype = exchange(decltype_depth_, 0);
     bool sv_check = exchange(no_exc_check_, false);
     bool sv_sfinae = exchange(sfinae_, false);
+    // The gates are those of the body that asked for this one, not of this one's own calls.
+    int sv_thr = exchange(thr_gate_, 0), sv_ld = exchange(ld_gate_, 0);
+    Vec<Var*> sv_wr = exchange(wr_gate_, {});
     parse_lazy_body(f);
+    thr_gate_ = sv_thr, ld_gate_ = sv_ld, wr_gate_ = std::move(sv_wr);
     sfinae_ = sv_sfinae;
     decltype_depth_ = sv_decltype;
     no_exc_check_ = sv_check;

@@ -967,7 +967,23 @@ Options parse_args(int argc, char** argv) {
             Ftl::lex_options.objc = true;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
                          "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
-                         "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n";
+                         "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n"
+                         // Apple's numbers: a library built for macOS gives them, and is given them.
+                         "#define EDEADLK 11\n#define EAGAIN 35\n#define EWOULDBLOCK 35\n#define EINPROGRESS 36\n"
+                         "#define EALREADY 37\n#define ENOTSOCK 38\n#define EDESTADDRREQ 39\n#define EMSGSIZE 40\n"
+                         "#define EPROTOTYPE 41\n#define ENOPROTOOPT 42\n#define EPROTONOSUPPORT 43\n"
+                         "#define ESOCKTNOSUPPORT 44\n#define ENOTSUP 45\n#define EOPNOTSUPP 102\n"
+                         "#define EPFNOSUPPORT 46\n#define EAFNOSUPPORT 47\n#define EADDRINUSE 48\n"
+                         "#define EADDRNOTAVAIL 49\n#define ENETDOWN 50\n#define ENETUNREACH 51\n#define ENETRESET 52\n"
+                         "#define ECONNABORTED 53\n#define ECONNRESET 54\n#define ENOBUFS 55\n#define EISCONN 56\n"
+                         "#define ENOTCONN 57\n#define ESHUTDOWN 58\n#define ETIMEDOUT 60\n#define ECONNREFUSED 61\n"
+                         "#define ELOOP 62\n#define ENAMETOOLONG 63\n#define EHOSTDOWN 64\n#define EHOSTUNREACH 65\n"
+                         "#define ENOTEMPTY 66\n#define EDQUOT 69\n#define ESTALE 70\n#define ENOLCK 77\n"
+                         "#define ENOSYS 78\n#define EOVERFLOW 84\n#define ECANCELED 89\n#define EIDRM 90\n"
+                         "#define ENOMSG 91\n#define EILSEQ 92\n#define EBADMSG 94\n#define EMULTIHOP 95\n"
+                         "#define ENODATA 96\n#define ENOLINK 97\n#define ENOSR 98\n#define ENOSTR 99\n"
+                         "#define EPROTO 100\n#define ETIME 101\n#define ENOTRECOVERABLE 104\n#define EOWNERDEAD 105\n"
+                         "#define strerror(e) strerror(__ftl_errno_from_apple(e))\n";
         }
         else if (a == "-include" && i + 1 < argc) {
             String f = argv[++i];

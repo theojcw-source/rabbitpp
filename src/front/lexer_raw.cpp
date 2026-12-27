@@ -1042,6 +1042,7 @@ struct RawLexer {
         StringView names = h == "stddef.h" || h == "cstddef"          ? "offsetof"
             : h == "stdarg.h" || h == "cstdarg"                         ? "va_arg va_start va_end va_copy"
             : h == "assert.h" || h == "cassert"                         ? "assert"
+            : lex_options.objc && (h == "errno.h" || h == "cerrno")     ? ""      // objc_prelude.h defines it
             : h == "errno.h" || h == "cerrno"                           ? "errno"
             : h == "stdio.h" || h == "cstdio"                           ? "stdin stdout stderr"
             : h == "setjmp.h" || h == "csetjmp"                         ? "setjmp"

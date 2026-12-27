@@ -241,6 +241,12 @@ template <class R, class... A, R (*F)(A...), int K> struct __ftl_entry<F, K> {
     }
 };
 
+// ---- errno, in Apple's numbers
+#include <errno.h>
+extern "C" int __ftl_errno_from_apple(int);
+extern "C" int* __ftl_errno_apple(void);
+#define errno (*__ftl_errno_apple())
+
 // ---- classes
 struct __ftl_definition {
     const char* name;

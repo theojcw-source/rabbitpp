@@ -2,6 +2,19 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 static long __ftl_mac_errno(int e) { return (unsigned)e < 108 ? __ftl_mac_errnos[e] : 5; }
+int __ftl_errno_from_apple(int e) { return e > 0 && e < 108 ? __ftl_mac_errnos[e] : e; }
+int __ftl_errno_to_apple(int e) {
+  if (e > 0 && e < 108 && __ftl_mac_errnos[e] == e) return e;
+  for (int a = 1; a < 108; a++)
+    if (__ftl_mac_errnos[a] == e) return a;
+  return e;
+}
+// The program's own errno: what the runtime last set, translated once, or what the program wrote since.
+int* __ftl_errno_apple(void) {
+  static __thread int apple;
+  if (errno != -0x7fffffff) apple = __ftl_errno_to_apple(errno), errno = -0x7fffffff;
+  return &apple;
+}
 long __ftl_mac_ret(long r) { return r != -1 ? r : -__ftl_mac_errno(*__darwin___error()); }
 static unsigned __ftl_mac_bits(const struct __ftl_mac_bit* t, unsigned v, int out) {
   unsigned r = 0;
