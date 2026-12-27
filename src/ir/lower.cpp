@@ -471,7 +471,7 @@ class Lowerer {
             Function* irf = LowerShared::node_of(g).irf;
             irf->undefined = true;
             if (g->runtime && target_host_function(irf->name)) continue;
-            if (mod.host_imports.contains(irf) || mod.host_abis.contains(irf)) continue;
+            if (mod.host_imports.contains(irf) || mod.host_abis.contains(irf) || mod.host_address == irf) continue;
             opts.undefined->push_back({g, u, irf});
         }
         if (opts.debug) {

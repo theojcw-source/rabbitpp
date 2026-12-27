@@ -29,4 +29,7 @@ struct LowerOptions {
 
 [[nodiscard]] Module lower(Program& prog, const LowerOptions& opts);
 
+// Whether the host can call f through its address.
+bool host_callable(const Func* f);
+
 }

@@ -2838,7 +2838,9 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
             fatal("-framework {}: no such framework in {}", f, root);
     add(root + "/usr/lib/libobjc.A.tbd");
     add(root + "/usr/lib/libSystem.B.tbd");
+    for (usize k = 0; k < opt.frameworks.size(); ++k) prog.host_libraries.push_back(libraries[k].install_name);
     for (Ftl::Func* f : prog.funcs) {
+        if (!f->body && interner().name(f->name) == "__ftl_host_address") prog.host_calls_back = true;
         if (f->body || !f->extern_c || f->runtime || prog.host_names.contains(f)) continue;
         const String name(interner().name(f->name));
         for (const auto& l : libraries)
@@ -2846,9 +2848,14 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
                 Array<u32, 3>& names = prog.host_names[f];
                 names[0] = interner().intern(l.install_name) + 1;
                 names[1] = interner().intern(name) + 1;
+                for (const Ftl::Type* t : f->ty->params)
+                    prog.host_calls_back |= t->kind == Ftl::TypeKind::Ptr && t->base->kind == Ftl::TypeKind::Func;
                 break;
             }
     }
+    if (prog.host_calls_back)
+        for (Ftl::Func* f : prog.func_ids)
+            if (Ftl::IR::host_callable(f)) prog.roots.push_back(f);
 }
 #endif
 

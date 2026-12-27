@@ -777,6 +777,9 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Func*> func_ids;  // by number, from 16: what a pointer to each function holds
+    bool host_calls_back = false;
+    Vec<String> host_libraries;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;

@@ -2143,6 +2143,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
 };
 
+void emit_jump(FuncCode& out, Function* g) {
+    out.calls.push_back({u32(out.a.pos()), g});
+    out.a.ins(b(0));
+}
 void emit_call(FuncCode& out, Function* g) {
     if (!g) {
         out.a.ins(brk0());
@@ -2479,7 +2483,8 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
 }
 
 // Calls an imported function that takes or returns structures (Module::HostAbi).
-void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
+// `address`, called with the number of a function in x0, returns its address.
+void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* address) {
     using Abi = Module::HostAbi;
     A64Asm& a = out.a;
     constexpr u32 saved_x = 16, saved_d = 80, saved = 144;
@@ -2490,6 +2495,7 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
         Ty ty;
         i32 reg;      // -1: on the stack
         u32 stack;
+        bool code = false;
     };
     Vec<Move> moves;
     u32 in_x = 0, in_d = 0, in_stack = 0, x = 0, d = 0, stack = 0;
@@ -2508,8 +2514,9 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
     if (abi.ret.kind != Abi::Scalar) input(false);
     for (const Abi::Value& v : abi.args) {
         u32 from = input(v.kind == Abi::Scalar && is_fp(v.ty));
-        if (v.kind == Abi::Scalar) {
+        if (v.kind == Abi::Scalar || v.kind == Abi::Code) {
             place(from, -1, v.ty, max<u32>(v.size, 1));
+            moves.back().code = v.kind == Abi::Code;
         } else if (v.kind == Abi::Memory) {
             place(from, -1, Ty::I64, 8);
         } else {
@@ -2536,6 +2543,22 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
         a.ins(ldst_uimm(size, 1, fp, r, base, off));
         if (m.reg < 0) a.ins(ldst_uimm(size, 0, fp, r, SP, m.stack));
     }
+    // The pointers to functions, last to first: the registers already loaded are saved around the call.
+    if (std::ranges::any_of(abi.args, [](const Abi::Value& v) { return v.kind == Abi::Code; })) {
+        for (const Move& m : moves)
+            if (m.code && m.reg >= 0) {
+                a.ins(mov_reg(1, S0, X0));
+                if (m.reg) a.ins(mov_reg(1, X0, u32(m.reg)));
+                emit_call(out, address);
+                if (m.reg) a.ins(mov_reg(1, u32(m.reg), X0)), a.ins(mov_reg(1, X0, S0));
+            } else if (m.code) {
+                a.ins(mov_reg(1, S0, X0));
+                a.ins(ldst_uimm(3, 1, false, X0, SP, m.stack));
+                emit_call(out, address);
+                a.ins(ldst_uimm(3, 0, false, X0, SP, m.stack));
+                a.ins(mov_reg(1, X0, S0));
+            }
+    }
     if (abi.ret.kind == Abi::Memory) a.ins(ldst_uimm(3, 1, false, X8, FP, saved_x));
     emit_call(out, abi.target);
     if (abi.ret.kind == Abi::Floats || abi.ret.kind == Abi::Words) a.ins(ldst_uimm(3, 1, false, T0, FP, saved_x));
@@ -2550,6 +2573,101 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
             at += 1u << size;
             if (at % 8 && at < abi.ret.size) a.ins(ubfm(1, r, r, 8u << size, 63));
         }
+    a.ins(mov_sp(SP, FP));
+    a.ins(ldstp(true, false, 2, FP, LR, SP, 0));
+    a.ins(add_imm(1, SP, SP, saved));
+    a.ins(ret());
+}
+
+// The address of the function numbered x0: its branch in the table that follows. Anything else is an address already.
+// Changes x0, T0, T1 and the flags only.
+void emit_host_addresses(const Module& m, FuncCode& out, const Vec<Function*>& entries) {
+    A64Asm& a = out.a;
+    constexpr u32 first = 16;
+    a.ins(sub_imm(1, T0, X0, first));
+    a.ins(movz(1, T1, u32(entries.size()) & 0xFFFF));
+    a.ins(movk(1, T1, u32(entries.size()) >> 16, 1));
+    a.ins(cmp_reg(1, T0, T1));
+    a.ins(b_cond(HS, 3 * 4));
+    a.ins(adr(T1, 3 * 4));
+    a.ins(add_reg(1, X0, T1, T0, 0, 2));
+    a.ins(ret());
+    for (Function* f : entries) {
+        if (f) emit_jump(out, f);
+        else a.ins(brk0());
+    }
+}
+
+// Called by the host: hands what it received to a function of FTLC's, structures by address.
+void emit_host_callback(const Module::HostAbi& abi, FuncCode& out) {
+    using Abi = Module::HostAbi;
+    A64Asm& a = out.a;
+    constexpr u32 saved_x = 16, saved_d = 80, saved = 144;
+    struct Copy { u32 from; bool fp; u32 size, to; };        // a register's or the stack's bytes, to SP + to
+    struct Give { bool address; Ty ty; u32 size, from; i32 reg; u32 stack; };
+    Vec<Copy> copies;
+    Vec<Give> gives;
+    u32 x = 0, d = 0, stack = 0, out_x = 0, out_d = 0, out_stack = 0, local = 0;
+    auto take = [&](bool fp, u32 bytes) -> u32 {
+        u32& n = fp ? d : x;
+        if (n < 8) return (fp ? saved_d : saved_x) + 8 * n++;
+        stack = (stack + bytes - 1) / bytes * bytes;
+        stack += bytes;
+        return saved + stack - bytes;
+    };
+    auto give = [&](bool address, Ty ty, u32 size, u32 from) {
+        u32& n = is_fp(ty) ? out_d : out_x;
+        if (n < 8) gives.push_back({address, ty, size, from, i32(n++), 0});
+        else gives.push_back({address, ty, size, from, -1, 8 * out_stack++});
+    };
+    u32 result = 0;
+    if (abi.ret.kind != Abi::Scalar) {
+        give(true, Ty::I64, 8, 0);
+        if (abi.ret.kind != Abi::Memory) local = (abi.ret.size + 15) & ~15u;
+    }
+    for (const Abi::Value& v : abi.args) {
+        if (v.kind == Abi::Scalar) {
+            give(false, v.ty, v.size, take(is_fp(v.ty), max<u32>(v.size, 1)));
+        } else if (v.kind == Abi::Memory) {
+            give(false, Ty::I64, 8, take(false, 8));
+        } else {
+            bool fp = v.kind == Abi::Floats;
+            u32 each = fp ? u32(ty_size(v.ty)) : 8;
+            u32& n = fp ? d : x;
+            if (n + v.count > 8) n = 8;
+            give(true, Ty::I64, 8, local);
+            for (u32 k = 0; k < v.count; ++k) copies.push_back({take(fp, each), fp, each, local + k * each});
+            local += (max(v.size, u32(v.count) * each) + 15) & ~15u;
+        }
+    }
+    const u32 locals = (8 * out_stack + 15) & ~15u, area = locals + local;
+    a.ins(sub_imm(1, SP, SP, saved));
+    a.ins(ldstp(false, false, 2, FP, LR, SP, 0));
+    a.ins(mov_sp(FP, SP));
+    for (u32 k = 0; k < 8; k += 2) {
+        a.ins(ldstp(false, false, 2, k, k + 1, FP, i32(saved_x + 8 * k)));
+        a.ins(ldstp(false, true, 2, k, k + 1, FP, i32(saved_d + 8 * k)));
+    }
+    if (area) a.ins(sub_imm(1, SP, SP, area));
+    for (const Copy& c : copies) {
+        u32 size = c.size == 4 ? 2 : 3;
+        a.ins(ldst_uimm(size, 1, false, T0, FP, c.from));
+        a.ins(ldst_uimm(size, 0, false, T0, SP, locals + c.to));
+    }
+    for (const Give& g : gives) {
+        bool fp = is_fp(g.ty);
+        u32 r = g.reg >= 0 ? u32(g.reg) : fp ? FS0 : T1;
+        if (g.address && g.from == 0 && g.reg == 0 && abi.ret.kind == Abi::Memory) a.ins(mov_reg(1, r, X8));
+        else if (g.address) a.ins(add_imm(1, r, SP, locals + g.from));
+        else a.ins(ldst_uimm(g.size == 8 ? 3 : g.size == 4 ? 2 : g.size == 2 ? 1 : 0, 1, fp, r, FP, g.from));
+        if (g.reg < 0) a.ins(ldst_uimm(3, 0, fp, r, SP, g.stack));
+    }
+    emit_call(out, abi.target);
+    if (abi.ret.kind == Abi::Floats)
+        for (u32 k = 0, n = u32(ty_size(abi.ret.ty)); k < abi.ret.count; ++k)
+            a.ins(ldst_uimm(n == 4 ? 2 : 3, 1, true, k, SP, locals + result + k * n));
+    if (abi.ret.kind == Abi::Words)
+        for (u32 k = 0; k < abi.ret.count; ++k) a.ins(ldst_uimm(3, 1, false, k, SP, locals + result + 8 * k));
     a.ins(mov_sp(SP, FP));
     a.ins(ldstp(true, false, 2, FP, LR, SP, 0));
     a.ins(add_imm(1, SP, SP, saved));
@@ -2680,14 +2798,36 @@ void Executable::write(const char* path) {
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
     }
-    for (auto& [f, abi] : m.host_abis) {
-        FuncCode fc;
-        emit_host_thunk(abi, fc);
+    auto place = [&](FuncCode& fc) {
         while (text.size() % 16) text.push_back(0);
         usize base = text.size();
-        f->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, nullptr);
+        return i64(base);
+    };
+    Function* address = m.host_address;
+    if (!m.host_callbacks.empty()) {
+        if (!address) address = arena().make<Function>(), address->name = "__ftl_host_address";
+        Vec<Function*> entries;
+        for (const Module::HostAbi& abi : m.host_callbacks) {
+            Function* f = nullptr;
+            if (abi.target) {
+                f = arena().make<Function>();
+                f->name = "__ftl_callback." + abi.target->name;
+                FuncCode fc;
+                emit_host_callback(abi, fc);
+                f->text_pos = place(fc);
+            }
+            entries.push_back(f);
+        }
+        FuncCode fc;
+        emit_host_addresses(m, fc, entries);
+        address->text_pos = place(fc);
+    }
+    for (auto& [f, abi] : m.host_abis) {
+        FuncCode fc;
+        emit_host_thunk(abi, fc, address);
+        f->text_pos = place(fc);
     }
     link.code = text.data(), link.code_size = text.size();
     write_executable(path, link, m);

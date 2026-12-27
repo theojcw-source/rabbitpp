@@ -794,7 +794,7 @@ struct Module {
     // How an imported function takes and returns the structures of its C declaration. FTLC passes them by address,
     // the result's first: code generation adds a thunk between the two conventions.
     struct HostAbi {
-        enum Kind : u8 { Scalar, Floats, Words, Memory };
+        enum Kind : u8 { Scalar, Floats, Words, Memory, Code };
         struct Value {
             Kind kind = Scalar;
             Ty ty = Ty::None;
@@ -806,6 +806,11 @@ struct Module {
         Function* target = nullptr;
     };
     UnorderedMap<Function*, HostAbi> host_abis;
+    // Functions the host may call, by number: each gets an entry in a table of branches, so that the address of a
+    // number is computed (__ftl_host_address and pointers to functions given to an imported function).
+    Vec<HostAbi> host_callbacks;
+    Function* host_address = nullptr;
+    Vec<String> host_libraries;  // loaded even if nothing is imported from them
     Vec<Pair<Function*, String>> host_exports;
     i64 fn_ids = 0;
     Vec<i32> const_pool;

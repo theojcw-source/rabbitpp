@@ -6,7 +6,19 @@
 
 namespace Ftl::IR {
 
-static Function* host_wrapper(Function* f) {
+// Whether the host can call f through its address.
+bool host_callable(const Func* f) {
+    auto fits = [](Type* t) {
+        return (t->is_scalar() && t->size <= 8) || (t->kind == TypeKind::Ref && !t->copy_in)
+            || (t->kind == TypeKind::Ref && t->base->is_struct() && trivially_copyable(t->base));
+    };
+    Type* r = f->ty->base;
+    return f->body && !f->runtime && !f->va && !f->ty->variadic && !f->dispatcher && !f->hidden
+        && (r->kind == TypeKind::Void || (r->is_scalar() && r->size <= 8) || (r->is_struct() && trivially_copyable(r)))
+        && std::ranges::all_of(f->ty->params, fits);
+}
+
+static Function* host_wrapper(Function* f, bool extend = true) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;
@@ -14,7 +26,7 @@ static Function* host_wrapper(Function* f) {
     Inst* call = b.make(Op::Call, f->ret_ty);
     call->callee = f;
     for (usize k = 0; k < f->params.size(); ++k) {
-        bool narrow = arch_info.arch == Arch::A64
+        bool narrow = extend && arch_info.arch == Arch::A64
             && f->params[k] == Ty::I32;
         Inst* arg = w->new_inst(Op::Arg, narrow ? w->params[k] = Ty::I64 : f->params[k]);
         arg->imm = i64(k);
@@ -62,7 +74,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                   irf->name, target_os_macos && import ? ", or structures of them" : "");
         if constexpr (target_os_unix) {
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
-            if (any_of(f->ty->params, code))
+            if (!(target_os_macos && import) && any_of(f->ty->params, code))
                 fatal(
                     f->loc,
                     "'{}' is named to the host: a function pointer of FTLC's is no address the host can call: "
@@ -70,14 +82,16 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                     "export_name ({})",
                     irf->name, arch_info.arch == Arch::A64 ? "dlsym" : "GetProcAddress");
             for (int left[2] = {8, 8}; const Type* t : f->ty->params)
-                if (arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
+                if (!(target_os_macos && import) && arch_info.arch == Arch::A64 && --left[t->is_float()] < 0 && t->size < 8)
                     fatal(
                         f->loc, "'{}' is named to the host: a parameter passed on the stack must have 8 bytes",
                         irf->name);
         }
         if (import) {
             Function* target = irf;
-            if (ret_struct || std::ranges::any_of(f->ty->params, by_value)) {
+            auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
+            if (ret_struct || f->ty->params.size() > 8
+                || std::ranges::any_of(f->ty->params, [&](const Type* t) { return by_value(t) || code(t); })) {
                 target = arena().make<Function>();
                 target->name = "__ftl_import." + irf->name;
                 target->undefined = true;
@@ -87,7 +101,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                 for (usize k = ret_struct; k < f->ty->params.size(); ++k) {
                     Type* t = f->ty->params[k];
                     if (by_value(t)) abi.args.push_back(host_value(t->base));
-                    else abi.args.push_back({Module::HostAbi::Scalar, irf->params[k], 1, t->size});
+                    else abi.args.push_back({code(t) ? Module::HostAbi::Code : Module::HostAbi::Scalar, irf->params[k], 1, t->size});
                 }
             }
             mod.host_imports[target] = {names[0] ? text(names[0]) : String("env"),
@@ -98,6 +112,25 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             mod.funcs.push_back(w);
             mod.host_exports.push_back({w, text(names[2])});
         }
+    }
+    if constexpr (target_os_macos) {
+        for (const String& l : prog.host_libraries) mod.host_libraries.push_back(l);
+        for (const Func* f : prog.func_ids) {
+            Module::HostAbi& abi = mod.host_callbacks.emplace_back();
+            Function* irf = prog.host_calls_back && host_callable(f) ? irf_of(f) : nullptr;
+            if (!irf) continue;
+            abi.target = host_wrapper(irf, false);
+            mod.funcs.push_back(abi.target);
+            const bool sret = f->ty->base->is_struct();
+            if (sret) abi.ret = host_value(f->ty->base);
+            for (usize k = sret; k < f->ty->params.size(); ++k) {
+                Type* t = f->ty->params[k];
+                if (t->kind == TypeKind::Ref && t->copy_in) abi.args.push_back(host_value(t->base));
+                else abi.args.push_back({Module::HostAbi::Scalar, irf->params[k], 1, t->size});
+            }
+        }
+        for (Func* f : prog.funcs)
+            if (!f->body && interner().name(f->name) == "__ftl_host_address") mod.host_address = irf_of(f);
     }
 }
 

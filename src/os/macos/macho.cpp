@@ -147,6 +147,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         l = 1;
     };
     Vec<StringView> libraries{target_host_prefixes[0].module};
+    for (const String& l : m.host_libraries)
+        if (!contains(libraries, StringView(l))) libraries.push_back(l);
     Vec<Import> imports;
     UnorderedMap<const Function*, usize> import_index;
     for (const Reloc& r : img.relocs) {
