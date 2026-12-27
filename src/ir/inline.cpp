@@ -1603,7 +1603,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     auto zmm_inst = [](const Inst* i) {
         return i->ty == Ty::V512 || i->mem == Ty::V512
             || (i->op == Op::VMem && i->ops.size() > 1 && !is_vec_ty(i->ops[1]->ty))
-            || (i->op == Op::VOp && x86_vop_is_evex(i->imm));
+            || (target_has_x86_vector_ops && i->op == Op::VOp && x86_vop_is_evex(i->imm));
     };
     auto zmm_code = [&](const Function* g) {
         if (g->avx512_target) return true;

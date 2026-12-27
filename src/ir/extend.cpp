@@ -140,6 +140,7 @@ class ExtFolder {
                 return 0;
             case Op::Copy: return c(0);
             case Op::VOp: {
+                if (!target_has_x86_vector_ops) return F;
                 int lanes = x86_vop_mask_lanes(i->imm);
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
             }

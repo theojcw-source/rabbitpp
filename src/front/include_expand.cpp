@@ -12,6 +12,10 @@
 #include "support/scan.h"
 #include "support/track.h"
 
+namespace Ftl {
+extern const char* const arm_neon_source;
+}
+
 namespace {
 using Ftl::is_ident_char;
 
@@ -86,6 +90,7 @@ String read_source(const char* path) {
 }
 
 StringView read_included_file(const char* path, String& owned) {
+    if (StringView(path) == "<ftlc>/arm_neon.h") return Ftl::arm_neon_source;
     if (int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); fd >= 0) {
         struct stat st;
         bool known = fstat(fd, &st) == 0;
@@ -118,7 +123,10 @@ StringView read_included(const char* path, String& owned) {
     return s;
 }
 
+// <arm_neon.h> is in the compiler: this names it where a path is expected.
+constexpr StringView builtin_neon = "<ftlc>/arm_neon.h";
 String canonical_path(const String& path) {
+    if (path == builtin_neon) return path;
     String s = Ftl::real_path(path.c_str());
     if (s.empty()) {
         Ftl::Track::canon(path, "-");
@@ -129,6 +137,7 @@ String canonical_path(const String& path) {
 }
 
 String file_id(const String& path) {
+    if (path == builtin_neon) return path;
     Ftl::Track::probe(path);
     struct stat st;
     if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return "";
@@ -153,6 +162,7 @@ struct IncludeFiles {
                 if (at) *at = int(k);
                 return path;
             }
+        if (Ftl::arch_info.arch == Ftl::Arch::A64 && n == "arm_neon.h" && from < 0) return String(builtin_neon);
         return "";
     }
     const String& id_of(const String& p) {

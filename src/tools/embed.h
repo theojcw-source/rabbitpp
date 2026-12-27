@@ -221,6 +221,9 @@ inline String runtime_embed(const fs::path& rt, StringView target) {
         text += source;
         text += ")FTLRT\";\n";
     }
+    fs::path neon = rt / "include" / "arm_neon.h";
+    text += "extern const char* const arm_neon_source;\nconst char* const arm_neon_source = R\"FTLRT("
+            + (arch == "a64" ? strip_comments(read(neon)) : String()) + ")FTLRT\";\n";
     text += "extern const unsigned long long lib_source_hash;\nconst unsigned long long lib_source_hash = "
             + std::to_string(hash) + "ULL;\n}\n";
     return text;

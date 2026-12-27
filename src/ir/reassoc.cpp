@@ -35,7 +35,7 @@ bool assoc_op(const Inst* i) {
         case Op::And:
         case Op::Or:
         case Op::Xor: return i->ty == Ty::I32 || i->ty == Ty::I64;
-        case Op::VOp: return i->ops.size() == 2 && assoc_vop(i->imm);
+        case Op::VOp: return target_has_x86_vector_ops && i->ops.size() == 2 && assoc_vop(i->imm);
         default: return false;
     }
 }

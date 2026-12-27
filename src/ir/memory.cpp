@@ -90,7 +90,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
     }
     for (Block* b : f.blocks) {
-        if (!target_has_x86_vector_ops || !any_v128) break;
+        if (!(target_has_x86_vector_ops || target_has_neon_ops) || !any_v128) break;
         const Vec<Inst*>& v = b->insts;
         for (usize k = 0; k < v.size(); ++k) {
             auto zero_at = [&](const Inst* st, i64& off) -> Inst* {
@@ -271,7 +271,10 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             Vec<Inst*> seq;
             Vec<Pair<i64, Inst*>> vals;
             auto sb = IRBuilder(f).collect(b, seq);
-            bool vec = target_has_x86_vector_ops && m->align() >= 16 && m->imm % m->align() == 0;
+            // NEON: only the locals that <arm_neon.h> reads or writes whole; other vectors live lane by lane.
+            auto neon_local = [&](const Inst* a) { return a->op == Op::Alloca && vec_local_kind[a] == 1; };
+            bool vec = (target_has_x86_vector_ops || (target_has_neon_ops && m->align() == 16 && (neon_local(dst) || neon_local(src))))
+                && m->align() >= 16 && m->imm % m->align() == 0;
             Ty vt = m->align() == 64 ? Ty::V512 : m->align() == 32 ? Ty::V256 : Ty::V128;
             bool fl = !vec && m->imm % 4 == 0 && m->imm <= 16
                 && ((dst->op == Op::Alloca && floats[dst->id] == OnlyFloatAccess)
@@ -2179,6 +2182,7 @@ bool vector_lane_accesses(const Module& m, Function& f) {
 }
 
 bool vector_from_lane_loads(Function& f) {
+    if constexpr (!target_has_x86_vector_ops) return false;
     Replacer rep(f);
     bool any = false;
     for (Block* b : f.blocks)

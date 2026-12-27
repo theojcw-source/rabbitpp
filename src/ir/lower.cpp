@@ -2130,9 +2130,59 @@ class Lowerer {
         return m;
     }
 
+    // <arm_neon.h>: n1..n3(enc, d, a..) make *d from vectors in memory, ng(enc, d, a, x) and nd(enc, d, x) take a general
+    // register, ne(enc, d, x) and nh(enc, d, a, x) a floating-point one; nr(enc, a) gives an integer, nf(enc, a) a
+    // floating-point number; nm(0, d, s) and nq(0, d, s) copy 16 and 8 bytes.
+    Inst* neon_builtin(StringView n, Expr* e) {
+        const auto& args = e->cargs();
+        Inst* c = value(args[0]);
+        if (!c->is_const()) fatal(e->loc, "this argument of the intrinsic must be an integer constant");
+        i64 enc = c->imm;
+        char k = n[15];
+        auto load = [&](usize arg, usize at) {
+            Inst* l = emit(Op::Load, enc & nv_half_arg << at ? Ty::F64 : Ty::V128, {value(args[arg])});
+            l->mem = l->ty;
+            return l;
+        };
+        auto make = [&](Ty t, const Vec<Inst*>& ops) {
+            Inst* r = emit(Op::VOp, t, {});
+            r->ops.assign(ops.begin(), ops.end());
+            r->imm = enc;
+            return r;
+        };
+        if (k == 'm' || k == 'q') {
+            Ty t = k == 'm' ? Ty::V128 : Ty::F64;
+            Inst* l = emit(Op::Load, t, {value(args[2])});
+            l->mem = t;
+            Inst* to = value(args[1]);
+            emit(Op::Store, Ty::None, {to, l})->mem = t;
+            return to;
+        }
+        if (k == 'r') return make(Ty::I64, {load(1, 0)});
+        if (k == 'f') {
+            Inst* r = make(enc & nv_f32 ? Ty::F32 : Ty::F64, {load(1, 0)});
+            return enc & nv_f32 ? emit(Op::FExt, Ty::F64, {r}) : r;
+        }
+        Inst* d = value(args[1]);
+        Vec<Inst*> ops;
+        for (usize i = 2; i < args.size(); ++i)
+            if (k == 'e' || (k == 'h' && i == 3)) {
+                Inst* x = value(args[i]);
+                ops.push_back(enc & nv_f32 ? emit(Op::FTrunc, Ty::F32, {x}) : x);
+            } else {
+                ops.push_back((k == 'g' && i == 3) || k == 'd' ? value(args[i]) : load(i, i - 2));
+            }
+        Inst* r = make(enc & nv_half ? Ty::F64 : Ty::V128, ops);
+        Inst* st = emit(Op::Store, Ty::None, {d, r});
+        st->mem = r->ty;
+        return d;
+    }
+
     Inst* vector_builtin(Expr* e) {
-        if (!e->fn->runtime) return nullptr;
         StringView n = interner().name(e->fn->name);
+        if constexpr (arch_info.arch == Arch::A64)
+            if (n.size() == 16 && n.starts_with("__builtin_ftl_n")) return neon_builtin(n, e);
+        if (!e->fn->runtime) return nullptr;
         if (n.size() < 15 || n[0] != '_' || (n[14] != 'v' && n[14] != 'y' && n[14] != 'z')
             || !n.starts_with("__builtin_ftl_"))
             return nullptr;

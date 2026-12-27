@@ -49,6 +49,12 @@ enum class VToIntKind : u8 {MoveMaskB, MoveMaskPs, MoveMaskPd, Low64, Low32, Low
     CvtSd32, CvtSd64, Extract, PTestZ, PTestC, PTestNzc};
 enum class GOpKind : u8 { Crc32, Pdep, Pext, Bzhi, Bextr, Lzcnt };
 constexpr i64 splat_low_zero = 1, splat_low_any = 2;
+// On arm64 a VOp's imm is the instruction itself with registers 0, and these bits. An operand is a V register, or a
+// general one if it is an integer.
+constexpr i64 nv_acc = i64{1} << 32;       // the first operand is also the destination (fmla, ins, bsl)
+constexpr i64 nv_half_arg = i64{1} << 33;  // << k: operand k is 8 bytes
+constexpr i64 nv_half = i64{1} << 37;      // the result is 8 bytes
+constexpr i64 nv_f32 = i64{1} << 38;       // __builtin_ftl_nf gives a float
 [[nodiscard]] inline bool is_vec_ty(Ty t) { return t == Ty::V2F64 || t == Ty::V128 || t == Ty::V256 || t == Ty::V512; }
 [[nodiscard]] inline bool is_ivec_ty(Ty t) { return t >= Ty::V128; }
 

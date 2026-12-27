@@ -1234,8 +1234,10 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_is_x64 && a.starts_with("-march="))
             option_error("'%s': unknown CPU (for example haswell, x86-64-v3, znver4, native)", a.c_str());
         else if (Ftl::arch_info.arch == Ftl::Arch::A64
-                 && (a.starts_with("-march=") || a.starts_with("-mcpu=") || a.ends_with("outline-atomics")))
-            continue;
+                 && (a.starts_with("-march=") || a.starts_with("-mcpu=") || a.ends_with("outline-atomics"))) {
+            // The code is the same, but <arm_neon.h> has instructions that only some CPUs run.
+            if (a.contains("+i8mm") && !o.predefs.contains("MATMUL_INT8")) o.predefs += "#define __ARM_FEATURE_MATMUL_INT8 1\n";
+        }
         else if (a.starts_with("-mprefer-vector-width="))
             o.zmm = a == "-mprefer-vector-width=512";
         else if (a.starts_with("-std=") && std_version(a.substr(5)) < 0)
@@ -1509,6 +1511,7 @@ bool includes_intrinsics(StringView src, const Vec<usize>& offsets) {
 }
 bool has_quoted_include(StringView src, const Vec<usize>& offsets) {
     if (src.find("embed") != StringView::npos || src.find("__has_include") != StringView::npos) return true;
+    if (Ftl::arch_info.arch == Ftl::Arch::A64 && src.contains("arm_neon.h")) return true;
     for (usize i : offsets) {
         usize k = i + 8;
         if (src.substr(k, 5) == "_next") k += 5;

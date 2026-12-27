@@ -1765,6 +1765,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
 
     void inst(Inst* i) {
         if (i == paired_ || post_[i->id]) return;
+        if (i->op == Op::VOp) {
+            if (live(i)) neon(i);
+            return;
+        }
         if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi) {
             if (live(i)) vector(i);
             return;
@@ -1840,12 +1844,31 @@ class FuncGen : public FuncAlloc<FuncGen> {
         }
         fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
     }
+    // An <arm_neon.h> instruction: its encoding, with the registers put in.
+    void neon(Inst* i) {
+        bool acc = i->imm & nv_acc, gpr = !in_v(i->ty);
+        static constexpr u32 scratch[] = {FS1, FS2};
+        u32 d = D(i, gpr ? S0 : FS0), regs[2] = {}, n = 0;
+        for (usize k = acc; k < i->ops.size(); ++k, ++n) {
+            Inst* o = i->ops[k];
+            regs[n] = in_v(o->ty) ? F(o, scratch[n]) : R(o, S0);
+        }
+        u32 to = d;
+        if (acc) {
+            for (u32 k = 0; k < n; ++k)
+                if (in_v(i->ops[k + 1]->ty) && regs[k] == d) to = FS0;
+            if (u32 r = F(i->ops[0], to); r != to) a_.ins(vmov(to, r));
+        }
+        a_.ins(u32(i->imm) | to | regs[0] << 5 | regs[1] << 16);
+        if (to != d) a_.ins(vmov(d, to));
+        done(i, d);
+    }
     void vector(Inst* i) {
         static constexpr VOp3 ops[] = {VOp3::FAdd, VOp3::FSub, VOp3::FMul, VOp3::FDiv};
         bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
         u32 d = D(i, FS0), dbl = !f32;
         Inst* x = i->ops.empty() ? nullptr : i->ops[0];
-        if (i->op == Op::Splat && x->is_const(0)) {
+        if ((i->op == Op::Splat && x->is_const(0)) || i->is_const(0)) {  // a vector constant is an unset local
             a_.ins(vmovi_zero(d));
         } else if (i->op == Op::VConst && ty_size(i->ty) == 16) {
             u64 half[2];
