@@ -579,7 +579,17 @@ struct __ftl_bf16 __ftl_bf16_bits(unsigned long v) {
   r.v = (unsigned short)v;
   return r;
 }
+#if defined(__aarch64__)
+double __builtin_ftl_nf(long e, const void* a);
+void __builtin_ftl_ne(long e, void* d, double x);
+#endif
 float __ftl_f16_to_f32(struct __ftl_f16 a) {
+#if defined(__aarch64__)
+  if (!__builtin_is_constant_evaluated()) {
+    unsigned long bits = a.v;
+    return (float)__builtin_ftl_nf(0x1ee24000L | 1L << 33 | 1L << 38, &bits);  // fcvt s, h
+  }
+#endif
   union { float f; unsigned u; } v;
   v.u = (a.v & 0x7fffu) << 13;
   v.f *= 0x1p112f;
@@ -621,7 +631,6 @@ static unsigned __ftl_f16_step(unsigned v, int up) {
   long __ftl_##T##_to_i64(struct __ftl_##T a) { return (long)__ftl_##T##_to_f32(a); } \
   unsigned long __ftl_##T##_to_u64(struct __ftl_##T a) { return __ftl_f32_to_u64(__ftl_##T##_to_f32(a)); } \
   struct __ftl_##T __ftl_f128_to_##T(struct __ftl_f128 a) { return __ftl_##T##_encode(__ftl_f128_unpack(a)); } \
-  struct __ftl_##T __ftl_##T##_from_f64(double x) { return __ftl_##T##_encode(__ftl_sf_from_f64(x)); } \
   struct __ftl_##T __ftl_##T##_from_i64(long x) { return __ftl_##T##_encode(__ftl_sf_from_i64(x)); } \
   struct __ftl_##T __ftl_##T##_from_u64(unsigned long x) { return __ftl_u128_to_##T(__ftl_sf_pair(0, x), 0); } \
   struct __ftl_##T __ftl_##T##_from_f32(float x) { return __ftl_##T##_from_f64(x); } \
@@ -669,6 +678,17 @@ static unsigned __ftl_f16_step(unsigned v, int up) {
     float x = __ftl_##T##_to_f32(a); \
     return x != x || a.v == (INF | 0x8000) ? a : __ftl_##T##_bits(__ftl_f16_step(a.v, 0)); \
   }
+struct __ftl_f16 __ftl_f16_from_f64(double x) {
+#if defined(__aarch64__)
+  if (!__builtin_is_constant_evaluated()) {
+    unsigned long bits;
+    __builtin_ftl_ne(0x1e63c000L | 1L << 37, &bits, x);  // fcvt h, d
+    return __ftl_f16_bits(bits);
+  }
+#endif
+  return __ftl_f16_encode(__ftl_sf_from_f64(x));
+}
+struct __ftl_bf16 __ftl_bf16_from_f64(double x) { return __ftl_bf16_encode(__ftl_sf_from_f64(x)); }
 __FTL_SF_NARROW(f16, 0x7c00)
 __FTL_SF_NARROW(bf16, 0x7f80)
 
