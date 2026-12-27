@@ -1647,7 +1647,10 @@ struct ObjC {
             usize where = 0;
             for (auto [a, b] : marks)
                 if (a <= l.at) where = b;
-            inserts.push_back({where, std::move(l.code)});
+            Toks code;       // what comes before looks at where the next token is from
+            text(code, ";", where < rest.size() ? rest[where].loc() : common);
+            put(code, l.code);
+            inserts.push_back({where, std::move(code)});
         }
         std::ranges::stable_sort(inserts, {}, [](const auto& p) { return p.first; });
         Toks pre;
