@@ -513,9 +513,20 @@ struct IncludePlan : Ftl::ProgramFiles {
         if (!*closing_rest) return "";
         return g;
     }
+    // The system calls are the library's own, with its structures and its constants: so are their headers.
+    static bool own_posix(StringView name, const String& found) {
+        static const UnorderedSet<StringView> names = {
+            "arpa/inet.h", "ctype.h", "dirent.h", "dlfcn.h", "errno.h", "fcntl.h", "fnmatch.h", "getopt.h", "glob.h", "grp.h", "ifaddrs.h", "inttypes.h",
+            "langinfo.h", "libgen.h", "locale.h", "math.h", "net/if.h", "netdb.h", "netinet/in.h", "netinet/tcp.h", "poll.h", "pthread.h", "pwd.h", "sched.h",
+            "semaphore.h", "setjmp.h", "signal.h", "spawn.h", "stdint.h", "stdio.h", "stdlib.h", "string.h", "strings.h", "sys/file.h", "sys/ioctl.h",
+            "sys/mman.h", "sys/resource.h", "sys/select.h", "sys/socket.h", "sys/stat.h", "sys/statvfs.h", "sys/time.h", "sys/times.h", "sys/types.h",
+            "sys/uio.h", "sys/un.h", "sys/utsname.h", "sys/wait.h", "syslog.h", "termios.h", "time.h", "unistd.h", "utime.h", "wchar.h", "wctype.h"};
+        return Ftl::lex_options.objc && names.contains(name) && found.find("/usr/include/") != String::npos && Ftl::builtin_header(name, true, true);
+    }
     static String find_in(void* self, u32 f, StringView name, bool angle) {
         auto* p = static_cast<IncludePlan*>(self);
-        return p->search(f).resolve_include(name, angle, p->dir(f));
+        String found = p->search(f).resolve_include(name, angle, p->dir(f));
+        return own_posix(name, found) ? String() : found;
     }
     Pair<u32, bool> file_of(const String& found, int dir_at, u32 s = 0, bool in_system = false) {
         auto [it, fresh] = ids.try_emplace(key(found, s), u32(paths.size()));
@@ -532,6 +543,7 @@ struct IncludePlan : Ftl::ProgramFiles {
     }
     i32 target_of(u32 f, StringView name, bool angle, bool next, bool closed, int* dir_at, String* found) {
         *found = !closed || name.empty() ? String() : search(f).resolve_include(name, angle, dir(f), next_from(f, next), dir_at);
+        if (own_posix(name, *found)) found->clear();
         if (!found->empty()) return 0;
         if (name.empty() && !angle && closed) return EmptyName;
         if (Ftl::builtin_header(name, search_cxx[search_of[f]], angle)) return Builtin;

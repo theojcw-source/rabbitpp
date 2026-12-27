@@ -202,7 +202,7 @@ struct ObjC {
         SrcLoc loc = t[i].loc();
         if (i < typedef_end) return 0;
         Tok before = t[i - 1].kind;
-        if (before == Tok::Dot || before == Tok::Arrow || before == Tok::ColonColon) return 0;
+        if (before == Tok::Dot || (before == Tok::Arrow && t[i - 2].kind != Tok::RParen) || before == Tok::ColonColon) return 0;
         bool alias = object_typedefs.contains(t[i].sym), any = is(i, "id");
         if (!alias && !object_name(t[i])) return 0;
         if (any) {      // or a variable of that name
@@ -725,7 +725,8 @@ struct ObjC {
                 text(out, String(n) + "::" + m + "(__ftl_class(\"" + String(n) + "\"))", loc);
                 return i + 3;
             }
-            if ((n == "id" || n == "Class" || classes.contains(String(n))) && t[i + 1].kind == Tok::Lt) {
+            if ((n == "id" || n == "Class" || classes.contains(String(n))) && t[i + 1].kind == Tok::Lt
+                && (n != "id" || (t[i + 2].kind == Tok::Ident && classes.contains("<" + String(name(t[i + 2])) + ">")))) {
                 usize e = angle(i + 1);
                 put(out, type(i, e + 1));
                 return e + 1;
