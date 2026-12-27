@@ -1,0 +1,6 @@
+#!/bin/zsh
+# rabbit++ [options] files: C, C++, Objective-C and Objective-C++ against the macOS SDK. -fobjc-arc for ARC.
+D=${0:A:h}; S=$(xcrun --show-sdk-path)
+o=(-isystem $D/mac/include -idirafter $S/usr/include)
+for a in "$@"; do case $a in *.m|*.mm) o+=(-fobjc -w -framework Foundation -framework AppKit -framework CoreGraphics -framework CoreFoundation -include $D/src/front/objc_prelude.h); break;; esac; done
+exec $D/build/rabbitpp $o "$@"

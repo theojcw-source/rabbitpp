@@ -1,0 +1,1 @@
+struct Apres { int w; };

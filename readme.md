@@ -1,32 +1,74 @@
-# FTLC
+# Rabbit++
 
-FTLC is a fast C23 and C++23 compiler with its own runtime and library.
+Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.4.28, the C23 and C++23 compiler of
+Rysana, Inc. It adds Objective-C and Objective-C++, Apple's frameworks and Arm's NEON instructions, so that it can
+build Mac applications on Apple silicon. It is not made or endorsed by Rysana.
 
-- Tested against GCC and Clang on tens of millions of programs and real-world projects.
-- Zero dependencies; static executables for x86-64 Linux (best support), arm64 Linux, macOS,
-  Windows and WebAssembly (WASI).
-- Optimizes by default and compiles on all cores, direct to machine code.
-- Clear diagnostics with auto-fixes, built-in lints, and JSON form for tools.
-- Make it your own: [plugins](docs/plugins.md) fuse into the compiler and run at native speed.
-  They can read files, check types, generate code, and add syntax and errors of their own.
+It was written with an AI coding agent (Claude Code) and tested by comparing its programs with those of Apple's clang.
 
-## Install
+**Status: experimental.** It builds one real application whole (846 files of C, C++ and Objective-C++, with whisper.cpp,
+OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Apple M5 with macOS 26.
+
+## What it adds
+
+- Objective-C and Objective-C++: classes, protocols, properties, literals, blocks, `@try`, ARC (`-fobjc-arc`).
+- Linking with the frameworks of the macOS SDK.
+- `<arm_neon.h>`: 2,812 of the 2,907 functions of clang's header that take or give a vector.
+- `__fp16`, `ms_struct`, `transparent_union`, and Apple's layout of unnamed bit-fields.
+- Fixes for defects of FTLC 0.4.28: see [the list](docs/upstream-bugs.md).
+
+## Build and use
+
+You need an installed `ftlc` and Apple's command line tools.
 
 ```sh
-curl -fsSL https://ftlc.sh | bash
+./build-mac.sh                  # gives build/rabbitpp
+./rabbit++ -O2 hello.mm -o hello
+tests/run-mac.sh                # compares with clang
 ```
 
-This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linux, macOS on Apple silicon and x86-64 Windows. On other machines, [build from source](docs/build.md).
+## Test results
 
-## More
+On arm64 macOS, at `-O2`, over the tests that Apple's clang passes. Tests of features that are out of scope (modules,
+contracts, OpenMP, x86 options) were left out before counting.
 
-- Docs: [start here](docs/start-here.md)
-- News: [rysana.com/ftlc/news](https://rysana.com/ftlc/news)
-- Issues: [rysana.com/ftlc/issues](https://rysana.com/ftlc/issues)
+| Suite | FTLC 0.4.28 | Rabbit++ |
+|---|---|---|
+| GCC, C (`gcc.c-torture/execute`) | 1,489 of 1,564 (95.2%) | 1,558 of 1,564 (99.6%) |
+| GCC, C++ (`g++.dg`, tests that run) | 1,285 of 1,335 (96.3%) | 1,293 of 1,335 (96.9%) |
+| LLVM test suite, single source | 206 of 220 (93.6%) | 214 of 220 (97.3%) |
+
+No test that FTLC passes fails with Rabbit++ in these suites.
+
+On clang's own `-verify` tests, which check what a compiler accepts and refuses, there is almost no difference from FTLC:
+Rabbit++ accepts 433 of 502 valid files and refuses 1,002 of 1,336 invalid ones. **It lets through wrong code that clang
+refuses.**
+
+NEON: 6,376 comparisons with clang, all identical at `-O1` and `-O2`. Twenty of them are for instructions that the M5
+does not have; only their encodings were compared.
+
+## Speed of the programs
+
+Not faster than clang overall. In the application above, export and transcription take the same time, and rendering
+motion graphics on the processor takes about 27% longer. On twelve small kernels of ggml and OpenColorIO, Rabbit++ is
+faster on three, about even on one and slower on eight, up to 1.8 times.
+
+The automatic grouping of scalar operations into vectors (SLP) works for x86 only.
+
+## Known limits
+
+- Destructors between a `@throw` and its `@try` do not run.
+- No inline assembly for arm64, but for a few reads of system registers. ggml's assembly kernels need their fallback.
+- 95 NEON functions are missing, mostly scalar `_lane` forms, some `f16` reductions and `vsm3ss1q`. There is no
+  `bfloat16`. `float16x4_t` and `float16x8_t` are aliases of vectors of `unsigned short`, and polynomial vectors of
+  unsigned ones, so overloads cannot tell them apart.
+- No `goto` out of a statement expression, no `pthread_cancel`, no `<unwind.h>`, no `scalar_storage_order`.
+- The headers of `mac/include` stand in for some of Apple's (`sys/sysctl.h`, `sys/mount.h`, `simd`) and hold only what was needed.
+- `abort()` does not write out what `stdout` still holds, as Apple's does.
+- Objective-C is for arm64 macOS only. The Linux, Windows and WebAssembly compilers still build, and compile two small
+  programs; the full suites were not run on them.
 
 ## License
 
-MIT, with a runtime exception: programs you compile with FTLC are yours. A few math routines are from LLVM and
-Arm, under Apache 2.0 with LLVM exceptions ([LICENSE](LICENSE)).
-
-FTLC and its logo are trademarks of Rysana, Inc.; please give a modified version a different name.
+MIT with FTLC's runtime exception, like FTLC: see [LICENSE](LICENSE). FTLC and its logo are trademarks of Rysana, Inc.
+FTLC's own readme is [here](docs/ftlc-readme.md).
