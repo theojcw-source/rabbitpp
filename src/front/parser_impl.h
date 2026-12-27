@@ -1594,6 +1594,11 @@ class Parser {
         Func* fn = nullptr;
         Var* self = nullptr;
         bool default_ref = false, default_val = false;
+        bool block = false;             // an Objective-C block: it keeps a C++ reference as one
+        static bool keeps_ref(const Var* v) {
+            const Type* t = v->sb_decl_ty ? v->sb_decl_ty : v->cap_ref ? nullptr : v->ty;
+            return t && t->kind == TypeKind::Ref && !t->copy_in;
+        }
         bool star_this = false;
         bool coro_body = false;
         Vec<Pair<Var*, bool>> explicit_caps;

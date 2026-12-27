@@ -658,7 +658,7 @@ struct ObjC {
             for (usize j = i + 2; j < e; ++j) {
                 if (opens(t[j].kind)) j = close(j);
                 if (t[j].kind == Tok::Semi) break;
-                if (!is(j, "in") && !(t[j].kind == Tok::Colon && is(j + 1, "@"))) continue;
+                if (!(is(j, "in") && t[j + 1].kind != Tok::Assign && t[j + 1].kind != Tok::Colon && t[j + 1].kind != Tok::LBrace) && !(t[j].kind == Tok::Colon && is(j + 1, "@"))) continue;
                 out.push_back(k), out.push_back(t[i + 1]);
                 code(i + 2, j, out, s);
                 text(out, ": __ftl_each(", loc);
@@ -853,7 +853,9 @@ struct ObjC {
         if (lex_options.arc && !s.cls_method && !s.cls.empty())
             for (const Token& x : out) self |= x.kind == Tok::Ident && name(x) == "self";
         std::swap(whole, out);
+        usize eq = out.size() + 3;
         text(out, self ? "__ftl_block([=,self=__ftl_hold(self)]" : "__ftl_block([=]", loc);
+        if (out[eq].kind == Tok::Assign) out[eq].suffix |= SufBlock;
         put(out, whole);
         (void)at;
         return e + 1;
@@ -1450,6 +1452,14 @@ struct ObjC {
                 host_data.emplace(t[last].sym, j), host_declares.insert(last); }
             else i = j - 1;
         }
+        // A name the program declares for itself: `double pi = …`.
+        if (!host_data.empty())
+            for (usize i = own_at + 1; i + 1 < t.size(); ++i) {
+                if (t[i].kind != Tok::Ident || !host_data.contains(t[i].sym) || in_system(t[i].loc().line)) continue;
+                Tok a = t[i - 1].kind, z = t[i + 1].kind;
+                bool typed = (a == Tok::Ident && name(t[i - 1]) != "in") || a == Tok::KwDouble || a == Tok::KwFloat || a == Tok::KwInt || a == Tok::KwLong || a == Tok::KwBool || a == Tok::KwAuto || a == Tok::KwChar;
+                if (typed && (z == Tok::Assign || z == Tok::Semi || z == Tok::LBrace || z == Tok::Comma || z == Tok::RParen || z == Tok::Colon)) host_data.erase(t[i].sym);
+            }
     }
 
     bool in_system(u32 line) {
@@ -1465,6 +1475,8 @@ struct ObjC {
         for (usize i = from; i < t.size() && !any; ++i) any = is(i, "@");
         if (!any) return;
         collect();
+        for (usize i = from; i + 1 < t.size() && !own_at; ++i)
+            if (is(i, "__ftl_prelude_end")) own_at = i;
         find_host_data();
         if (lex_options.arc) find_object_typedefs();
         for (const char* n : {"objectAtIndexedSubscript:", "objectForKeyedSubscript:", "setObject:atIndexedSubscript:", "setObject:forKeyedSubscript:"})

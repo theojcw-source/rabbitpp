@@ -114,7 +114,7 @@ Expr* Parser::captured_ref(Var* v, usize level, SrcLoc loc) {
     for (auto& c : L->caps)
         if (c.var == v) cap = &c;
     if (!cap) {
-        bool by_ref = L->default_ref;
+        bool by_ref = L->default_ref || (L->block && LambdaCtx::keeps_ref(v));
         for (auto& [ev, r] : L->explicit_caps)
             if (ev == v) by_ref = r;
         bool is_this = v->name == S_this || v == this_var_;
@@ -263,6 +263,7 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     Vec<bool> init_refs;
     Vec<usize> init_at;
     while (!accept(Tok::RBrack)) {
+        if (is(Tok::Assign) && peek().suffix & SufBlock) L->block = true;
         if (accept(Tok::Assign)) {
             L->default_ref = false;
             L->default_val = true;
@@ -775,7 +776,7 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
             if (!e || e->kind != EntryKind::Var || e->p != v) continue;
             if (captured(v) || constexpr_image_of_.contains(v)) continue;
             if (v == this_var_ && v->name != S_this) g->renames.push_back({v, S_this});
-            caps.push_back({v, L->default_ref && v != this_var_ && v->name != S_this});
+            caps.push_back({v, (L->default_ref || (L->block && LambdaCtx::keeps_ref(v))) && v != this_var_ && v->name != S_this});
         }
         bool in_lambda = !lambdas_.empty() && fn_ == lambdas_.back()->fn;
         for (u32 d = max<u32>(floor_, 1); d <= depth(); ++d)
@@ -789,7 +790,7 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
                 if (in_lambda && !can_capture(v, lambdas_.size() - 1)) continue;
                 if (v->bf && L->default_ref)
                     fatal(loc, "cannot bind bit-field '{}' to a reference", String(interner().name(sym)));
-                if (!captured(v)) caps.push_back({v, L->default_ref && v->name != S_this});
+                if (!captured(v)) caps.push_back({v, (L->default_ref || (L->block && LambdaCtx::keeps_ref(v))) && v->name != S_this});
             }
     }
     for (auto& [sym, tv] : init_vars)
