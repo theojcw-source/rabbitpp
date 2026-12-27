@@ -205,6 +205,13 @@ struct ObjC {
         if (before == Tok::Dot || before == Tok::Arrow || before == Tok::ColonColon) return 0;
         bool alias = object_typedefs.contains(t[i].sym), any = is(i, "id");
         if (!alias && !object_name(t[i])) return 0;
+        if (any) {      // or a variable of that name
+            Tok n = t[i + 1].kind;
+            bool in_list = before == Tok::Lt || before == Tok::Comma, params = before == Tok::LParen && (t[i - 2].kind == Tok::Caret || t[i - 2].kind == Tok::RBrack || t[i - 2].kind == Tok::KwVoid);
+            if (n == Tok::Lt ? !(t[i + 2].kind == Tok::Ident && classes.contains("<" + String(name(t[i + 2])) + ">"))
+                             : n != Tok::Ident && !(in_list && n == Tok::Gt) && !(params && (n == Tok::RParen || n == Tok::Comma)))
+                return 0;
+        }
         usize e = i + 1;
         if (!alias && t[e].kind == Tok::Lt) e = angle(e) + 1;
         usize base = e;
@@ -285,7 +292,10 @@ struct ObjC {
                 if (t[e].kind == Tok::Ident && !object && !last) object = object_name(t[e]) && !is(e, "id");
                 if (t[e].kind == Tok::Ident) last = e;
             }
-            if (last && (block || (object && stars == 1))) object_typedefs.insert(t[last].sym);
+            if (last && t[last].kind == Tok::Ident && !classes.contains(String(name(t[last]))) && (block || (object && stars == 1))) {
+                object_typedefs.insert(t[last].sym);
+                if (std::getenv("FTL_OBJC_DATA")) std::fprintf(stderr, "typedef %s\n", String(name(t[last])).c_str());
+            }
             i = e;
         }
     }

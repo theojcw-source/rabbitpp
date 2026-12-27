@@ -357,7 +357,7 @@ template <class... T> NSDictionary* __ftl_dictionary(T... x) {
     for (unsigned long k = 0; k < n; ++k) keys[k] = v[2 * k], values[k] = v[2 * k + 1];
     return (NSDictionary*)__ftl_msgsend<id, id*, id*, unsigned long>((void*)__ftl_class("NSDictionary"), sel_registerName("dictionaryWithObjects:forKeys:count:"), values, keys, n);
 }
-template <class T> auto __ftl_number(T x) {
+template <class T> std::conditional_t<std::is_same_v<T, const char*> || std::is_same_v<T, char*>, NSString, NSNumber>* __ftl_number(T x) {
     void* c = (void*)__ftl_class("NSNumber");
     if constexpr (std::is_same_v<T, const char*> || std::is_same_v<T, char*>)
         return (NSString*)__ftl_msgsend<id, const char*>((void*)__ftl_class("NSString"), sel_registerName("stringWithUTF8String:"), x);
