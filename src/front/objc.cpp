@@ -1249,7 +1249,7 @@ struct ObjC {
         if (!m.variadic && later_types(m)) {
             // Its types come after the structure: what sends it is a template, defined where the method is.
             String n = "__ftl_late_" + std::to_string(++unique), given = stat ? "(void*)c__" : "(void*)this";
-            text(fwd, "template<class> struct " + n + ";", loc);
+            text(fwd, "template<class> struct " + n + ";", common);
             text(out, "template<class... A__> " + String(stat ? "static " : "") + "decltype(auto) " + (kind == 'm' ? "m_" : kind == 'c' ? "c_" : kind == 's' ? "s_" : "cs_") + m.as + "("
                           + (stat ? "Class c__," : "") + (sup ? "Class u__," : "") + "A__&&... a__)" + (stat ? "" : "const") + "{return " + n + "<__ftl_first<A__...>>::go(" + given
                           + (sup ? ",u__" : "") + ",static_cast<A__&&>(a__)...);}", loc);
@@ -1292,6 +1292,7 @@ struct ObjC {
     Vec<Late> late_defs;
     UnorderedMap<u32, usize> first_at;       // where each name first appears
     usize own_at = 0;
+    SrcLoc common;                           // in the header every file reads: what is generated there is seen by all
     bool later_types(const Method& m) const {
         auto any = [&](const Toks& ty) {
             for (const Token& k : ty)
@@ -1456,6 +1457,7 @@ struct ObjC {
         while (own + 1 < t.size() && !is(own, "__ftl_prelude_end")) ++own;
         if (own + 1 == t.size()) own = from;
         own_at = own;
+        common = own > from ? t[own].loc() : t[first].loc();
         usize system_end = own;
         for (usize i = t.size() - 1; i > own; --i)
             if (in_system(t[i].loc().line)) {
@@ -1538,6 +1540,7 @@ struct ObjC {
         struct Later {
             usize at;
             String cls;
+            SrcLoc loc;
         };
         Vec<Later> later;
         Vec<Pair<usize, usize>> marks;           // token -> place in rest
@@ -1554,7 +1557,7 @@ struct ObjC {
                         Scope none;
                         ivars(out, h.cls, field_tokens(h.ivars + 1, close(h.ivars), none), field_names(h.ivars + 1, close(h.ivars)), loc, c.defined);
                     }
-                    if (!h.category && i >= first) later.push_back({out.size(), h.cls});
+                    if (!h.category && i >= first) later.push_back({out.size(), h.cls, loc});
                     Class none;
                     Vec<Pair<usize, usize>> others;
                     i = members(h.body, none, nullptr, &others);
@@ -1567,7 +1570,7 @@ struct ObjC {
                             if (t[i].kind == Tok::Ident) text(out, "struct __P_" + String(name(t[i])) + ";", loc);
                     } else {
                         text(out, "struct __P_" + String(name(t[i + 2])) + ";", loc);
-                        if (i >= first) later.push_back({out.size(), "<" + String(name(t[i + 2])) + ">"});
+                        if (i >= first) later.push_back({out.size(), "<" + String(name(t[i + 2])) + ">", loc});
                         if (t[i + 3].kind == Tok::Lt) i = angle(i + 3) - 2;
                         Class none;
                         Vec<Pair<usize, usize>> others;
@@ -1593,13 +1596,13 @@ struct ObjC {
         for (auto [a, b] : waiting) section(a, b, rest);
         section(first, t.size() - 1, rest);
         // The structures, now that every message is known.
-        SrcLoc loc = t[first].loc();
+        SrcLoc loc = common;
         Toks defs, late;
         for (const Later& l : later) classes[l.cls].emitted = true;
         // The names that only the program's own files have.
         own_at = own;
         for (usize i = from; i < t.size(); ++i)
-            if (t[i].kind == Tok::Ident && (i <= own || in_system(t[i].loc().line))) first_at.try_emplace(t[i].sym, 0);
+            if (t[i].kind == Tok::Ident && (i <= own || (i < first && in_system(t[i].loc().line)))) first_at.try_emplace(t[i].sym, 0);
         for (usize i = own + 1; i < t.size(); ++i)
             if (t[i].kind == Tok::Ident) first_at.try_emplace(t[i].sym, i);
         Vec<Pair<usize, Toks>> inserts;
@@ -1608,7 +1611,7 @@ struct ObjC {
         for (const Later& l : later) {
             classes[l.cls].emitted = false;
             Toks code;
-            structure(code, l.cls, loc);
+            structure(code, l.cls, l.loc);
             inserts.push_back({l.at, std::move(code)});
         }
         for (Late& l : late_defs) {
