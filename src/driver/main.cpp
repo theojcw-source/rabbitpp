@@ -22,6 +22,9 @@
 #include "support/track.h"
 #include "ir/passes.h"
 #include "version.h"
+#if defined(FTL_OS_MACOS)
+#include "os/macos/tbd.h"
+#endif
 
 extern char** environ;
 
@@ -226,6 +229,8 @@ struct Options {
     Vec<const char*> inputs;
     Vec<String> lib_dirs;
     Vec<String> exports;
+    Vec<String> frameworks;
+    String sysroot;
     Vec<Pair<usize, String>> libs;
     String dep_file, dep_target;
     String output = Ftl::target_os_windows ? "a.exe" : "a.out";
@@ -836,7 +841,7 @@ bool takes_value(StringView a) {
         || a == "-isystem" || a == "-iquote" || a == "-idirafter" || a == "-D" || a == "-U" || a == "-include"
         || a == "--color" || a == "--colour" || a == "-Xlinker" || a == "-Xassembler" || a == "--param"
         || a == "--pgo-train" || a == "--embed-directory"
-        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot"));
+        || (Ftl::target_os_macos && (a == "-arch" || a == "-isysroot" || a == "-framework"));
 }
 
 int asm_extension(StringView path) {
@@ -939,7 +944,7 @@ Options parse_args(int argc, char** argv) {
         else if (Ftl::target_os_macos && a == "-arch" && i + 1 < argc) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
-        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) ++i;
+        } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) o.sysroot = argv[++i];
         else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
             if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
@@ -983,6 +988,14 @@ Options parse_args(int argc, char** argv) {
         else if (!Ftl::target_os_unix && wasm_feature_option(a)) continue;
         else if ((a == "-Xlinker" || a == "-Xassembler") && i + 1 < argc) ++i;
         else if (a == "-nostdinc" || a == "-nostdinc++" || a == "-save-temps") continue;
+        else if (Ftl::target_os_macos && a == "-framework" && i + 1 < argc) {
+            if (o.frameworks.empty())
+                o.predefs += "#define __LITTLE_ENDIAN__ 1\n#define __arm64__ 1\n#define __arm64 1\n#define __MACH__ 1\n"
+                             "#define __APPLE_CC__ 6000\n#define __DYNAMIC__ 1\n"
+                             "#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 140000\n"
+                             "#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 140000\n";
+            o.frameworks.push_back(argv[++i]);
+        }
         else if ((a.starts_with("-l") || a.starts_with("-L")) && (a.size() > 2 || i + 1 < argc)) {
             String v = a.size() > 2 ? a.substr(2) : String(argv[++i]);
             if (a[1] == 'L') o.lib_dirs.push_back(std::move(v));
@@ -2809,6 +2822,36 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
                    args[0].c_str() + link_want_flag.size(), std::strerror(errno));
 }
 
+#if defined(FTL_OS_MACOS)
+// Binds each function that is declared extern "C" and defined nowhere to the library of the SDK that exports it.
+void import_frameworks(Ftl::Program& prog, const Options& opt) {
+    using Ftl::fatal, Ftl::interner;
+    const String root = opt.sysroot.empty() ? "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" : opt.sysroot;
+    Vec<Ftl::MacOS::TextLibrary> libraries;
+    auto add = [&](const String& path) {
+        if (access(path.c_str(), R_OK)) return false;
+        libraries.push_back(Ftl::MacOS::parse_tbd(read_file(path.c_str())));
+        return true;
+    };
+    for (const String& f : opt.frameworks)
+        if (!add(root + "/System/Library/Frameworks/" + f + ".framework/" + f + ".tbd"))
+            fatal("-framework {}: no such framework in {}", f, root);
+    add(root + "/usr/lib/libobjc.A.tbd");
+    add(root + "/usr/lib/libSystem.B.tbd");
+    for (Ftl::Func* f : prog.funcs) {
+        if (f->body || !f->extern_c || f->runtime || prog.host_names.contains(f)) continue;
+        const String name(interner().name(f->name));
+        for (const auto& l : libraries)
+            if (l.symbols.contains(name)) {
+                Array<u32, 3>& names = prog.host_names[f];
+                names[0] = interner().intern(l.install_name) + 1;
+                names[1] = interner().intern(name) + 1;
+                break;
+            }
+    }
+}
+#endif
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3197,6 +3240,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
             prog.host_names[*it][2] = interner().intern(name) + 1;
             if (!contains(prog.roots, *it)) prog.roots.push_back(*it);
         }
+#if defined(FTL_OS_MACOS)
+    if (!opt.frameworks.empty()) import_frameworks(prog, opt);
+#endif
     if (!prog.main && !opt.assembly && !opt.reactor) fatal("undefined reference to 'main'");
     if (!prog.main)
         for (Func* f : prog.funcs)
