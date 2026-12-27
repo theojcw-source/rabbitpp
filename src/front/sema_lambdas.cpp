@@ -52,9 +52,6 @@ void Parser::outer_auto_use(Var* v, SrcLoc loc) {
 }
 
 Expr* Parser::use_var(Var* v, SrcLoc loc) {
-    if (!asm_end_labels_.empty() && contains(asm_end_labels_, v))
-        fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by FTLC yet",
-              String(interner().name(v->name)));
     if (v->tls_dyn || v->tls_undef) {
         Func* lazy = tls_lazy_func(loc);
         Expr* first = bin(ExprKind::Eq, int_type, var_ref(tls_flag_, loc), int_lit(0, int_type, loc));

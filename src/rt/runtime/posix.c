@@ -539,6 +539,10 @@ typedef unsigned char u_int8_t;
 typedef unsigned short u_int16_t;
 typedef unsigned int u_int32_t;
 typedef unsigned long u_int64_t;
+#if defined(__APPLE__)
+typedef unsigned int fixpt_t;
+typedef int segsz_t;
+#endif
 typedef long quad_t;
 typedef unsigned long u_quad_t;
 typedef long register_t;
@@ -1233,7 +1237,7 @@ int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t* fa, int fd, con
 }
 int posix_spawnattr_init(posix_spawnattr_t* at) { memset(at, 0, sizeof *at); return 0; }
 int posix_spawnattr_destroy(posix_spawnattr_t* at) { return 0; }
-int posix_spawnattr_setflags(posix_spawnattr_t* at, short flags) { return flags & ~0x1ff ? 22 : (at->__flags = flags, 0); }
+int posix_spawnattr_setflags(posix_spawnattr_t* at, short flags) { return flags & ~0x41ff ? 22 : (at->__flags = flags, 0); }
 int posix_spawnattr_getflags(const posix_spawnattr_t* at, short* flags) { *flags = (short)at->__flags; return 0; }
 int posix_spawnattr_setpgroup(posix_spawnattr_t* at, int pg) { at->__pgroup = pg; return 0; }
 int posix_spawnattr_setsigdefault(posix_spawnattr_t* at, const sigset_t* s) { at->__sigdef = *s; return 0; }

@@ -5099,6 +5099,7 @@ void Parser::file_scope_asm() {
     bool tls = false;
     Vec<Sec> pushed;
     Vec<String> unset_labels;
+    Var* last_block = nullptr;
     auto flush = [&] {
         if (name.empty()) return bytes.clear(), af.data_refs.resize(refs_from);
         bool after_blob = exchange(blob, blob || !bytes.empty()) && bytes.empty();
@@ -5107,10 +5108,23 @@ void Parser::file_scope_asm() {
         if (sym && !unit_hidden_vars_.empty() && !lookup(sym))
             if (Var* h = unhide_var(sym)) declare(sym, EntryKind::Var, h, 0, loc);
         const Entry* e = sym ? lookup(sym) : nullptr;
+        if (after_blob && last_block) {         // a label at the end of the data before it
+            Var* v = e && e->kind == EntryKind::Var ? static_cast<Var*>(e->p) : nullptr;
+            if (v && v->has_init) fatal(loc, "file-scope asm: multiple definition of '{}'", name);
+            if (!v) {
+                v = new_global(visible(name) ? name : name + ".asm" + std::to_string(file), Types::array(char_type, 0));
+                if (sym) declare(sym, EntryKind::Var, v, 0, loc);
+            }
+            v->undefined = false;
+            if (none_of(prog_.section_vars, [&](const auto& s) { return s.first == last_block; }))
+                prog_.section_vars.push_back({last_block, last_block->name});
+            prog_.section_ends.push_back({v, last_block->name});
+            for (auto& [l, off] : block_labels) af.data[l] = {v, off};
+            block_labels.clear();
+            name.clear();
+            return bytes.clear();
+        }
         if (e && e->kind == EntryKind::Var) {
-            if (after_blob)
-                fatal(loc, "file-scope asm: label '{}' marks the end of the data before it: not supported by FTLC yet",
-                      name);
             Var* v = static_cast<Var*>(e->p);
             if (Type* t = v->ty; t->kind == TypeKind::Array && t->count < 0 && t->base->size > 0 && !v->has_init)
                 v->ty = Types::array(t->base, i64((bytes.size() + t->base->size - 1) / t->base->size));
@@ -5131,15 +5145,15 @@ void Parser::file_scope_asm() {
                 v->has_init = true;
                 v->undefined = false;
                 v->align = u16(max<u32>(v->align, align));
-                g = v;
+                g = last_block = v;
             }
         }
         if (!g) {
             bool vis = visible(name);
             Type* ty = Types::array(char_type, i64(bytes.size()));
             g = new_global(vis ? name : name + ".asm" + std::to_string(file), ty);
-            if (after_blob) asm_end_labels_.push_back(g);
             asm_blobs_.insert(g);
+            if (!after_blob) last_block = g;
             g->tls = tls;
             g->data = std::move(bytes);
             g->has_init = true;

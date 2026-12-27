@@ -51,7 +51,7 @@ void Parser::check_scoped_enum_compare(ExprKind op, Type* l, Type* r, SrcLoc loc
 void Parser::check_enum_conv(Expr* e, Type* to) {
     Type* t = Types::unqual(to);
     const EnumDef* d = cxx() && e->kind != ExprKind::InitList ? enum_def(t) : nullptr;
-    if (!d || d->key.empty() || d->anon) return;
+    if (!d || d->key.empty() || d->anon || written_in(e->loc.line) == 'm') return;
     if (in_template_code()
         && (in_pattern_ || class_inst_depth_ || !fn_ || !fn_->inst_depth || in_runtime() || soft_depth > 0
             || !((e->kind == ExprKind::Int && !e->var) || e->kind == ExprKind::Float)))
@@ -143,7 +143,8 @@ void Parser::check_qual_drop(Expr* e, Type* to) {
         invalid_conversion(e->loc, e->ty, to);
     if (cxx() && to->kind == TypeKind::Ptr && !to->mem_of && e->ty->kind == TypeKind::Ptr && !e->ty->mem_of
         && !e->ty->nullp && Types::unqual(e->ty->base)->kind == TypeKind::Void
-        && Types::unqual(to->base)->kind != TypeKind::Void && e->kind != ExprKind::Int && (!in_runtime() || soft_depth > 0))
+        && Types::unqual(to->base)->kind != TypeKind::Void && e->kind != ExprKind::Int && (!in_runtime() || soft_depth > 0)
+        && written_in(e->loc.line) != 'm')
         invalid_conversion(e->loc, e->ty, to);
     Type* f = e->ty;
     if (f->kind != TypeKind::Ptr || f == to || in_runtime() || !similar_ptr(f, to) || same_type(f, to)

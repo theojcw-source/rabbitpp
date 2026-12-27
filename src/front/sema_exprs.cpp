@@ -1041,8 +1041,9 @@ Type* Parser::gnu_vector(Type* elem, i64 bytes, SrcLoc loc) {
 }
 
 bool Parser::vec_differs_in_sign(Type* a, Type* b) const {
-    return is_gnu_vector(a) && is_gnu_vector(b) && a->sd != b->sd && a->count == b->count
-        && a->base->is_integer() && b->base->is_integer() && a->base->size == b->base->size;
+    // C takes a vector of integers for any other of its size, as clang does by default.
+    return is_gnu_vector(a) && is_gnu_vector(b) && a->sd != b->sd && a->base->is_integer() && b->base->is_integer()
+        && (a->count == b->count ? a->base->size == b->base->size : !cxx() && a->size == b->size);
 }
 
 bool Parser::is_vector_like(Type* t) const {

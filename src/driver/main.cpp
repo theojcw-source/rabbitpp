@@ -2851,7 +2851,7 @@ void link_again(const Ftl::Program& prog, const Vec<Ftl::IR::UndefinedUse>& unde
 }
 
 #if defined(FTL_OS_MACOS)
-// Binds each function that is declared extern "C" and defined nowhere to the library of the SDK that exports it.
+// Binds each function that is declared extern "C", or in C, and defined nowhere to the library of the SDK that exports it.
 void import_frameworks(Ftl::Program& prog, const Options& opt) {
     using Ftl::fatal, Ftl::interner;
     const String root = opt.sysroot.empty() ? "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk" : opt.sysroot;
@@ -2876,7 +2876,7 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
             prog.host_calls_back = true;
             continue;
         }
-        if (f->body || !f->extern_c || f->runtime || prog.host_names.contains(f)) continue;
+        if (f->body || !(f->extern_c || f->c_linkage || !Ftl::lex_options.cxx) || f->runtime || prog.host_names.contains(f)) continue;
         String name(interner().name(f->name));
         if (name == "__ftl_dlsym") name = "dlsym";       // FTLC has a dlsym of its own
         for (const auto& l : libraries)

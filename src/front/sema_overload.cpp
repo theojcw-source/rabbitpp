@@ -1963,7 +1963,7 @@ class_ref:
         if (ordering_kind(q) >= 0 && ordering_kind(at) >= 0)
             return at == q ? seq(ConvSeq::Standard, ConvSeq::Exact, Ordering) : ordering_kind(at) < ordering_kind(q) ? seq(ConvSeq::Standard, ConvSeq::Conversion, Ordering) : bad;
         if (q->is_enum && cxx() && at != q && at->is_enum) return bad;
-        if (q->is_enum && cxx() && at != q && ordering_kind(q) < 0) return seq(ConvSeq::Ellipsis, ConvSeq::Exact);
+        if (q->is_enum && cxx() && at != q && ordering_kind(q) < 0) return written_in(a->loc.line) == 'm' ? seq(ConvSeq::Standard, ConvSeq::Conversion, Arith) : seq(ConvSeq::Ellipsis, ConvSeq::Exact);
         if (cxx() && at != q && scoped_enum(Types::unqual(at))) return bad;
         if (ordering_kind(q) < 0 && ordering_kind(at) < 0) return seq(ConvSeq::Standard, ConvSeq::Exact, Arith);
         return seq(ConvSeq::Standard, at->kind == q->kind && at->chr == q->chr && at->alt == q->alt ? ConvSeq::Exact : ConvSeq::Conversion, Ordering);

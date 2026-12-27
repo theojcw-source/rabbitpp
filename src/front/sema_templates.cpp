@@ -1861,6 +1861,7 @@ bool Parser::direct_init_parens(usize k) {
     Tok t = toks_[f].kind;
     if (t == Tok::IntLit || t == Tok::FloatLit || t == Tok::CharLit || t == Tok::StrLit) return true;
     if (t != Tok::Ident || toks_[f + 1].kind == Tok::ColonColon) return false;
+    if (toks_[f + 1].kind == Tok::Ident) return false;      // `T v`: a parameter, though an enumerator is named T
     const Entry* en = lookup(toks_[f].sym);
     return en && (en->kind == EntryKind::Var || en->kind == EntryKind::EnumConst);
 }

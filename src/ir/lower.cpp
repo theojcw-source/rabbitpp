@@ -308,6 +308,7 @@ static Vec<Pair<Var*, u32>> section_bounds(Program& prog) {
             bounds.push_back({v, it->second << 1 | stop});
         }
     }
+    for (auto [v, s] : prog.section_ends) v->undefined = false, bounds.push_back({v, s << 1 | 1});
     return bounds;
 }
 static void place_sections(LowerShared& sh, const Vec<Pair<Var*, u32>>& bounds) {

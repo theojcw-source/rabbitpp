@@ -333,6 +333,8 @@ void put_utf8(String& out, u32 cp);
 u32 decode_utf8(const char*& p, const char* end);
 // Whether -fobjc-arc counts what is written on this line.
 [[nodiscard]] bool arc_at(u32 line);
+// What the file of a line is written in, by its name: 'c' C or C++ with no Objective-C, 'm' Objective-C over C, else 0.
+[[nodiscard]] char written_in(u32 line);
 struct LexOptions {
     bool cxx = false;
     bool strict_std = false;

@@ -23,6 +23,22 @@ bool arc_at(u32 line) {
     return yes;
 }
 
+char written_in(u32 line) {
+    static thread_local u32 last = ~0u;
+    static thread_local char what = 0;
+    if (!lex_options.objc) return 0;
+    if (line == last) return what;
+    const char* file = nullptr;
+    u32 at = 0;
+    what = 0;
+    if (diag_line_file(line, &file, &at) && file) {
+        StringView f(file);
+        what = f.ends_with(".m") ? 'm' : f.ends_with(".c") || f.ends_with(".cc") || f.ends_with(".cpp") || f.ends_with(".cxx") ? 'c' : 0;
+    }
+    last = line;
+    return what;
+}
+
 namespace {
 
 struct ObjC {
@@ -643,9 +659,25 @@ struct ObjC {
         code(a, b, r, s);
         return r;
     }
+    bool host_datum(usize i, Toks& out) {       // data of the host is reached by its address
+        if (t[i - 1].kind == Tok::Dot || t[i - 1].kind == Tok::Arrow || t[i - 1].kind == Tok::ColonColon) return false;
+        auto d = host_data.find(t[i].sym);
+        if (d == host_data.end() || i <= d->second || host_declares.contains(i)) return false;
+        String n(name(t[i]));
+        text(out, "(*(__typeof__(" + n + ")*)__ftl_at_" + n + "())", t[i].loc());
+        if (host_used.insert(t[i].sym).second) host_order.push_back(t[i].sym);
+        return true;
+    }
     usize one(usize i, usize b, Toks& out, Scope& s) {
         const Token& k = t[i];
         SrcLoc loc = k.loc();
+        if (written_in(loc.line) == 'c') {      // nothing to read there but the host's data
+            if (k.kind == Tok::LBrace) ++s.depth;
+            else if (k.kind == Tok::RBrace) --s.depth;
+            else if (k.kind == Tok::Ident && !host_data.empty() && i && host_datum(i, out)) return i + 1;
+            out.push_back(k);
+            return i + 1;
+        }
         if (k.kind == Tok::KwTypedef) {
             typedef_end = i;
             for (int d = 0; d || t[typedef_end].kind != Tok::Semi; ++typedef_end) d += nesting(t[typedef_end].kind);
@@ -726,12 +758,7 @@ struct ObjC {
                 text(out, "(*" + String(n) + "__b.p)", loc);
                 return i + 1;
             }
-            if (!host_data.empty() && t[i - 1].kind != Tok::Dot && t[i - 1].kind != Tok::Arrow && t[i - 1].kind != Tok::ColonColon)
-                if (auto d = host_data.find(k.sym); d != host_data.end() && i > d->second && !host_declares.contains(i)) {
-                    text(out, "(*(decltype(" + String(n) + ")*)__ftl_at_" + String(n) + "())", loc);
-                    if (host_used.insert(k.sym).second) host_order.push_back(k.sym);
-                    return i + 1;
-                }
+            if (!host_data.empty() && host_datum(i, out)) return i + 1;
             if (n == "__block") return boxed(i, out, s);
             if (n == "__weak" || n == "__unsafe_unretained" || n == "__strong" || n == "__autoreleasing"
                 || n == "__kindof" || n == "_Nullable" || n == "_Nonnull" || n == "__nullable" || n == "__nonnull")
@@ -763,7 +790,11 @@ struct ObjC {
             if ((n == "id" || n == "Class" || classes.contains(String(n))) && t[i + 1].kind == Tok::Lt
                 && (n != "id" || (t[i + 2].kind == Tok::Ident && classes.contains("<" + String(name(t[i + 2])) + ">")))) {
                 usize e = angle(i + 1);
+                bool constant = n == "id" && !out.empty() && out.back().kind == Tok::KwConst;      // the pointer is, not the object
+                Token c = constant ? out.back() : k;
+                if (constant) out.pop_back();
                 put(out, type(i, e + 1));
+                if (constant) out.push_back(c);
                 return e + 1;
             }
             if (ivar_names.contains(String(n))) {
@@ -1638,7 +1669,7 @@ struct ObjC {
                     first = start;
                     break;
                 }
-                if (d && ((t[i].kind == Tok::LBrack && message(i))
+                if (d && written_in(t[i].loc().line) != 'c' && ((t[i].kind == Tok::LBrack && message(i))
                           || (i > system_end && t[i].kind == Tok::Dot && t[i + 1].kind == Tok::Ident && prop_names.contains(t[i + 1].sym) && !diag_line_in_system_header(t[i].loc().line)))) {
                     // A header's inline function waits for the structures.
                     bool wait = i < system_end;

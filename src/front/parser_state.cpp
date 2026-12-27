@@ -972,7 +972,7 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
         )
         // A header's enumeration that another file reads under a tag of its own (`#define Tag Other`).
         && !(tu_main_lines_ && kind == EntryKind::EnumConst && stack.back().kind == kind && stack.back().value == value
-             && depth() == 0 && !in_tu_main(loc.line ? loc : peek().loc()))
+             && depth() == 0 && main_line((loc.line ? loc : peek().loc()).line) != 1)
         && !(
             kind == EntryKind::Template && stack.back().kind == EntryKind::Type
             && static_cast<Type*>(stack.back().p)->is_class() && static_cast<Type*>(stack.back().p)->sd->tmpl == p

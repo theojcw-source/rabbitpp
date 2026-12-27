@@ -747,6 +747,7 @@ struct Program {
     Vec<Var*> global_aliases;
     Vec<Pair<Func*, Var*>> weak_addrs;
     Vec<Pair<Var*, u32>> section_vars;
+    Vec<Pair<Var*, u32>> section_ends;      // labels of file-scope asm at the end of a section_vars entry's data
     i64 fn_ids = 0;
     struct WeakInit {
         Var* obj;

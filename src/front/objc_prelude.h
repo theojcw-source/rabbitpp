@@ -2,6 +2,11 @@
 
 // What the Objective-C read by objc.cpp calls. Included first in every Objective-C++ file.
 #pragma once
+#ifndef __cplusplus      // a C file of the program is C
+#undef __OBJC__
+#undef __OBJC2__
+#undef __BLOCKS__
+#else
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
@@ -575,3 +580,4 @@ template <class C, class... E> struct __ftl_of : C {
     give__ m_anyObject() const { return (give__)C::m_anyObject(); }
 };
 struct __ftl_prelude_end;
+#endif

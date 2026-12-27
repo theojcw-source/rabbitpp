@@ -3162,7 +3162,6 @@ class Parser {
     Vec<AsmFile> asm_files_;
     UnorderedMap<u32, Pair<usize, usize>> asm_funcs_;
     void resolve_asm_symbols(AsmFile& af);
-    Vec<Var*> asm_end_labels_;
     UnorderedSet<u32> asm_weak_;
     UnorderedSet<const Var*> asm_weak_vars_;
     UnorderedSet<const Var*> asm_blobs_;
@@ -3358,7 +3357,9 @@ class Parser {
     bool func_has_type(Func* f, Type* fty);
     String sig_key(Type* fty);
     String wrap_key(Type* fty);
-    i64 func_id(Func* f, Type* sig);
+    i64 func_id(Func* f, Type* sig, bool named_only = false);
+    UnorderedMap<Func*, String> named_only_;      // methods whose address an unevaluated operand alone takes: no call reaches them
+    bool argument_of_unevaluated_call() const;
     Expr* func_address(Func* f, SrcLoc loc);
     Func* nttp_default_func(Expr* e);
     Expr* nttp_default_overload(Expr* e, TemplateDef* td, const Vec<TArg>& given, usize i);

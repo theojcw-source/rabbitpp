@@ -93,7 +93,31 @@ String Parser::wrap_key(Type* fty) {
     return sig_key(fty) + (fty->fn_const ? " const" : "") + (fty->mref == 2 ? "&&" : "") + (fty->nx ? " noexcept" : "");
 }
 
-i64 Parser::func_id(Func* f, Type* sig) {
+// `decltype(app(it, &item::get))`: the pointer read last is given to a call, which cannot make a constant of it.
+bool Parser::argument_of_unevaluated_call() const {
+    if (!decltype_depth_) return false;
+    int d = 0;
+    for (usize k = pos_; k-- > 0;) {
+        Tok t = toks_[k].kind;
+        if (t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace) return false;
+        if (t == Tok::RParen || t == Tok::RBrack) ++d;
+        else if (t == Tok::LParen && !d) return true;
+        else if (t == Tok::LParen || t == Tok::LBrack) --d;
+        else if (!d && t == Tok::Comma) {
+            // Between the comma and the call's parenthesis nothing may open template arguments.
+            for (int e = 0; k-- > 0;) {
+                Tok u = toks_[k].kind;
+                if (u == Tok::RParen || u == Tok::RBrack) ++e;
+                else if (u == Tok::LParen && !e) return true;
+                else if (u == Tok::LParen || u == Tok::LBrack) --e;
+                else if (!e && (u == Tok::Lt || u == Tok::Semi || u == Tok::LBrace || u == Tok::RBrace)) return false;
+            }
+        }
+    }
+    return false;
+}
+
+i64 Parser::func_id(Func* f, Type* sig, bool named_only) {
     f = same_entity(f);
     Func* view = f;
     if (!c_view_first_.empty())
@@ -102,7 +126,11 @@ i64 Parser::func_id(Func* f, Type* sig) {
     if (!id) {
         id = first_func_id + i64(func_by_id_.size());
         func_by_id_.push_back(f);
-        addr_taken_[sig_key(view != f ? visible_func_type(f) : sig)].push_back(f);
+        String key = sig_key(view != f ? visible_func_type(f) : sig);
+        if (named_only) named_only_.emplace(f, std::move(key));
+        else addr_taken_[key].push_back(f);
+    } else if (!named_only && !named_only_.empty()) {
+        if (auto it = named_only_.find(f); it != named_only_.end()) addr_taken_[it->second].push_back(f), named_only_.erase(it);
     }
     i64 r = id;
     if (view != f && func_ids_.try_emplace(view, r).second) addr_taken_[sig_key(sig)].push_back(view);
@@ -626,7 +654,7 @@ Expr* Parser::member_fn_pointer(Func* f, Type* cls, SrcLoc loc) {
     use(f);
     Func* target = f->is_virtual ? dispatcher_of(f) : f;
     Type* mt = member_fn_type(f, cls);
-    return int_lit(func_id(target, mt->base), mt, loc);
+    return int_lit(func_id(target, mt->base, target == f && argument_of_unevaluated_call()), mt, loc);
 }
 Type* Parser::member_fn_type(Func* f, Type* cls) {
     Type* mft = own_fn_type(f);
@@ -1663,7 +1691,9 @@ bool Parser::build_fn_dispatchers() {
     };
     if (unit_langs_)
         for (auto& [k, fs] : addr_taken_)
-            if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end())
+            if (auto f = find_if(fs, [](Func* f) { return !f->cls || f->is_static; }); f != fs.end()
+                && (*f)->ty->base->kind != TypeKind::Ref      // C writes no reference: `T&` and `const T&` stay two types
+                && none_of((*f)->ty->params, [](const Type* t) { return t->kind == TypeKind::Ref; }))
                 by_bare[bare(visible_func_type(*f))].push_back(k);
     changed |= build_fp_wide();
     bool cands_checked = false;

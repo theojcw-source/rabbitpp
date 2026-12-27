@@ -233,7 +233,7 @@ Program Parser::run() {
     drain_lazy();
     if (lex_options.objc)       // the host calls these, not the program
         for (usize k = 0; k < func_by_id_.size(); ++k)
-            if (Func* f = func_by_id_[k]; !f->body && f->lazy && !f->runtime) f->referenced = true, parse_lazy_body(f), drain_lazy();
+            if (Func* f = func_by_id_[k]; !f->body && f->lazy && !f->runtime && !named_only_.contains(f)) f->referenced = true, parse_lazy_body(f), drain_lazy();
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();
@@ -902,6 +902,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         kept.clear();
         return more;
     };
+    // In a program of C and C++, a vector is written as the language of its file writes it.
+    usize unit = 0;
+    const u32 sym_unit_end = interner().intern("__ftl_tu_end");
+    auto cxx_file = [&] { return parse_setup.unit_langs && unit < parse_setup.unit_langs->size() ? bool((*parse_setup.unit_langs)[unit]) : cxx; };
     for (usize i = from; i < t.size();) {
         usize stop = t.size();
         if (!lx.pragma_targets.empty()) [[unlikely]] {
@@ -916,6 +920,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             usize s = i;
             for (; i < stop; ++i) {
                 Tok k = t[i].kind;
+                unit += k == Tok::Ident && t[i].sym == sym_unit_end;
                 if (k == Tok::Ident ? t[i].sym < ns && sp[t[i].sym]
                                     : k == Tok::LBrack && i + 1 < n && t[i + 1].kind == Tok::LBrack)
                     break;
@@ -1151,8 +1156,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             } else if (usize u = !vsize.empty() && cxx && !aligned && i < t.size() && t[i].kind == Tok::Semi
                                      ? alias_value_start(t, from, w) : 0) {
                 insert_tokens(t, u, w, marker_call(at, sym_gvec_mark, vsize));
-            } else if (!vsize.empty() && !rewrite_vector_typedef(t, from, w, i, at, vsize, cxx)) {
-                place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
+            } else if (!vsize.empty() && !rewrite_vector_typedef(t, from, w, i, at, vsize, cxx_file())) {
+                place_vector_size(t, from, w, i, at, vsize, cxx_file() ? sym_gvec_mark : sym_vsize_mark);
             }
             if (!class_head
                 && (rec.fn || rec.isa || rec.align || rec.init_prio || rec.alias || rec.section || rec.format || rec.nonnull
@@ -1279,8 +1284,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                     Vec<Token> vsize = paren_arg(q);
                     Token at = t[vs];
                     i = j + 2;
-                    if (!rewrite_vector_typedef(t, from, w, i, at, vsize, cxx))
-                        place_vector_size(t, from, w, i, at, vsize, cxx ? sym_gvec_mark : sym_vsize_mark);
+                    if (!rewrite_vector_typedef(t, from, w, i, at, vsize, cxx_file()))
+                        place_vector_size(t, from, w, i, at, vsize, cxx_file() ? sym_gvec_mark : sym_vsize_mark);
                     if (!kept.empty()) i += flush_kept(i, true);
                     continue;
                 }
@@ -1542,7 +1547,7 @@ void Parser::end_translation_unit() {
             if (Func* d = full_dtor(static_objs_[statics_unit_start_].obj->ty->elem())) use(d);
         more = lazy_queue_.size() > queued;
         for (usize k = fid_unit_start_; k < func_by_id_.size(); ++k)
-            if (Func* f = func_by_id_[k]; !f->body && !f->queued && f->lazy && !f->runtime)
+            if (Func* f = func_by_id_[k]; !f->body && !f->queued && f->lazy && !f->runtime && !named_only_.contains(f))
                 f->queued = more = true, lazy_queue_.push_back(f);
         if (more) drain_lazy();
     }

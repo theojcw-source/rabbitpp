@@ -1143,6 +1143,12 @@ void __ftl_spawn_child(struct __ftl_spawn_args* a) {
   if (r >= 0 && (flags & 1)) r = __builtin_syscall(__FTL_NR_setresgid, -1L, __builtin_syscall(__FTL_NR_getgid), -1L);
   if (r >= 0 && (flags & 1)) r = __builtin_syscall(__FTL_NR_setresuid, -1L, __builtin_syscall(__FTL_NR_getuid), -1L);
 #endif
+  // macOS's POSIX_SPAWN_CLOEXEC_DEFAULT: the program gets what the actions give it, and nothing else.
+  if (flags & 0x4000) {
+    long limit[2] = {0, 0};
+    __builtin_syscall(__FTL_NR_getrlimit, 7, (long)limit);
+    for (long fd = 0, n = limit[0] > 0 && limit[0] < 65536 ? limit[0] : 65536; fd < n; fd++) __builtin_syscall(__FTL_NR_fcntl, fd, 2, 1);
+  }
   const posix_spawn_file_actions_t* fa = a->fa;
   for (int i = 0; r >= 0 && fa && i < fa->__n; i++) {
     struct __ftl_spawn_action* x = &fa->__a[i];
