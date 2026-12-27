@@ -2010,6 +2010,7 @@ Stmt* Parser::local_decl() {
                 register_live(v);
                 if (Expr* t = flush_temps(tmark)) group->list().push_back(expr_stmt(t, dloc));
                 if (accept(Tok::Comma)) continue;
+                if (cond && (is(Tok::RParen) || is(Tok::Semi))) return group;
                 expect(Tok::Semi);
                 return group;
             }
