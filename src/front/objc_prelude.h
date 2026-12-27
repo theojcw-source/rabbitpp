@@ -226,10 +226,10 @@ template <class R, class... A> struct __ftl_blk<R(A...)> : __ftl_block_layout {
     R operator()(A... a) const { return ((R (*)(const void*, A...))this->invoke)(this, a...); }
 };
 extern "C" void* malloc(unsigned long);
-extern "C" void* dlsym(void*, const char*);
+extern "C" void* __ftl_dlsym(void*, const char*);
 inline void* __ftl_block_class() {
     static void* c = nullptr;
-    return c ? c : c = dlsym((void*)-2, "_NSConcreteMallocBlock");
+    return c ? c : c = __ftl_dlsym((void*)-2, "_NSConcreteMallocBlock");
 }
 template <class F> struct __ftl_block_of : __ftl_block_layout {
     F f;

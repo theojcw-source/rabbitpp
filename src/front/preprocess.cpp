@@ -2080,6 +2080,10 @@ struct Preprocessor {
                 "c_static_assert", "c_thread_local"};
             r = lex_options.cxx ? std::ranges::contains(cxx_features, StringView(arg))
                                 : std::ranges::contains(c_features, StringView(arg));
+            if (lex_options.objc)
+                for (const char* f : {"attribute_deprecated_with_message", "attribute_unavailable_with_message", "blocks",
+                                      "objc_instancetype", "objc_fixed_enum"})
+                    r |= arg == f;
         } else if (q == "__has_attribute") {
             r = known_gnu_attribute(attr_plain_name(arg));
         }

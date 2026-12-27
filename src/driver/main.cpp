@@ -986,7 +986,7 @@ Options parse_args(int argc, char** argv) {
             included_text_filter = objc_text;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
                          "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
-                         "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define IBAction void\n";
+                         "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n";
         }
         else if (a == "-include" && i + 1 < argc) {
             String f = argv[++i];
@@ -2879,7 +2879,8 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
             continue;
         }
         if (f->body || !f->extern_c || f->runtime || prog.host_names.contains(f)) continue;
-        const String name(interner().name(f->name));
+        String name(interner().name(f->name));
+        if (name == "__ftl_dlsym") name = "dlsym";       // FTLC has a dlsym of its own
         for (const auto& l : libraries)
             if (l.symbols.contains(name)) {
                 Array<u32, 3>& names = prog.host_names[f];
