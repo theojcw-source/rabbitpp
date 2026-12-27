@@ -44,6 +44,7 @@ struct Type {
     u8 mref = 0;
     bool vol = false;
     bool pack = false;
+    bool fp16 = false;  // __fp16: stored as _Float16, computed as float
     u8 chr = 0;
     u8 alt = 0;
     u8 cv = 0, pcv = 0;

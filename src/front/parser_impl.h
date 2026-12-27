@@ -4161,7 +4161,7 @@ class Parser {
         return prefix[sf_index(t)];
     }
     static bool is_floatn_sym(u32 s) {
-        return s == S__Float16 || s == S__Float32 || s == S__Float64 || s == S__Float128 || s == S__Float32x
+        return s == S__Float16 || (s == S___fp16 && arch_info.arch == Arch::A64) || s == S__Float32 || s == S__Float64 || s == S__Float128 || s == S__Float32x
             || s == S__Float64x || s == S___float128 || s == S___bf16;
     }
     static bool sf_unordered(const Type* a, const Type* b) {
@@ -4172,6 +4172,7 @@ class Parser {
     Type* floatn_type(u32 sym);
     Expr* sf_call(const Type* t, StringView op, Vec<Expr*> args, SrcLoc loc);
     Type* sf_types_[4] = {};
+    Type* fp16_type_ = nullptr;
     bool sf_used_ = false;
     bool ld_used_ = false;
     Vec<Stmt*> ld_used_ifs_;

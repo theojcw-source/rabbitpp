@@ -1447,6 +1447,9 @@ struct Preprocessor {
         "and &&\nand_eq &=\nbitand &\nbitor |\ncompl ~\nnot !\nnot_eq !=\nor ||\nor_eq |=\nxor ^\nxor_eq ^=\n";
     void predefine_core() {
         if constexpr (target_has_x86_vector_ops) fn_macros(avx512_imm_macros);
+        if constexpr (target_has_neon_ops)
+            fn_macros("__builtin_nontemporal_store(__v, __p) ((void)(*(__p) = (__v)))\n"
+                      "__builtin_nontemporal_load(__p) (*(__p))\n");
         fn_macros("CMSG_ALIGN(len) (((len) + 7) & ~7ul)\n"
                       "CMSG_SPACE(len) (CMSG_ALIGN(len) + CMSG_ALIGN(sizeof(struct cmsghdr)))\n"
                       "CMSG_LEN(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))\n"

@@ -111,7 +111,7 @@ typedef unsigned long long poly64x2_t __attribute__((vector_size(16)));
 typedef struct poly64x2x2_t { poly64x2_t val[2]; } poly64x2x2_t;
 typedef struct poly64x2x3_t { poly64x2_t val[3]; } poly64x2x3_t;
 typedef struct poly64x2x4_t { poly64x2_t val[4]; } poly64x2x4_t;
-typedef _Float16 float16_t;
+typedef __fp16 float16_t;
 typedef unsigned short float16x4_t __attribute__((vector_size(8)));
 typedef struct float16x4x2_t { float16x4_t val[2]; } float16x4x2_t;
 typedef struct float16x4x3_t { float16x4_t val[3]; } float16x4x3_t;

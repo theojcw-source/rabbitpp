@@ -1662,6 +1662,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case AsmOp::Pause: a_.ins(yield()); break;
             case AsmOp::Trap: a_.ins(brk0() | 1000u << 5); break;
             case AsmOp::Isb: a_.ins(0xD5033FDFu); break;
+            case AsmOp::Rdtsc: a_.ins(0xD53BE040u); break;  // mrs x0, cntvct_el0
             case AsmOp::Nop: a_.ins(nop()); break;
             case AsmOp::Mfence:
             case AsmOp::Barrier: a_.ins(dmb_ish()); break;

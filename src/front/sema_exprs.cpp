@@ -277,6 +277,10 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
                 }
         args[i] = i < ps.size() ? convert_arg(args[i], ps[i]) : promote_vararg(args[i]);
     }
+    if constexpr (target_has_neon_ops)  // the instruction of an <arm_neon.h> function, with its immediate
+        if (i64 v; !args.empty() && !f->body && args[0]->kind != ExprKind::Int && interner().name(f->name).starts_with("__builtin_ftl_n")
+            && constant_int(args[0], &v))
+            args[0] = int_lit(v, long_type, args[0]->loc);
     if (packs_varargs(f) && !unevaluated()) args = pack_varargs(std::move(args), ps.size(), loc);
     if (e->b && !temps_.empty()) {
         note_exc_first();

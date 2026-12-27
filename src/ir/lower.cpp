@@ -3218,7 +3218,8 @@ class Lowerer {
             case ExprKind::Syscall: {
                 if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) return iconst(0, Ty::I64);
                 if constexpr (!target_is_x64)
-                    if (asm_op_is_x86_only(asm_imm_kind(e->ival)))
+                    if (asm_op_is_x86_only(asm_imm_kind(e->ival))
+                        && !(arch_info.arch == Arch::A64 && asm_imm_kind(e->ival) == AsmOp::Rdtsc))
                         fatal(e->loc, "this x86 instruction (cpuid, rdtsc, xgetbv, lfence, sfence, x87) "
                                       "has no equivalent on {}", target_name());
                 Inst* c = f_->new_inst(Op::Syscall, Ty::I64);

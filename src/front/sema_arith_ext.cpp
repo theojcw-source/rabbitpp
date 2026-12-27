@@ -25,6 +25,14 @@ Type* Parser::floatn_type(u32 sym) {
         case S__Float64x: return x87_ld() ? ld_type() : ldouble_type;
         case S__Float128: case S___float128: return sf_type(S___ftl_f128);
         case S__Float16: return sf_type(S___ftl_f16);
+        case S___fp16: {
+            if (!fp16_type_) {
+                fp16_type_ = arena().make<Type>(*sf_type(S___ftl_f16));
+                fp16_type_->fp16 = true;
+                fp16_type_->ptr_cache = fp16_type_->unq = fp16_type_->quals = nullptr;
+            }
+            return fp16_type_;
+        }
         case S___bf16: return sf_type(S___ftl_bf16);
         default: return nullptr;
     }
@@ -322,6 +330,11 @@ Expr* Parser::from_sf(Expr* e, Type* to) {
 }
 
 Expr* Parser::sf_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
+    if (unqual(l->ty)->fp16 || unqual(r->ty)->fp16) {
+        if (unqual(l->ty)->fp16) l = cast(l, float_type);
+        if (unqual(r->ty)->fp16) r = cast(r, float_type);
+        return binary(op, l, r, loc);
+    }
     if (op == ExprKind::LogAnd || op == ExprKind::LogOr) return bin(op, cmp_type(), condition(l), condition(r));
     if (op == ExprKind::Comma) return bin(op, r->ty, l, r);
     Type* t = arith_conv(l->ty, r->ty);
@@ -1475,6 +1488,7 @@ Expr* Parser::convert_arg(Expr* e, Type* to) {
 }
 
 Expr* Parser::promote_vararg(Expr* e) {
+    if (unqual(e->ty)->fp16) return cast(e, double_type);
     const Expr* last = comma_last(e);
     if (cxx() && !unevaluated() && e->ty->is_class() && e->is_lvalue() && !(last->kind == ExprKind::Var && last->var->is_temp)) {
         Var* t = new_temp(Types::unqual(e->ty), e->loc);

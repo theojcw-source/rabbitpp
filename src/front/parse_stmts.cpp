@@ -326,6 +326,32 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
                 t = x64, known = true;
                 break;
             }
+    if constexpr (arch_info.arch == Arch::A64) {
+        // The floating-point control and status registers, and the counter.
+        bool write = t.starts_with("msr ");
+        StringView reg = write && t.ends_with(",%0") ? StringView(t).substr(4, t.size() - 7)
+            : t.starts_with("mrs %0,") ? StringView(t).substr(7) : StringView{};
+        const Vec<Operand>& ops = write ? ins : outs;
+        if ((reg == "fpcr" || reg == "fpsr" || (reg == "cntvct_el0" && !write)) && ops.size() == 1
+            && outs.size() + ins.size() == 1 && labels.empty()) {
+            auto call = [&](AsmOp kind, i64 arg, const Vec<Expr*>& args) {
+                Expr* e = mk(ExprKind::Syscall, long_type, loc);
+                e->ival = asm_imm(kind, arg);
+                for (Expr* a : args) e->args().push_back(cast(a, long_type));
+                return e;
+            };
+            Var* v = new_temp(reg == "cntvct_el0" ? long_type : uint_type, loc);
+            Expr* seq;
+            if (reg == "cntvct_el0") {
+                seq = assign(var_ref(v, loc), call(AsmOp::Rdtsc, 0, {}));
+            } else {
+                Expr* c = call(AsmOp::Fenv, i64{write} | (reg == "fpcr" ? 2 : 0), {int_lit(0, long_type, loc), addr_of(var_ref(v, loc))});
+                seq = write ? comma(assign(var_ref(v, loc), cast(ins[0].e, uint_type)), c) : c;
+            }
+            if (!write) seq = comma(seq, assign(outs[0].e, cast(var_ref(v, loc), outs[0].e->ty)));
+            return expr_stmt(cast(seq, void_type), loc);
+        }
+    }
     if (!known) fatal(loc, "inline assembly for target {} is not supported by FTLC yet",
                       target_name());
     auto reg_of = [&](const Operand& op) -> String {

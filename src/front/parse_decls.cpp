@@ -240,7 +240,7 @@ bool Parser::is_type_start(usize k) const {
             if (!spec_name(t.sym)) return false;
             switch (t.sym) {
                 case S_union: case S___int128: case S___int128_t: case S___uint128_t: case S__Float32: case S__Float64:
-                case S__Float32x: case S__Float64x: case S__Float16: case S__Float128: case S___float128: case S___bf16:
+                case S__Float32x: case S__Float64x: case S__Float16: case S___fp16: case S__Float128: case S___float128: case S___bf16:
                 case S___ftl_packed_field: case S_alignas: case S__Alignas: case S___ftl_cleanup:
                 case S___ftl_vector_size: case S___ftl_gvec_size: case S___ftl_mode: case S__Complex:
                 case S___complex__: case S___thread: case S___typeof: return true;
@@ -6594,6 +6594,15 @@ Type* Parser::tu_same_class(u32 key, u32 name, SrcLoc loc) {
         return h;
     };
     if (k == SIZE_MAX && layout(it->second.pos) != layout(pos_)) return nullptr;
+    // C and C++ have their own type for a vector, so a class with one in it is the unit's own as well.
+    auto other_vector = [&](auto& self, Type* t) -> bool {
+        while (t && t->kind == TypeKind::Array) t = t->base;
+        if (!t || !unqual(t)->is_struct() || !unqual(t)->sd) return false;
+        t = unqual(t);
+        if (is_vec(t)) return is_gnu_vector(t) == cxx();
+        return any_of(t->sd->fields, [&](const Field& f) { return self(self, f.ty); });
+    };
+    if (k == SIZE_MAX && unit_langs_ && prog_.gnu_vectors && other_vector(other_vector, it->second.t)) return nullptr;
     for (usize i = pos_, depth = 0; k == SIZE_MAX && !cxx() && !(tu_distinct_tags_.empty() && tu_distinct_typedefs_.empty()) && i + 1 < toks_.size(); ++i) {
         const Token& t = toks_[i];
         if (t.kind == Tok::LBrace) ++depth;

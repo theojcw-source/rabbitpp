@@ -1819,6 +1819,7 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
                 a = cast(a, a->ty->bf_of);
             if (fold_wide() && is_i128(a->ty))
                 if (Expr* c = bigint_relit(a, a->ty, true, loc)) return c;
+            if (unqual(a->ty)->fp16) a = cast(a, float_type);
             if (is_sf(a->ty)) {
                 SfBits b;
                 if (Expr* f = sf_excess(a)) return sf_from_f32(a->ty, un(ExprKind::Neg, float_type, f), loc);
@@ -1854,6 +1855,7 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
                 if (Expr* u = user_operator("operator-", {a}, loc)) return u;
             if (cxx() && a->ty->mem_of) unary_operand_error(a, '-', loc);
             a = rvalue(builtin_operand(a, false, loc));
+            if (unqual(a->ty)->fp16) a = cast(a, float_type);
             if (is_sf(a->ty)) return sf_call(a->ty, "neg", {a}, loc);
             if ((!a->ty->is_arith() && !is_gnu_vector(a->ty)) || scoped_enum_operand(a)) unary_operand_error(a, '-', loc);
             Type* pt = promote(a->ty);

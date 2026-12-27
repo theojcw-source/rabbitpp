@@ -3460,7 +3460,11 @@ void Parser::adl_cands(u32 sym, Vec<Expr*>& args, const Entry* seen, Vec<TArg>* 
     const Vec<u32>& nss = as.nss;
     const Vec<Type*>& work = as.classes;
     bool lib_class = as.lib_class;
-    auto own = [&](u32 n) { return (!as.unnamed && (!n || !nss_[n].inl)) || contains(as.own, adl_ns(n)); };
+    auto own = [&](u32 n) {
+        // The library is in namespace 0 too: a type of its own does not bring the program's global functions.
+        if (!ns_effective(n) && !as.global_user && !in_runtime()) return false;
+        return (!as.unnamed && (!n || !nss_[n].inl)) || contains(as.own, adl_ns(n));
+    };
     Vec<Pair<usize, bool>> found;
     for (u32 ns : nss) {
         if (!lookup_in(ns, sym, false)) continue;
