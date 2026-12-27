@@ -26,6 +26,20 @@ static Function* host_wrapper(Function* f) {
     return w;
 }
 
+// A structure as AAPCS64 passes it: up to four equal floats in float registers, up to 16 bytes in words, else in memory.
+static Module::HostAbi::Value host_value(Type* t) {
+    using Abi = Module::HostAbi;
+    SmallVec<Function::RetPiece, 2> ps;
+    if (t->size && t->size <= 32 && t->is_struct() && flatten_ret(t, 0, ps, 32) && !ps.empty() && ps.size() <= 4) {
+        Ty e = ps[0].mem;
+        if ((e == Ty::F32 || e == Ty::F64) && ps.size() * ty_size(e) == t->size
+            && std::ranges::all_of(ps, [&](const Function::RetPiece& p) { return p.mem == e; }))
+            return {Abi::Floats, e, u8(ps.size()), t->size};
+    }
+    if (t->size <= 16) return {Abi::Words, Ty::I64, u8((t->size + 7) / 8), t->size};
+    return {Abi::Memory, Ty::I64, 1, t->size};
+}
+
 void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(const Func*)) {
     Vec<Pair<Function*, const Func*>> named;
     for (const auto& [f, names] : prog.host_names)
@@ -35,11 +49,17 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
     for (auto [irf, f] : named) {
         const Array<u32, 3>& names = prog.host_names.at(f);
         auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
-        bool numbers =
-            (f->ty->base->kind == TypeKind::Void || number(f->ty->base)) && std::ranges::all_of(f->ty->params, number);
+        const bool import = !f->body && (names[0] || names[1]);
+        auto by_value = [&](const Type* t) {
+            return target_os_macos && import && t->kind == TypeKind::Ref && t->copy_in && t->base->is_struct()
+                && trivially_copyable(t->base);
+        };
+        const bool ret_struct = target_os_macos && import && f->ty->base->is_struct() && trivially_copyable(f->ty->base);
+        bool numbers = (f->ty->base->kind == TypeKind::Void || number(f->ty->base) || ret_struct)
+            && std::ranges::all_of(f->ty->params, [&](const Type* t) { return number(t) || by_value(t); });
         if (f->va || !numbers)
-            fatal(f->loc, "'{}' is imported or exported: its parameters and result must be numbers or pointers",
-                  irf->name);
+            fatal(f->loc, "'{}' is imported or exported: its parameters and result must be numbers or pointers{}",
+                  irf->name, target_os_macos && import ? ", or structures of them" : "");
         if constexpr (target_os_unix) {
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
             if (any_of(f->ty->params, code))
@@ -55,8 +75,24 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                         f->loc, "'{}' is named to the host: a parameter passed on the stack must have 8 bytes",
                         irf->name);
         }
-        if (!f->body && (names[0] || names[1]))
-            mod.host_imports[irf] = {names[0] ? text(names[0]) : String("env"), names[1] ? text(names[1]) : irf->name};
+        if (import) {
+            Function* target = irf;
+            if (ret_struct || std::ranges::any_of(f->ty->params, by_value)) {
+                target = arena().make<Function>();
+                target->name = "__ftl_import." + irf->name;
+                target->undefined = true;
+                Module::HostAbi& abi = mod.host_abis[irf];
+                abi.target = target;
+                if (ret_struct) abi.ret = host_value(f->ty->base);
+                for (usize k = ret_struct; k < f->ty->params.size(); ++k) {
+                    Type* t = f->ty->params[k];
+                    if (by_value(t)) abi.args.push_back(host_value(t->base));
+                    else abi.args.push_back({Module::HostAbi::Scalar, irf->params[k], 1, t->size});
+                }
+            }
+            mod.host_imports[target] = {names[0] ? text(names[0]) : String("env"),
+                                        names[1] ? text(names[1]) : irf->name};
+        }
         if (f->body && names[2]) {
             Function* w = host_wrapper(irf);
             mod.funcs.push_back(w);

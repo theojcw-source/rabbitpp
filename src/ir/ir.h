@@ -791,6 +791,21 @@ struct Module {
     bool reactor = false;
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
+    // How an imported function takes and returns the structures of its C declaration. FTLC passes them by address,
+    // the result's first: code generation adds a thunk between the two conventions.
+    struct HostAbi {
+        enum Kind : u8 { Scalar, Floats, Words, Memory };
+        struct Value {
+            Kind kind = Scalar;
+            Ty ty = Ty::None;
+            u8 count = 0;
+            u32 size = 0;
+        };
+        Vec<Value> args;
+        Value ret;
+        Function* target = nullptr;
+    };
+    UnorderedMap<Function*, HostAbi> host_abis;
     Vec<Pair<Function*, String>> host_exports;
     i64 fn_ids = 0;
     Vec<i32> const_pool;

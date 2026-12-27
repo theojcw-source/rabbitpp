@@ -612,6 +612,13 @@ static void drop_foreign_attributes(Vec<Token>& t, usize from, usize to, bool cx
 static void strip_attributes(LexResult& lx, usize from, bool cxx) {
     Vec<Token>& t = lx.tokens;
     strip_recs = &lx.attrs;
+    // A block type, `R (^name)(args)`, is read as the pointer to a function it is declared like.
+    if constexpr (target_os_macos)
+        for (usize i = from + 1; i + 1 < t.size(); ++i)
+            if (t[i].kind == Tok::Caret && t[i - 1].kind == Tok::LParen
+                && (t[i + 1].kind == Tok::RParen
+                    || (t[i + 1].kind == Tok::Ident && i + 2 < t.size() && t[i + 2].kind != Tok::LParen)))
+                t[i].kind = Tok::Star;
     u32 sym_ai = interner().intern("always_inline"), sym_ai2 = interner().intern("__always_inline__");
     u32 sym_nua = interner().intern("no_unique_address"), sym_nua_mark = interner().intern("__ftl_no_unique_address");
     u32 sym_asm = interner().intern("asm"), sym_asm2 = interner().intern("__asm__"),

@@ -2478,6 +2478,84 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     return false;
 }
 
+// Calls an imported function that takes or returns structures (Module::HostAbi).
+void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out) {
+    using Abi = Module::HostAbi;
+    A64Asm& a = out.a;
+    constexpr u32 saved_x = 16, saved_d = 80, saved = 144;
+    // Where each argument goes: a register, or its place on the stack, packed as macOS packs it.
+    struct Move {
+        u32 from;     // offset from FP of the value, or of the address it is at
+        i32 at;       // offset at that address; -1: the value itself
+        Ty ty;
+        i32 reg;      // -1: on the stack
+        u32 stack;
+    };
+    Vec<Move> moves;
+    u32 in_x = 0, in_d = 0, in_stack = 0, x = 0, d = 0, stack = 0;
+    auto input = [&](bool fp) -> u32 {
+        u32& n = fp ? in_d : in_x;
+        if (n < 8) return (fp ? saved_d : saved_x) + 8 * n++;
+        return saved + 8 * in_stack++;
+    };
+    auto place = [&](u32 from, i32 at, Ty ty, u32 bytes) {
+        u32& n = is_fp(ty) ? d : x;
+        if (n < 8) return moves.push_back({from, at, ty, i32(n++), 0});
+        stack = (stack + bytes - 1) / bytes * bytes;
+        moves.push_back({from, at, ty, -1, stack});
+        stack += bytes;
+    };
+    if (abi.ret.kind != Abi::Scalar) input(false);
+    for (const Abi::Value& v : abi.args) {
+        u32 from = input(v.kind == Abi::Scalar && is_fp(v.ty));
+        if (v.kind == Abi::Scalar) {
+            place(from, -1, v.ty, max<u32>(v.size, 1));
+        } else if (v.kind == Abi::Memory) {
+            place(from, -1, Ty::I64, 8);
+        } else {
+            u32& n = v.kind == Abi::Floats ? d : x;
+            u32 each = v.kind == Abi::Floats ? u32(ty_size(v.ty)) : 8;
+            if (n + v.count > 8) n = 8;
+            for (u32 k = 0; k < v.count; ++k) place(from, i32(k * each), v.ty, each);
+        }
+    }
+    u32 area = (stack + 15) & ~15u;
+    a.ins(sub_imm(1, SP, SP, saved));
+    a.ins(ldstp(false, false, 2, FP, LR, SP, 0));
+    a.ins(mov_sp(FP, SP));
+    for (u32 k = 0; k < 8; k += 2) {
+        a.ins(ldstp(false, false, 2, k, k + 1, FP, i32(saved_x + 8 * k)));
+        a.ins(ldstp(false, true, 2, k, k + 1, FP, i32(saved_d + 8 * k)));
+    }
+    if (area) a.ins(sub_imm(1, SP, SP, area));
+    for (const Move& m : moves) {
+        bool fp = is_fp(m.ty);
+        u32 size = m.ty == Ty::F32 || m.ty == Ty::I32 ? 2 : 3, base = FP, off = m.from;
+        if (m.at >= 0) a.ins(ldst_uimm(3, 1, false, T0, FP, m.from)), base = T0, off = u32(m.at);
+        u32 r = m.reg >= 0 ? u32(m.reg) : fp ? FS0 : T1;
+        a.ins(ldst_uimm(size, 1, fp, r, base, off));
+        if (m.reg < 0) a.ins(ldst_uimm(size, 0, fp, r, SP, m.stack));
+    }
+    if (abi.ret.kind == Abi::Memory) a.ins(ldst_uimm(3, 1, false, X8, FP, saved_x));
+    emit_call(out, abi.target);
+    if (abi.ret.kind == Abi::Floats || abi.ret.kind == Abi::Words) a.ins(ldst_uimm(3, 1, false, T0, FP, saved_x));
+    if (abi.ret.kind == Abi::Floats)
+        for (u32 k = 0, n = u32(ty_size(abi.ret.ty)); k < abi.ret.count; ++k)
+            a.ins(ldst_uimm(n == 4 ? 2 : 3, 0, true, k, T0, k * n));
+    if (abi.ret.kind == Abi::Words)
+        for (u32 at = 0; at < abi.ret.size;) {
+            u32 left = abi.ret.size - at, r = at / 8;
+            u32 size = left >= 8 ? 3 : left >= 4 ? 2 : left >= 2 ? 1 : 0;
+            a.ins(ldst_uimm(size, 0, false, r, T0, at));
+            at += 1u << size;
+            if (at % 8 && at < abi.ret.size) a.ins(ubfm(1, r, r, 8u << size, 63));
+        }
+    a.ins(mov_sp(SP, FP));
+    a.ins(ldstp(true, false, 2, FP, LR, SP, 0));
+    a.ins(add_imm(1, SP, SP, saved));
+    a.ins(ret());
+}
+
 void generate(Function* f, const Module& m, FuncCode& out, bool optimized) {
     codegen_fn = f->name.c_str();
     if (emit_handwritten(f, m, out)) return;
@@ -2601,6 +2679,15 @@ void Executable::write(const char* path) {
         m.funcs[k]->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
+    }
+    for (auto& [f, abi] : m.host_abis) {
+        FuncCode fc;
+        emit_host_thunk(abi, fc);
+        while (text.size() % 16) text.push_back(0);
+        usize base = text.size();
+        f->text_pos = i64(base);
+        text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
+        add(base, fc.data, fc.calls, nullptr);
     }
     link.code = text.data(), link.code_size = text.size();
     write_executable(path, link, m);
