@@ -3281,6 +3281,12 @@ struct Preprocessor {
     }
     template <class Seq>
     bool try_expand_from(const Token& t, const Seq& seq, usize& k) {
+        // Apple's math.h makes macros of what is also std::isfinite.
+        if (lex_options.objc && k && seq[k - 1].kind == Tok::ColonColon) {
+            static const u32 kept[] = {interner().intern("isfinite"), interner().intern("isnan"), interner().intern("isinf"),
+                                       interner().intern("signbit"), interner().intern("isnormal"), interner().intern("fpclassify")};
+            if (std::ranges::contains(kept, t.sym)) return false;
+        }
         static const u32 sym_ndebug = interner().intern("NDEBUG");
         tail_space = false;
         if (in_condition && t.sym == sym_defined && t.kind == Tok::Ident) [[unlikely]]

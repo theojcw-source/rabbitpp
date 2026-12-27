@@ -1861,7 +1861,7 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
             if (lib_base_of(rt->base, lt->base, &off)) l = upcast(l, rt->base);
             else if (lib_base_of(lt->base, rt->base, &off)) r = upcast(r, lt->base);
         }
-        if (lt->is_ptr() && rt->is_ptr() && distinct_pointees(operand_type(l), operand_type(r))) {
+        if (lt->is_ptr() && rt->is_ptr() && !(objc_pointer(lt) && objc_pointer(rt)) && distinct_pointees(operand_type(l), operand_type(r))) {
             if (sfinae_fails()) return int_lit(0, int_type, loc);
             fatal(loc, "comparison between distinct pointer types '{}' and '{}' lacks a cast",
                   Types::display(lt), Types::display(rt));

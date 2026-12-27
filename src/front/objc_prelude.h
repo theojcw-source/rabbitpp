@@ -21,7 +21,7 @@ template <class T> using __ftl_p = std::decay_t<T>;
 
 extern "C" {
 void* __ftl_host_address(void*);
-id objc_getClass(const char*);
+Class objc_getClass(const char*);
 Class objc_allocateClassPair(Class, const char*, unsigned long);
 void objc_registerClassPair(Class);
 bool class_addMethod(Class, SEL, IMP, const char*);
@@ -150,6 +150,7 @@ struct __ftl_sync {
     template <class T> explicit __ftl_sync(T* x) : o((id)x) { objc_sync_enter(o); }
     ~__ftl_sync() { objc_sync_exit(o); }
 };
+inline void* __ftl_block_copy(void* o) { return __ftl_msgsend<id>(o, sel_registerName("copy")); }
 template <class T> T* __ftl_copy(T* o) { return o ? (T*)__ftl_msgsend<id>((void*)o, sel_registerName("copy")) : nullptr; }
 template <class... T> NSArray* __ftl_array(T... x) {
     id v[sizeof...(T) + 1] = {(id)x...};
@@ -220,8 +221,13 @@ struct __ftl_block_layout {
         void* dispose;
     }* d;
 };
+template <class...> struct __ftl_first_of { using type = int; };
+template <class A, class... B> struct __ftl_first_of<A, B...> { using type = A; };
+template <class... A> using __ftl_first = typename __ftl_first_of<A...>::type;
 template <class F> struct __ftl_blk;
+inline void* __ftl_block_copy(void*);
 template <class R, class... A> struct __ftl_blk<R(A...)> : __ftl_block_layout {
+    __ftl_blk* m_copy() const { return (__ftl_blk*)__ftl_block_copy((void*)this); }
     using result = R;
     R operator()(A... a) const { return ((R (*)(const void*, A...))this->invoke)(this, a...); }
 };
@@ -256,3 +262,4 @@ template <class T> struct __ftl_shared {
     }
 };
 template <class T> __ftl_shared<T> __ftl_boxed(T& v) { return {std::move(v)}; }
+struct __ftl_prelude_end;

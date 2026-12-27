@@ -2219,7 +2219,8 @@ Expr* Parser::field_of(Expr* e, u32 off, const Field* fd, bool xv, const SrcLoc*
 
 // `x.y` on an object: a message, `[x y]`; `x.y = v` is `[x setY:v]`.
 Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
-    String n(interner().name(expect(Tok::Ident).sym));
+    String n(is(Tok::KwClass) ? "class" : interner().name(peek().sym));
+    if (!accept(Tok::KwClass)) expect(Tok::Ident);
     auto send = [&](Expr* to, const String& m, Vec<Expr*> args) {
         return method_call(deref(to, loc), interner().intern(m), args, loc);
     };
@@ -2254,10 +2255,19 @@ Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
     return comma(keep, send(var_ref(o, loc), set, {cast(binary(k, old, v, loc), t)}));
 }
 
+// `x[i]` and `x[i] = v` on an array or a dictionary.
+Expr* Parser::objc_subscript(Expr* e, Expr* i, SrcLoc loc) {
+    bool keyed = i->ty->kind == TypeKind::Ptr || i->ty->is_class();
+    auto send = [&](const char* m, Vec<Expr*> args) { return method_call(deref(e, loc), interner().intern(m), args, loc); };
+    if (!accept(Tok::Assign)) return send(keyed ? "m_objectForKeyedSubscript_" : "m_objectAtIndexedSubscript_", {i});
+    Expr* v = assignment();
+    return send(keyed ? "m_setObject_forKeyedSubscript_" : "m_setObject_atIndexedSubscript_", {v, i});
+}
+
 Type* Parser::block_type(Type* fn, SrcLoc loc) {
     static const u32 name = interner().intern("__ftl_blk");
     const Entry* e = lookup(name);
-    if (!e || e->kind != EntryKind::Template) fatal(loc, "Objective-C: block types need objc_prelude.h");
+    if (!e || e->kind != EntryKind::Template) fatal(loc, "Objective-C: block types need objc_prelude.h ({})", e ? int(e->kind) : -1);
     return ptr(instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{fn}}));
 }
 
@@ -2284,6 +2294,10 @@ Expr* Parser::postfix_full(Expr* e) {
                 i = is(Tok::LBrace) && cxx() ? initializer() : expression();
             }
             expect(Tok::RBrack);
+            if (objc_pointer(e->ty)) {
+                e = objc_subscript(e, i, loc);
+                continue;
+            }
             e = finish_subscript(e, i, loc);
         } else if (is(Tok::LParen)) {
             CallSyntax syntax{loc, adl_sym_, e == adl_ref_};
@@ -2295,6 +2309,12 @@ Expr* Parser::postfix_full(Expr* e) {
             bool arrow = next().kind == Tok::Arrow;
             if (!arrow && objc_pointer(e->ty)) {
                 e = objc_property(e, loc);
+                continue;
+            }
+            if (arrow && objc_pointer(e->ty) && is(Tok::Ident) && interner().name(peek().sym).starts_with("_") && !interner().name(peek().sym).starts_with("__i")
+                && peek(1).kind != Tok::LParen) {      // an instance variable
+                Vec<Expr*> none;
+                e = method_call(deref(e, loc), interner().intern("__i_" + String(interner().name(next().sym))), none, loc);
                 continue;
             }
             bool of_prvalue = !arrow && cxx() && e->ty->is_struct() && is_rvalue(e);

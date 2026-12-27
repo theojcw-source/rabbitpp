@@ -4127,6 +4127,7 @@ class Parser {
     }
     Type* block_type(Type* fn, SrcLoc loc);
     Expr* objc_property(Expr* e, SrcLoc loc);
+    Expr* objc_subscript(Expr* e, Expr* i, SrcLoc loc);
     bool x87_ld() const { return x87_long_double; }
     static Type* c_wchar_type() { return arch_info.wchar_signed ? int_type : uint_type; }
     static bool is_sf(const Type* t) { return t->is_struct() && t->sd && t->sd->name - S___ftl_ld < 4u; }
