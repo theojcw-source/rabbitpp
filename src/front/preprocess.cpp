@@ -902,7 +902,7 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
     if (included("sys/stat.h"))
         text("st_atimespec st_atim\nst_mtimespec st_mtim\nst_ctimespec st_ctim\n");
     if (included("fcntl.h"))
-        text("F_RDADVISE 44\nF_RDAHEAD 45\nF_NOCACHE 48\nF_GETPATH 50\nF_FULLFSYNC 51\n");
+        text("F_RDADVISE 44\nF_RDAHEAD 45\nF_NOCACHE 48\nF_GETPATH 50\nF_FULLFSYNC 51\nF_SETNOSIGPIPE 73\nF_GETNOSIGPIPE 74\n");
     if (included("mach/mach.h") || included("mach/mach_init.h") || included("mach/task.h") || included("mach/vm_map.h")
         || included("mach/semaphore.h") || included("mach/mach_error.h") || included("mach/vm_statistics.h"))
         text("KERN_SUCCESS 0\nKERN_INVALID_ARGUMENT 4\nKERN_FAILURE 5\nKERN_ABORTED 14\nKERN_OPERATION_TIMED_OUT 49\n"

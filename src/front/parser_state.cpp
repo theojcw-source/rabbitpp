@@ -970,6 +970,9 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
                 || (kind == EntryKind::Type && same_type_cv(static_cast<Type*>(stack.back().p), static_cast<Type*>(p))))
             && (stack.back().value == value || kind == EntryKind::Type)
         )
+        // A header's enumeration that another file reads under a tag of its own (`#define Tag Other`).
+        && !(tu_main_lines_ && kind == EntryKind::EnumConst && stack.back().kind == kind && stack.back().value == value
+             && depth() == 0 && !in_tu_main(loc.line ? loc : peek().loc()))
         && !(
             kind == EntryKind::Template && stack.back().kind == EntryKind::Type
             && static_cast<Type*>(stack.back().p)->is_class() && static_cast<Type*>(stack.back().p)->sd->tmpl == p

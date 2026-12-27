@@ -10,7 +10,10 @@ namespace Ftl::IR {
 bool host_callable(const Func* f) {
     auto fits = [](Type* t) {
         return (t->is_scalar() && t->size <= 8) || (t->kind == TypeKind::Ref && !t->copy_in)
-            || (t->kind == TypeKind::Ref && t->base->is_struct() && trivially_copyable(t->base));
+            || (t->kind == TypeKind::Ref && t->base->is_struct() && trivially_copyable(t->base))
+            // A counted pointer to an object arrives as the pointer, lent by the caller.
+            || (t->kind == TypeKind::Ref && t->base->is_struct() && t->base->sd && t->base->size == 8
+                && interner().name(t->base->sd->name).starts_with("__ftl_strong"));
     };
     Type* r = f->ty->base;
     return f->body && !f->runtime && !f->va && !f->ty->variadic && !f->dispatcher && (!f->hidden || (f->hidden == 1 && f->ty->base->is_struct()))
@@ -120,7 +123,9 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
         for (const Func* f : prog.func_ids) {
             Module::HostAbi& abi = mod.host_callbacks.emplace_back();
             Function* irf = prog.host_calls_back && host_callable(f) ? irf_of(f) : nullptr;
-            if (!irf) continue;
+            if (!irf) {
+                continue;
+            }
             abi.target = host_wrapper(irf, false);
             mod.funcs.push_back(abi.target);
             const bool sret = f->ty->base->is_struct();

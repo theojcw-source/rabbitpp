@@ -54,6 +54,7 @@ template <class T> struct __ftl_promote {
     using type = std::conditional_t<std::is_floating_point_v<T>, double,
                                     std::conditional_t<std::is_pointer_v<T>, T, std::conditional_t<std::is_signed_v<T>, long, unsigned long>>>;
 };
+template <> struct __ftl_promote<std::nullptr_t> { using type = void*; };
 template <class T> using __ftl_promoted = typename __ftl_promote<std::decay_t<T>>::type;
 
 // How a C++ value travels in a message: a reference as a pointer, a class that is not plain bytes by its address.
@@ -65,9 +66,11 @@ template <class T> struct __ftl_out {      // &x given as NSError**
     mutable T* tmp = nullptr;
     mutable bool used = false;
     __ftl_out(__ftl_strong<T>* x) : s(x) {}
-    operator T**() const { tmp = s->p, used = true; return &tmp; }
+    // The variable itself is written, for what follows the call in the same expression to read it; what is
+    // written there is not owned: the end of the expression retains it, and gives back what it replaced.
+    operator T**() const { tmp = s->p, used = true; return &s->p; }
     operator __ftl_strong<T>*() const { return s; }
-    ~__ftl_out() { if (used && tmp != s->p) *s = tmp; }
+    ~__ftl_out() { if (used && tmp != s->p) objc_retain((id)s->p), objc_release((id)tmp); }
 };
 template <class T> struct __ftl_strong {
     T* p = nullptr;

@@ -3316,8 +3316,10 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
         && !(e->kind == ExprKind::Assign && e->ty->is_class()) && !(comma_last(e)->kind == ExprKind::Var && (comma_last(e)->var->prvalue || comma_last(e)->var->is_temp))
         && designates_lvalue(e) && !in_runtime())
         e = lvalue_node(e);
-    if (e && lex_options.arc && objc_pointer(e->ty) && (fn_->ty->base == auto_ret_ || (fn_->ret_by_auto && objc_counted(fn_->ty->base))))
-        e = explicit_cast(e, objc_strong(e->ty, loc));
+    if (e && lex_options.arc && objc_pointer(e->ty) && (fn_->ty->base == auto_ret_ || (fn_->ret_by_auto && objc_counted(fn_->ty->base)))) {
+        Vec<Expr*> one{e};
+        e = finish_class_cast(objc_strong(e->ty, loc), one, nullptr, false, loc);
+    }
     if (fn_->ty->base == auto_ret_ || fn_->ty->base == auto_ref_ret_ || fn_->ty->base == decltype_auto_ret_) {
         fn_->ret_by_auto = fn_->ty->base == auto_ret_, fn_->written_auto = written_auto(fn_);
         deduce_return(e, parens, id_var);

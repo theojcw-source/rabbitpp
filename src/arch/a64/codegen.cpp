@@ -2502,6 +2502,7 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
         Ty ty;
         i32 reg;      // -1: on the stack
         u32 stack;
+        u32 bytes;    // what it takes there
         bool code = false;
     };
     Vec<Move> moves;
@@ -2513,9 +2514,9 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
     };
     auto place = [&](u32 from, i32 at, Ty ty, u32 bytes) {
         u32& n = is_fp(ty) ? d : x;
-        if (n < 8) return moves.push_back({from, at, ty, i32(n++), 0});
+        if (n < 8) return moves.push_back({from, at, ty, i32(n++), 0, bytes});
         stack = (stack + bytes - 1) / bytes * bytes;
-        moves.push_back({from, at, ty, -1, stack});
+        moves.push_back({from, at, ty, -1, stack, bytes});
         stack += bytes;
     };
     if (abi.ret.kind != Abi::Scalar) input(false);
@@ -2553,7 +2554,7 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
         if (m.at >= 0) a.ins(ldst_uimm(3, 1, false, T0, FP, m.from)), base = T0, off = u32(m.at);
         u32 r = m.reg >= 0 ? u32(m.reg) : fp ? FS0 : T1;
         a.ins(ldst_uimm(size, 1, fp, r, base, off));
-        if (m.reg < 0) a.ins(ldst_uimm(size, 0, fp, r, SP, m.stack));
+        if (m.reg < 0) a.ins(ldst_uimm(m.bytes == 8 ? 3 : m.bytes == 4 ? 2 : m.bytes == 2 ? 1 : 0, 0, fp, r, SP, m.stack));
     }
     // The pointers to functions, last to first: the registers already loaded are saved around the call.
     if (std::ranges::any_of(abi.args, [](const Abi::Value& v) { return v.kind == Abi::Code; })) {
