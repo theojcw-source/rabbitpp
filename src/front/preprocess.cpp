@@ -2755,7 +2755,7 @@ struct Preprocessor {
         } else if (d == "error") {
             error(loc, "#error {}", directive_text());
             skip_line();
-        } else if (program_files && (d == "include" || d == "include_next")) {
+        } else if (program_files && (d == "include" || d == "include_next" || (lex_options.objc && d == "import"))) {
             Vec<Token> raw;
             while (!at_line_end()) raw.push_back(in[i++]);
             Vec<Token> ex = expand_tokens(raw);
@@ -2766,7 +2766,7 @@ struct Preprocessor {
             for (usize k = 1; angle && k < ex.size() && ex[k].kind != Tok::Gt; ++k) name += spell(ex[k]);
             if (name.empty() && !quoted)
                 fatal(loc, "#{} expects \"FILENAME\" or <FILENAME>", String(d));
-            include_named(loc, name, angle, d == "include_next");
+            include_named(loc, name, angle, d == "include_next", d == "import");
         } else if (d == "include" || d == "include_next") {
             fatal(loc, "#{} with a computed name is not supported in library text", String(d));
         } else {
@@ -3778,7 +3778,7 @@ struct Preprocessor {
     bool saving_target = false;
     void begin_unit() {
         const ProgramFiles::UnitFiles& u = program_files->units[unit_at];
-        std::ranges::fill(once, 0);
+        std::ranges::fill(once, 0), entered.clear();
         ns_open.clear(), ns_scanned = dst->size();
         expansion_line = 0;
         line_states.clear(), open_ifs.clear();
@@ -3851,19 +3851,19 @@ struct Preprocessor {
     }
     void include_program_file(SrcLoc loc) {
         auto f = i32(in[i].ival);
-        bool angle = in[i].suffix & 1, next = in[i].suffix & 2;
+        bool angle = in[i].suffix & 1, next = in[i].suffix & 2, import = in[i].suffix & 4;
         ++i;
         if (f == ProgramFiles::Unseen) {
             String name = lx.strings[in[i++].str].substr(1);
             skip_line();
-            return include_named(loc, name, angle, next);
+            return include_named(loc, name, angle, next, import);
         }
         skip_line();
-        include_file(loc, f);
+        include_file(loc, f, import);
     }
-    void include_named(SrcLoc loc, const String& name, bool angle, bool next) {
+    void include_named(SrcLoc loc, const String& name, bool angle, bool next, bool import = false) {
         i32 f = program_files->late(program_files->resolver, cur_file, name, angle, next);
-        if (f != ProgramFiles::Builtin) return include_file(loc, f);
+        if (f != ProgramFiles::Builtin) return include_file(loc, f, import);
         Vec<Token>& v = late_builtin.emplace_back();
         ProgramFiles* was = exchange(lex_options.files, nullptr);
         String text = "#include <" + name + ">\n";
@@ -3874,7 +3874,33 @@ struct Preprocessor {
         frames.push_back({in, i, cur_file, open_ifs.size(), std::move(own)});
         in = TokenSpan(v), i = 0;
     }
-    void include_file(SrcLoc loc, i32 f) {
+    // The files #import named: whoever includes one, it is read once, as after #pragma once.
+    Vec<u8> imported, entered;
+    // The files read inside a shared one: a program that takes it back has read them too.
+    Vec<Vec<u32>> read_entered;
+    void note_entered(u32 id) {
+        if (!lex_options.objc) return;
+        for (const OpenRead& r : open_reads) {
+            if (read_entered.size() <= r.n) read_entered.resize(r.n + 1);
+            read_entered[r.n].push_back(id);
+        }
+    }
+    void enter_again(u32 n) {
+        if (n >= read_entered.size()) return;
+        const Vec<u32> ids = read_entered[n];
+        entered.resize(program_files->id_file.size(), 0);
+        for (u32 id : ids) {
+            if (!exchange(entered[id], u8{1})) note_entered(id);
+            if (id < imported.size() && imported[id]) once[id] = 1;
+        }
+    }
+    bool id_imported(u32 file) const {
+        u32 id = program_files->id[file];
+        return id < imported.size() && imported[id];
+    }
+    bool once_only(u32 file) { return id_imported(file) || has_pragma_once(file);
+    }
+    void include_file(SrcLoc loc, i32 f, bool import = false) {
         if (f == ProgramFiles::EmptyName) fatal(loc, "empty file name in #include");
         if (f < 0) fatal(loc, "'{}' file not found", program_files->missing[-3 - f]);
         if (in_args) fatal(loc, "#include among a macro's arguments is not supported by FTLC yet");
@@ -3882,10 +3908,18 @@ struct Preprocessor {
         program_files->taken.push_back({loc.line, file});
         u32 twin = program_files->id_file[program_files->id[file]];
         once.resize(program_files->id_file.size()), guards.resize(program_files->id.size(), ~u32{0});
+        if (import) {
+            u32 id = program_files->id[file];
+            if (id < entered.size() && entered[id]) once[id] = 1;
+            imported.resize(program_files->id_file.size(), 0), imported[id] = 1;
+        }
+        entered.resize(program_files->id_file.size(), 0), entered[program_files->id[file]] = 1;
         if (sharing() && !shared_include(file, twin)) return;
         if (once[program_files->id[file]] || (guard_of(twin) && macros.contains(guards[twin]))) return;
+        if (id_imported(file)) once[program_files->id[file]] = 1;
         if (frames.size() >= 200) fatal(loc, "#include nested too deeply (200 levels)");
         if (sharing()) open_read(file);
+        note_entered(program_files->id[file]);
         frames.push_back({in, i, cur_file, open_ifs.size(), std::move(own)});
         program_files->pushed.push_back(file);
         in = reading(file);
@@ -4357,7 +4391,7 @@ struct Preprocessor {
         for (OpenRead& r : open_reads) r.included.insert(id);
         ReadGuard& rg = read_guard_of(file);
         u32 g = rg.plain ? rg.sym : 0, bg = rg.plain ? 0 : rg.sym;
-        bool po = has_pragma_once(file);
+        bool po = once_only(file);
         bool reread = g && !po && !is_defined(g);
         if (reread) once[id] = 0;
         bool skip = once[id] || (guard_of(twin) && macros.contains(guards[twin]));
@@ -4382,6 +4416,7 @@ struct Preprocessor {
         if (n) {
             reuse(n, guard);
             share_read(n);
+            enter_again(n);
         }
         if (hit) {
             once[id] = 1;
@@ -4392,6 +4427,7 @@ struct Preprocessor {
             bool rest = rg.closing_rest && !unit_files.contains(id);
             reuse(same, bg);
             share_read(same);
+            enter_again(same);
             no_new_read = true;
             if (rest) return false;
         }
@@ -4401,7 +4437,7 @@ struct Preprocessor {
     void open_read(u32 file) {
         ReadGuard& rg = read_guard_of(file);
         u32 g = rg.plain ? rg.sym : 0, bg = rg.plain ? 0 : rg.sym;
-        bool po = has_pragma_once(file);
+        bool po = once_only(file);
         usize c = cond_now();
         if (no_new_read || !(g || po || (c == 0 && bg))) return;
         note_plain();

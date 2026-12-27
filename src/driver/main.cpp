@@ -89,33 +89,6 @@ void dep_list(String& d, const Vec<String>& includes, const Vec<String>& loads, 
 }
 
 [[noreturn]] void usage(const char* problem, const char* arg, bool usage_line = false);
-// An Objective-C file's text: #import is #include, and a header is read once.
-String objc_text(StringView s) {
-    // #import reads a header once; C and C++ headers have their own guards.
-    bool objc = s.starts_with("@") || s.find("\n@") != StringView::npos || s.find("#import") != StringView::npos || s.find("# import") != StringView::npos;
-    String r = objc ? "#pragma once\n" : "\n";
-    r.reserve(s.size() + 256);
-    for (usize i = 0; i < s.size();) {
-        usize e = min(s.find('\n', i), s.size() - 1) + 1;
-        StringView line = s.substr(i, e - i);
-        usize h = line.find_first_not_of(" \t");
-        if (h != StringView::npos && line[h] == '#') {
-            usize w = line.find_first_not_of(" \t", h + 1);
-            if (w != StringView::npos && line.substr(w).starts_with("import")) {
-                r += "#include", r += line.substr(w + 6);
-                i = e;
-                continue;
-            }
-        }
-        r += line;
-        i = e;
-    }
-    return r;
-}
-String objc_main(StringView s) {
-    String r = objc_text(s);
-    return r.substr(r.find('\n') + 1);
-}
 
 [[noreturn]] __attribute__((format(printf, 1, 2))) void option_error(const char* fmt, ...);
 
@@ -992,7 +965,6 @@ Options parse_args(int argc, char** argv) {
             o.predefs += "#define __FTL_ARC 1\n#undef __unsafe_unretained\n#undef __autoreleasing\n";
         } else if (a == "-fobjc") {
             Ftl::lex_options.objc = true;
-            included_text_filter = objc_text;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
                          "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
                          "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n";
@@ -1441,7 +1413,7 @@ TextScan scan_text(StringView src, bool plugins = true) {
             if (*q == '#') {
                 const char* d = q + 1;
                 while (d < e && (*d == ' ' || *d == '\t')) ++d;
-                if (usize(e - d) >= 7 && std::memcmp(d, "include", 7) == 0)
+                if (usize(e - d) >= 7 && (std::memcmp(d, "include", 7) == 0 || (Ftl::lex_options.objc && std::memcmp(d, "import ", 7) == 0)))
                     r.includes.push_back(usize(d - 1 - b));
                 continue;
             }
@@ -2071,7 +2043,6 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.path = canonical_path(path);
     u.shown = std::strcmp(path, "-") == 0 ? "<stdin>" : path;
     u.src = read_source(path);
-    if (Ftl::lex_options.objc) u.src = objc_main(u.src);
     u.predefs = opt.predefs;
     if (dirs) u.include_dirs = *dirs;
     else
@@ -3015,7 +2986,6 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         parse_setup.foreign_lines = &foreign_main_lines;
     } else {
         src = units ? (*units)[0].src : read_source(opt.input);
-        if (Ftl::lex_options.objc && !units) src = objc_main(src);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);

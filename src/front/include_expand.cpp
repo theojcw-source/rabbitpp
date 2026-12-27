@@ -900,9 +900,10 @@ struct IncludePlan : Ftl::ProgramFiles {
                     else if ((dead = groups.back() == 1)) dead_text.push_back({at(h), at(e)});
                     continue;
                 }
-                if (!rest.starts_with("include")) continue;
+                bool import = Ftl::lex_options.objc && rest.starts_with("import");
+                if (!import && !rest.starts_with("include")) continue;
                 bool next = rest.starts_with("include_next");
-                usize kw = next ? 12 : 7, q = kw;
+                usize kw = next ? 12 : import ? 6 : 7, q = kw;
                 if (kw < rest.size() && is_ident_char(rest[kw])) continue;
                 while (q < rest.size() && blank(rest[q])) ++q;
                 if (q >= rest.size()) continue;
