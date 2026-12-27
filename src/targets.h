@@ -130,7 +130,8 @@ inline constexpr bool target_min_is_x86 = per_arch(true, true, false);
 inline constexpr bool target_has_fp_to_u64 = per_arch(false, false, true);
 inline constexpr bool target_has_overflow_flags = per_arch(true, true, false);
 inline constexpr bool target_has_two_word_return = per_arch(true, true, true);
-inline constexpr bool target_bitfields_aapcs = per_arch(false, true, false);
+// Apple's arm64 does not let an unnamed bit-field raise a structure's alignment; AAPCS does.
+inline constexpr bool target_bitfields_aapcs = per_arch(false, true, false) && !target_os_macos;
 inline constexpr bool target_aggregates_word_aligned = per_arch(false, true, false);
 inline constexpr bool target_has_stack_protector = per_arch(true, false, false);
 inline constexpr bool target_clear_cache_is_noop = per_arch(true, false, true);

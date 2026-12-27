@@ -2010,6 +2010,37 @@ Expr* Parser::finish_sizeof(Expr* e, const SizeofSyntax& syntax) {
     return finish_sizeof(e->ty, loc);
 }
 
+// C: '(union U)v' (GNU), or an argument for a transparent_union: a union whose member of v's type holds v.
+Expr* Parser::union_from(Expr* v, Type* to, bool arg) {
+    if (cxx()) return nullptr;
+    if (arg) to = unref(to);
+    if (!to->is_struct() || !to->sd || !to->sd->is_union || (arg && !to->sd->transparent)) return nullptr;
+    Type* from = Types::unqual(v->ty);
+    if (same_type(from, Types::unqual(to))) return nullptr;
+    if (from->kind == TypeKind::Array || from->kind == TypeKind::Func) v = rvalue(v), from = Types::unqual(v->ty);
+    const Field* to_field = nullptr;
+    for (const Field& f : to->sd->fields)
+        if (f.name && !f.bit_width && same_type(Types::unqual(f.ty), from)) {
+            to_field = &f;
+            break;
+        }
+    if (arg && !to_field)
+        for (const Field& f : to->sd->fields)
+            if (f.name && f.ty->is_ptr()
+                && ((from->is_ptr() && (from->base->kind == TypeKind::Void || f.ty->base->kind == TypeKind::Void
+                                        || same_type(Types::unqual(f.ty->base), Types::unqual(from->base))))
+                    || (v->kind == ExprKind::Int && v->ival == 0))) {
+                to_field = &f;
+                break;
+            }
+    if (!to_field) return nullptr;
+    Expr* list = mk(ExprKind::InitList, void_type, v->loc), *d = mk(ExprKind::Desig, void_type, v->loc);
+    d->ival = to_field->name;
+    d->a = v;
+    list->args().push_back(d);
+    return finish_compound_literal(to, list, {v->loc, false, false});
+}
+
 Expr* Parser::finish_compound_literal(Type* t, Expr* list, const CompoundLiteralSyntax& syntax) {
     SrcLoc loc = syntax.loc;
     t = complete_array(t, list);
@@ -4262,6 +4293,19 @@ Expr* Parser::primary_full() {
             return concept_id_expr(loc);
         }
     }
+    if (!cxx() && (c_permissive || c_stdc_version < 199901) && !in_runtime() && fn_ && peek().kind == Tok::Ident
+        && peek(1).kind == Tok::LParen && !lookup(peek().sym) && !builtin_name(peek().sym)
+        && !interner().name(peek().sym).starts_with("__")) {
+        Type* ft = func(int_type, {}, false);
+        ft->noproto = true;
+        Vec<Var*> none;
+        bool sv = exchange(force_global_, true);
+        block_fn_decl_ = true;
+        Func* f = declare_func(peek().sym, ft, loc, none);
+        block_fn_decl_ = false;
+        force_global_ = sv;
+        if (const Entry* e = lookup(peek().sym); !e || e->depth != depth()) declare(peek().sym, EntryKind::Func, f, 1, loc);
+    }
     if (peek().kind == Tok::Ident && !memo_lookup(peek().sym)) {
         StringView n = interner().name(peek().sym);
         if (Expr* r = floatn_call(n, loc)) return r;
@@ -5741,8 +5785,8 @@ Expr* Parser::gcc_builtin(StringView name, SrcLoc loc) {
     }
     if (name == "__builtin_frame_address" || name == "__builtin_return_address") {
         auto a = call_args();
-        if (a.size() != 1 || const_int(a[0]) != 0)
-            fatal(loc, "{}: only level 0 is supported", name);
+        if (a.size() != 1 || const_int(a[0]) < 0) fatal(loc, "{} needs a constant level", name);
+        if (const_int(a[0]) != 0) return cast(int_lit(0, long_type, loc), ptr(void_type));
         return cast(asm_expr(name.ends_with("frame_address") ? AsmOp::FrameAddr : AsmOp::ReturnAddr, 0, {}, loc),
                     ptr(void_type));
     }

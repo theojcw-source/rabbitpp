@@ -134,6 +134,10 @@ enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufFallthrough = 1 };
 enum : u8 { SufCounted = 0x10, SufBlock = 0x20 };       // on the `*` read for the `^` of a block type
 
+// On 'struct', 'class' and 'union' a token's suffix is the value of #pragma pack, with these bits for the
+// attributes ms_struct and transparent_union.
+inline constexpr u8 suf_ms_struct = 0x80, suf_transparent = 0x40;
+
 struct Token {
     Tok kind;
     u8 suffix;

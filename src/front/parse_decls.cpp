@@ -555,6 +555,7 @@ DeclSpec Parser::decl_spec() {
 
 DeclSpec Parser::decl_spec_impl(Type* base) {
     DeclSpec ds;
+    usize ds_from = pos_;
     auto placeholder = [&] {
         usize k2;
         if (!constrained_placeholder_end(&k2)) return false;
@@ -1282,6 +1283,11 @@ Expr* e = expression();
             fatal(peek().loc(), "'__import' can only appear at namespace scope");
         else if (const UnsupportedFeature* np = is(Tok::Ident) && !diag_quiet() ? unsupported_name(interner().name(peek().sym)) : nullptr)
             fatal_unsupported(peek().loc(), *np);
+        else if (!cxx() && (c_permissive || c_stdc_version < 199901) && !in_runtime() && is(Tok::Ident) && !typedef_named(peek().sym)
+                 && (depth() == 0 ? peek(1).kind == Tok::LParen || (pos_ > ds_from && (peek(1).kind == Tok::Semi || peek(1).kind == Tok::Assign
+                                                                                       || peek(1).kind == Tok::Comma || peek(1).kind == Tok::LBrack))
+                                  : pos_ > ds_from))
+            base = int_type;      // C89: 'main() {', 'static n;'
         else if (String why = not_a_type_name(); !why.empty())
             fatal(peek().loc(), "{}", why);
         else
@@ -1594,7 +1600,7 @@ Type* Parser::struct_spec() {
         if (st->sd->complete && st->sd->def_pos && st->sd->def_pos >= user_start_ && !anon && class_redefined(st, name_at)) return st;
         st->sd->def_pos = u32(pos_), st->sd->def_unit = u32(tu_count_);
         if (cxx_td_key && cxx()) tags_.try_emplace(cxx_td_key, st);
-        packed_body_ = packed ? packed_attr : pragma_pack;
+        packed_body_ = packed ? packed_attr | (pragma_pack & packed_ms) | pragma_pack << 16 : pragma_pack;
         class_body(st, name);
         for (;;) {
             while (is_ident(S___ftl_packed)) next();

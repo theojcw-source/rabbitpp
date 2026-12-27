@@ -953,6 +953,7 @@ Expr* Parser::cplx_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
 }
 
 Expr* Parser::explicit_cast(Expr* e, Type* to) {
+    if (Expr* u = union_from(e, to, false)) return u;
     if (sf_excess(e)) e->vec_elem = false;
     if (is_sf(to) && e->ty->is_enum) e = cast(e, promote(e->ty));
     if (!e->ty->is_class()) {
@@ -1311,6 +1312,7 @@ bool Parser::lvalue_operand(const Expr* e) {
 }
 
 Expr* Parser::convert_arg(Expr* e, Type* to) {
+    if (Expr* u = union_from(e, to, true)) e = u;
     if (comma_func_ref(e)) [[unlikely]]
         return comma(e->a, convert_arg(e->b, to));
     if (e->ty->atomic && e->ty->is_struct() && !cxx() && fn_) [[unlikely]] {

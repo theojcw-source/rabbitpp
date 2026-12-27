@@ -2097,7 +2097,7 @@ struct Preprocessor {
             "returns_nonnull", "alloc_size", "vector_size", "mode", "alias", "alloc_align", "artificial",
             "assume_aligned", "externally_visible", "format_arg", "gnu_inline", "init_priority", "leaf", "naked",
             "no_instrument_function", "no_stack_protector", "noclone", "nocommon", "nothrow", "sentinel", "target",
-            "tls_model"};
+            "tls_model", "ms_struct", "transparent_union"};
         return any_of(gnu, [&](const char* g) { return a == g; });
     }
     bool eval_condition() {
@@ -2714,7 +2714,7 @@ struct Preprocessor {
                 dst->push_back(t);
             };
             static const u32 sym_gcc = interner().intern("GCC"), sym_unroll = interner().intern("unroll");
-            if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "pack") {
+            if (!at_line_end() && in[i].kind == Tok::Ident && (interner().name(in[i].sym) == "pack" || interner().name(in[i].sym) == "ms_struct")) {
                 String text;
                 for (; !at_line_end(); ++i) text += spell(in[i]);
                 pragma_operator(in[i - 1], std::move(text));

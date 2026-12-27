@@ -277,8 +277,15 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
                         }
                         if (x.kind == Tok::KwStruct || x.kind == Tok::KwClass
                             || (x.kind == Tok::Ident && x.sym == S_union))
-                            toks[k].suffix = pack;
+                            toks[k].suffix = u8((toks[k].suffix & (suf_ms_struct | suf_transparent)) | pack);
                     }
+                }
+                if (StringView s(out.strings[toks[r + 2].str]); s.starts_with("ms_struct")) {
+                    bool on = s.ends_with("on");
+                    for (usize k = r + 4; k < toks.size() && !(toks[k].kind == Tok::Ident && toks[k].sym == sym_tu_end); ++k)
+                        if (toks[k].kind == Tok::KwStruct || toks[k].kind == Tok::KwClass
+                            || (toks[k].kind == Tok::Ident && toks[k].sym == S_union))
+                            toks[k].suffix = u8((toks[k].suffix & ~suf_ms_struct) | (on ? suf_ms_struct : 0));
                 }
                 StringView p = out.strings[toks[r + 2].str];
                 if (check_bad && (p.starts_with("GCC diagnostic") || p.starts_with("clang diagnostic")))

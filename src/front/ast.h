@@ -265,6 +265,7 @@ struct StructDef {
     u32 def_pos = 0, def_unit = 0;
     u32 field_pack = 0, field_pack_n = 0;
     bool packed_layout = false;
+    bool transparent = false;      // a union with the attribute transparent_union
     u8 pragma_pack = 0;
     bool unpacked_member = false;
     bool const_fields = false;

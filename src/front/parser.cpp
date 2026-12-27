@@ -634,6 +634,8 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         sym_restrict2 = interner().intern("__restrict__"), sym_restrict3 = interner().intern("__ftl_restrict"),
         sym_ext = interner().intern("__extension__"), sym_alignas = interner().intern("alignas"),
         sym_alignas2 = interner().intern("_Alignas"), sym_attr2 = interner().intern("__attribute"),
+        sym_ms = interner().intern("ms_struct"), sym_ms2 = interner().intern("__ms_struct__"),
+        sym_tu = interner().intern("transparent_union"), sym_tu2 = interner().intern("__transparent_union__"),
         sym_packed = interner().intern("packed"), sym_packed2 = interner().intern("__packed__"),
         sym_packed_mark = interner().intern("__ftl_packed"), sym_packed_field = interner().intern("__ftl_packed_field"),
         sym_vsize = interner().intern("vector_size"),
@@ -769,7 +771,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
         }
         return e;
     };
-    usize class_body_at = 0;
+    usize class_body_at = 0, class_key_at = 0;
     auto closes_class_body = [&]() {
         class_body_at = 0;
         if (past_marks() <= from || t[past_marks() - 1].kind != Tok::RBrace) return false;
@@ -784,11 +786,19 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             if (kd == Tok::Semi || kd == Tok::LBrace || kd == Tok::RBrace) break;
             if (kd == Tok::KwStruct || kd == Tok::KwClass || kd == Tok::KwEnum
                 || (kd == Tok::Ident && t[j].sym == sym_union)) {
-                class_body_at = kd == Tok::KwEnum ? 0 : k;
+                class_body_at = kd == Tok::KwEnum ? 0 : k, class_key_at = j;
                 return true;
             }
         }
         return false;
+    };
+    // Notes an attribute of a class on its 'struct' or 'union': before the name, after '}', or after 'typedef ... } T'.
+    auto mark_class = [&](u8 bit) {
+        usize sv = w;
+        if (w > from + 1 && t[w - 1].kind == Tok::Ident && t[w - 2].kind == Tok::RBrace) --w;
+        usize k = is_class_head() ? past_packed() - 1 : closes_class_body() && class_body_at ? class_key_at : t.size();
+        w = sv;
+        if (k < t.size()) t[k].suffix |= bit;
     };
     auto place_cleanup = [&](Token at, const Vec<Token>& fn, usize after) {
         bool prefix = leads_decl();
@@ -1004,6 +1014,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 else if (t[i].kind == Tok::Ident && (t[i].sym == sym_packed || t[i].sym == sym_packed2)
                          && d == 2)
                     packed = true;
+                else if (t[i].kind == Tok::Ident && (t[i].sym == sym_ms || t[i].sym == sym_ms2) && d == 2)
+                    mark_class(suf_ms_struct);
+                else if (t[i].kind == Tok::Ident && (t[i].sym == sym_tu || t[i].sym == sym_tu2) && d == 2)
+                    mark_class(suf_transparent);
                 else if (t[i].kind == Tok::Ident && (t[i].sym == sym_ai || t[i].sym == sym_ai2) && d == 2)
                     fattrs |= FnAttr::AlwaysInline;
                 else if (t[i].kind == Tok::Ident && (t[i].sym == sym_aligned || t[i].sym == sym_aligned2) && d == 2) {
@@ -1357,6 +1371,10 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                         enum_packed = true;
                     } else if (sym == sym_packed) {
                         field_packed = true;
+                    } else if (sym == sym_ms || sym == sym_ms2) {
+                        mark_class(suf_ms_struct);
+                    } else if (sym == sym_tu || sym == sym_tu2) {
+                        mark_class(suf_transparent);
                     } else if (k + 2 < j && t[k + 2].kind == Tok::StrLit && t[k + 1].kind == Tok::LParen
                                && (a == "alias" || a == "section")) {
                         (a == "alias" ? alias_of : section) = interner().intern(lx.strings[t[k + 2].str]) + 1;

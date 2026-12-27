@@ -1199,6 +1199,10 @@ Options parse_args(int argc, char** argv) {
             o.fix = a == "--fix" ? Ftl::FixMode::Apply : Ftl::FixMode::DryRun;
         else if (a == "-Wno-implicit-function-declaration" || a == "-Wno-error=implicit-function-declaration")
             Ftl::implicit_decl_off = true;
+        else if (a == "-fpermissive") {
+            Ftl::c_permissive = Ftl::implicit_decl_off = Ftl::int_conversion_off = true;
+            Ftl::diag_set_werror("incompatible-pointer-types", false);
+        }
         else if (a == "-Werror") Ftl::diag_set_werror(true);
         else if (a == "-Wno-error") Ftl::diag_set_werror(false);
         else if (a.starts_with("-Werror=") || a.starts_with("-Wno-error=")) {

@@ -256,6 +256,8 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         && c_const_result(f) && (decayed_type(args[0])->pcv & Type::cv_const))
         e->ty = ptr(Types::qual(e->ty->base, e->ty->pcv | Type::cv_const));
     for (usize i = 0; i < args.size(); ++i) {
+        if (!cxx() && i < ps.size())
+            if (Expr* u = union_from(args[i], ps[i], true)) args[i] = u;
         if (i < ps.size() && ps[i]->kind == TypeKind::Ptr && cxx() && user)
             check_qual_drop(args[i], ps[i]);
         else if (i < ps.size() && ps[i]->kind == TypeKind::Ptr && f->cls && !f->runtime && !library_instance(f))

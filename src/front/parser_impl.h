@@ -4359,7 +4359,7 @@ class Parser {
     Expr* binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc);
     [[gnu::noinline]] Expr* binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc);
     u32 packed_body_ = 0;
-    static constexpr u32 packed_attr = 0x101;
+    static constexpr u32 packed_attr = 0x101, packed_ms = suf_ms_struct | suf_transparent;
     bool c_constexpr_ = false;
     bool type_name_const_ = false;
     u32 named_type_id_ = 0;
@@ -5001,6 +5001,7 @@ class Parser {
         bool is_const;
         bool is_static;
     };
+    Expr* union_from(Expr* v, Type* to, bool arg);
     Expr* finish_compound_literal(Type* t, Expr* list, const CompoundLiteralSyntax& syntax);
     Expr* finish_cast(Type* t, Expr* v, SrcLoc loc);
     struct AllocCallSyntax {

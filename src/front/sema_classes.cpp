@@ -2142,15 +2142,21 @@ Type* Parser::class_body(Type* st, u32 name) {
         return u32(o + n);
     };
     auto layout_round = [&](u32 o, u64 a) -> u32 { return u32(layout_add(o, a - 1) & ~(a - 1)); };
+    bool ms = packed_body_ & suf_ms_struct;
+    u32 ms_pack = packed_body_ & 0x100 ? packed_body_ >> 16 & 0x3f : packed_body_ & 0x3f;
+    u64 ms_end = 0;      // ms_struct: where the unit being filled ends, in bits, and its size
+    u32 ms_unit = 0;
     bool in_bits = false;
     u8 bit_group = 0;
     auto end_bits = [&] {
         if (!in_bits) return;
+        if (ms_unit) bit_pos = ms_end, ms_unit = 0;
         off = layout_add(0, (bit_pos + 7) / 8);
         in_bits = false;
         ++bit_group;
     };
-    u32 packed = packed_body_ & 0xff;
+    u32 packed = packed_body_ & 0x3f;
+    sd->transparent = !cxx() && sd->is_union && packed_body_ & suf_transparent;
     bool packed_by_attr = packed_body_ & 0x100;
     packed_body_ = 0;
     sd->packed_layout = packed != 0;
@@ -3373,6 +3379,34 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (!in_bits) bit_pos = u64{off} * 8;
                 in_bits = true;
                 if (sd->is_union) bit_pos = 0;
+                if (ms && w <= unit) {
+                    // As Windows lays them out: a field of N-bit type takes a whole aligned unit, shared only by the
+                    // next fields of a type of that size; ':0' counts only after another bit-field. As in Clang, only
+                    // #pragma pack lowers the alignment, not that of ':0', and a union does not take it.
+                    u32 a = max(ms_pack && w ? min(ms_pack, ft->size) : ft->size, w ? ds.align : 1u);
+                    if (w || ms_unit) {
+                        if (!w || ms_unit != ft->size || bit_pos + w > ms_end) {
+                            if (ms_unit) bit_pos = ms_end;
+                            bit_pos = (bit_pos + a * 8 - 1) / (a * 8) * (a * 8);
+                            ms_end = bit_pos + (w ? unit : 0), ms_unit = w ? ft->size : 0;
+                            ++bit_group;
+                        }
+                        if (!sd->is_union) align = max(align, a);
+                    }
+                    if (w) {
+                        u64 start = ms_end - unit;
+                        Field fl{fname, ft, layout_add(0, start / 8), bdflt};
+                        fl.bit_width = u8(w);
+                        fl.bit_offset = u8(bit_pos - start);
+                        if (fname) push_bit_field(sd, fl, ds.is_const, fvol, is_mutable || ds.is_mutable);
+                        bit_pos += w;
+                    }
+                    if (sd->is_union) union_size = max(union_size, w ? ft->size : 0u), ms_unit = 0;
+                    if (fname && w) sd->fields.back().bit_group = bit_group;
+                    if (fname && bpos) sd->fields.back().init_pos = bpos, sd->fields.back().uses_this = true;
+                    off = layout_add(0, ((ms_unit ? ms_end : bit_pos) + 7) / 8);
+                    continue;
+                }
                 if (w && ds.align > 1) {
                     u64 a8 = u64{ds.align} * 8;
                     bit_pos = (bit_pos + a8 - 1) / a8 * a8;
@@ -3389,7 +3423,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     fl.bit_offset = u8(bit_pos - at * 8);
                     if (fname) push_bit_field(sd, fl, ds.is_const, fvol, is_mutable || ds.is_mutable);
                     bit_pos += w;
-                    if (fname) align = max(align, packed ? al(ft) : 1u);
+                    if (fname) align = max(align, packed_by_attr && ms_pack ? min(ms_pack, ft->align) : packed ? al(ft) : 1u);
                     if (sd->is_union) union_size = max(union_size, layout_add(0, end));
                 } else if (w > unit) {
                     u32 ta = w >= 128 ? 16 : w >= 64 ? 8 : w >= 32 ? 4 : w >= 16 ? 2 : 1;

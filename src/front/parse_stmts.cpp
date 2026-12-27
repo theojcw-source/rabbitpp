@@ -388,6 +388,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     };
     auto unsupported = [&] { fatal(loc, "inline assembly template \"{}\" is not supported by FTLC yet",
                                    tmpl); };
+    if (!target_is_x64 && t.empty()) labels.clear();      // an empty 'asm goto' never jumps
     if (!labels.empty()) return asm_blob(tmpl, outs, ins, clobbers, labels, loc);
     if ((t == "mov %%rsp,%0" || t == "movq %%rsp,%0")
         && outs.size() == 1 && ins.empty() && outs[0].e->is_lvalue()) {
