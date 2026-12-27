@@ -938,6 +938,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     u32 F(const Inst* v, u32 scratch) {
         i32 l = loc_of(v);
         if (l >= V) return u32(l - V);
+        if (l == no_loc && is_vec_ty(v->ty) && v->is_const(0)) {  // an unset local, or zero
+            a_.ins(vmovi_zero(scratch));
+            return scratch;
+        }
         if (is_slot(l)) {
             mem_access(is_vec_ty(v->ty) ? 4 : 3, 1, true, scratch, SP, slot_off(l));
             return scratch;
@@ -965,7 +969,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (is_vec_ty(val->ty)) {
             if (dst >= V && src >= V) return a_.ins(vmov(u32(dst - V), u32(src - V)));
             u32 r = u32(dst >= V ? dst - V : src >= V ? src - V : FS2);
-            if (src < V) mem_access(4, 1, true, r, SP, slot_off(src));
+            if (src == no_loc) {
+                if (!val->is_const(0)) fatal("internal: a64: a vector without a place in {}", codegen_fn);
+                a_.ins(vmovi_zero(r));
+            } else if (src < V) mem_access(4, 1, true, r, SP, slot_off(src));
             if (dst < V) mem_access(4, 0, true, r, SP, slot_off(dst));
             return;
         }

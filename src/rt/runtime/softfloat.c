@@ -585,17 +585,16 @@ void __builtin_ftl_ne(long e, void* d, double x);
 #endif
 float __ftl_f16_to_f32(struct __ftl_f16 a) {
 #if defined(__aarch64__)
-  if (!__builtin_is_constant_evaluated()) {
-    unsigned long bits = a.v;
-    return (float)__builtin_ftl_nf(0x1ee24000L | 1L << 33 | 1L << 38, &bits);  // fcvt s, h
-  }
-#endif
+  unsigned long bits = a.v;
+  return (float)__builtin_ftl_nf(0x1ee24000L | 1L << 33 | 1L << 38, &bits);  // fcvt s, h
+#else
   union { float f; unsigned u; } v;
   v.u = (a.v & 0x7fffu) << 13;
   v.f *= 0x1p112f;
   if (v.f >= 65536) v.u |= 0x7f800000;
   v.u |= (a.v & 0x8000u) << 16;
   return v.f != v.f ? v.f + v.f : v.f;
+#endif
 }
 float __ftl_bf16_to_f32(struct __ftl_bf16 a) {
   union { float f; unsigned u; } v;
@@ -680,13 +679,12 @@ static unsigned __ftl_f16_step(unsigned v, int up) {
   }
 struct __ftl_f16 __ftl_f16_from_f64(double x) {
 #if defined(__aarch64__)
-  if (!__builtin_is_constant_evaluated()) {
-    unsigned long bits;
-    __builtin_ftl_ne(0x1e63c000L | 1L << 37, &bits, x);  // fcvt h, d
-    return __ftl_f16_bits(bits);
-  }
-#endif
+  unsigned long bits;
+  __builtin_ftl_ne(0x1e63c000L | 1L << 37, &bits, x);  // fcvt h, d
+  return __ftl_f16_bits(bits);
+#else
   return __ftl_f16_encode(__ftl_sf_from_f64(x));
+#endif
 }
 struct __ftl_bf16 __ftl_bf16_from_f64(double x) { return __ftl_bf16_encode(__ftl_sf_from_f64(x)); }
 __FTL_SF_NARROW(f16, 0x7c00)

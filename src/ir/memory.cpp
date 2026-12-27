@@ -2072,7 +2072,79 @@ static constexpr i64 lane_blend(bool ymm) {
     return (ymm ? vpblendd : 0x0E | 2 << vop_map_shift) | vop_has_imm;
 }
 
+// The lanes that a function reads from and writes to a local vector, as umov, dup and ins on the vector: four
+// narrow stores that one 16-byte load reads are otherwise a store-forwarding stall.
+static bool neon_lane_accesses(Function& f) {
+    auto cand = [](const Inst* i) { return i->op == Op::Alloca && i->imm >= 16 && i->imm <= 64 && i->imm % 16 == 0; };
+    if (f.is_runtime || !any_of(f.blocks[0]->insts, cand)) return false;
+    bool vec = false;
+    for (const Inst* i : insts_of(f)) {
+        if (i->op == Op::Syscall) return false;
+        vec |= (i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::V128;
+    }
+    if (!vec) return false;
+    usize n = usize(f.next_id);
+    Vec<Inst*> base(n, nullptr);
+    Vec<i64> off(n, 0);
+    Vec<u8> has(n, 0);  // 1: a whole vector, 2: a lane, 4: something else
+    Vec<u32> small(n, 0);  // the lanes of one or two bytes: a vector copied by its bytes is better in memory
+    for (Inst* i : f.blocks[0]->insts)
+        if (cand(i)) base[i->id] = i;
+    for (Inst* i : insts_of(f))
+        if (i->op == Op::Add && i->ops[0]->op == Op::Alloca && base[i->ops[0]->id] && i->ops[1]->is_const())
+            base[i->id] = i->ops[0], off[i->id] = i->ops[1]->imm;
+    struct Acc {
+        Inst *i, *a;
+        i64 at;
+    };
+    Vec<Acc> acc;
+    for (Inst* i : insts_of(f))
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            Inst* o = i->ops[k];
+            if (usize(o->id) >= n || !base[o->id]) continue;
+            Inst* a = base[o->id];
+            if (i->op == Op::Add && k == 0 && o == a && base[i->id] == a) continue;
+            i64 at = off[o->id], s = ty_size(i->mem);
+            if ((i->op != Op::Load && i->op != Op::Store) || k != 0) has[a->id] |= 4;
+            else if (i->mem == Ty::None || at < 0 || at % s || at + s > a->imm) has[a->id] |= 4;
+            else if (i->mem == Ty::V128) has[a->id] |= 1;
+            else if (is_vec_ty(i->mem) || is_ivec_ty(i->mem) || s > 8) has[a->id] |= 4;
+            else has[a->id] |= 2, small[a->id] += s < 4, acc.push_back({i, a, at});
+        }
+    Replacer rep(f);
+    bool any = false;
+    for (const Acc& x : acc) {
+        if (has[x.a->id] != 3 || small[x.a->id] > 8) continue;
+        Inst* i = x.i;
+        i64 s = ty_size(i->mem), lg = std::countr_zero(u64(s)), lane = (x.at % 16 / s << (lg + 1) | s) << 16;
+        bool fp = i->mem == Ty::F32 || i->mem == Ty::F64;
+        IRBuilder b = IRBuilder(f).before(i);
+        Inst* p = b.offset(x.a, x.at / 16 * 16);
+        Inst* v = b.load(Ty::V128, Ty::V128, p);
+        if (i->op == Op::Load) {
+            Inst* e = b.make(Op::VOp, fp ? i->mem : s == 8 ? Ty::I64 : Ty::I32, {v});
+            e->imm = (fp ? 0x5e000400 : s == 8 ? 0x4e003c00 : 0x0e003c00) | lane;  // dup, umov
+            if (s == 1) e = b.make(i->mem_signed ? Op::SExt8 : Op::ZExt8, Ty::I32, {e});
+            if (s == 2) e = b.make(i->mem_signed ? Op::SExt16 : Op::ZExt16, Ty::I32, {e});
+            if (!fp && s < 8 && i->ty == Ty::I64) e = b.make(i->mem_signed ? Op::SExt : Op::ZExt, Ty::I64, {e});
+            if (fp && i->ty != i->mem) e = b.make(Op::FExt, i->ty, {e});
+            rep.set(i, e);
+        } else {
+            Inst* y = i->ops[1];
+            if (i->mem == Ty::F32 && y->ty == Ty::F64) y = b.make(Op::FTrunc, Ty::F32, {y});
+            Inst* e = b.make(Op::VOp, Ty::V128, {v, y});
+            e->imm = (y->ty == Ty::F32 || y->ty == Ty::F64 ? 0x6e000400 : 0x4e001c00) | lane | nv_acc;  // ins
+            b.store(Ty::V128, p, e);
+        }
+        i->dead = true;
+        any = true;
+    }
+    if (any) rep.apply(f, true);
+    return any;
+}
+
 bool vector_lane_accesses(const Module& m, Function& f) {
+    if constexpr (target_has_neon_ops) return m.gnu_vectors && neon_lane_accesses(f);
     if constexpr (!target_has_x86_vector_ops) return false;
     if (!m.gnu_vectors || f.is_runtime) return false;
     u64 isa = f.low_isa ? f.low_isa : isa_of(m.isa, f);

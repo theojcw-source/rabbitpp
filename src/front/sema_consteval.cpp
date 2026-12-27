@@ -1685,6 +1685,23 @@ struct ConstEval {
             if (trace) stop(here(), "a contract is false in a constant expression");
             return hard_fail();
         }
+        if constexpr (target_has_neon_ops) {  // the fcvt of __ftl_f16_to_f32 and __ftl_f16_from_f64
+            if (n == "__builtin_ftl_nf" && v.size() == 2) {
+                const u8* c = at(v[1], 2, false);
+                if (!c) return false;
+                _Float16 h;
+                std::memcpy(&h, c, 2);
+                return *out = std::bit_cast<i64>(double(h)), true;
+            }
+            if (n == "__builtin_ftl_ne" && v.size() == 3) {
+                u8* c = at(v[1], 8, true);
+                if (!c) return false;
+                _Float16 h = _Float16(std::bit_cast<double>(v[2]));
+                std::memset(c, 0, 8);
+                std::memcpy(c, &h, 2);
+                return *out = 0, true;
+            }
+        }
         if (n == "__builtin_is_constant_evaluated" || n == "is_constant_evaluated") {
             *out = 1;
             return true;
