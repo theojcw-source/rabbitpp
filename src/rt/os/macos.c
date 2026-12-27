@@ -813,11 +813,13 @@ char** __ftl_argv;
 void __ftl_host_init(char* tcb, int argc, char** argv) {
   __ftl_argc = argc, __ftl_argv = argv;
   if (__builtin_ftl_threads_used()) {
-    if (__darwin_pthread_key_create(&__ftl_tls_key, (void*)__ftl_host_entry(2)) || __darwin_pthread_setspecific(__ftl_tls_key, tcb)) __darwin__exit(134);
+    if (__darwin_pthread_key_create(&__ftl_tls_key, __builtin_ftl_host_calls() ? (void*)__ftl_host_entry(2) : 0) || __darwin_pthread_setspecific(__ftl_tls_key, tcb)) __darwin__exit(134);
     __ftl_tls_slot = (long)__ftl_tls_key * 8;
-    if (__darwin_getpid() == -1) __ftl_host_attach(), __ftl_host_detach(tcb);      // never: the compiler calls them
-    if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
-    __ftl_threaded = 1;       // macOS may call in from its own threads at any time
+    if (__builtin_ftl_host_calls()) {
+      if (__darwin_getpid() == -1) __ftl_host_attach(), __ftl_host_detach(tcb);      // never: the compiler calls them
+      if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
+      __ftl_threaded = 1;       // macOS may call in from its own threads at any time
+    }
   }
 }
 __attribute__((noinline)) void __ftl_host_thread(struct __ftl_thread* t) {
@@ -886,7 +888,7 @@ long __FTL_NR_exit(long code, long, long, long, long, long) {
   int* tid = &__FTL_HANDLE(__ftl_self_thread)->tid;
   unsigned all = ~0u;
   __darwin_pthread_sigmask(3, &all, 0);
-  if (__builtin_ftl_threads_used()) __darwin_pthread_setspecific(__ftl_tls_key, 0);
+  if (__builtin_ftl_host_calls() && __builtin_ftl_threads_used()) __darwin_pthread_setspecific(__ftl_tls_key, 0);
   __FTL_XCHG4(tid, 0);
   __FTL_NR_futex((long)tid, 1, 0x7fffffff, 0, 0, 0);
   __darwin_pthread_exit(0);

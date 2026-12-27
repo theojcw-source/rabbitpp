@@ -13,9 +13,9 @@ namespace {
 
 constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
-constexpr usize headers_size = 16384;
+usize headers_size = 4096;      // 16384 with a library of the host's: it may bring many commands
 constexpr usize stub_size = 12, sign_page = 4096;
-constexpr u32 min_macos = 11 << 16, sdk_macos = 26 << 16;
+constexpr u32 min_macos = 11 << 16;
 
 struct Section {
     StringView name;
@@ -137,6 +137,7 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 }
 
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
+    if (!m.host_libraries.empty()) headers_size = 16384;
     usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
     u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
@@ -447,7 +448,7 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     put_string_command(lc, 0xe, {}, "/usr/lib/dyld");
     usize uuid = 32 + lc.size() + 8;
     words({0x1b, 24, 0, 0, 0, 0});
-    words({0x32, 24, 1, min_macos, sdk_macos, 0});
+    words({0x32, 24, 1, min_macos, u32(m.host_libraries.empty() ? 14 : 26) << 16, 0});
     words({0x80000028, 24, u32(text_off), 0, 0, 0});
     for (StringView l : libraries)
         put_string_command(
