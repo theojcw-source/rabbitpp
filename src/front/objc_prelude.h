@@ -57,6 +57,112 @@ template <class T> struct __ftl_promote {
 template <class T> using __ftl_promoted = typename __ftl_promote<std::decay_t<T>>::type;
 
 // How a C++ value travels in a message: a reference as a pointer, a class that is not plain bytes by its address.
+// ---- memory counted by the compiler (-fobjc-arc): `NSView* v` is written __ftl_strong<NSView> v
+template <class T> struct __ftl_strong;
+struct __ftl_any;
+template <class T> struct __ftl_out {      // &x given as NSError**
+    __ftl_strong<T>* s;
+    mutable T* tmp = nullptr;
+    mutable bool used = false;
+    __ftl_out(__ftl_strong<T>* x) : s(x) {}
+    operator T**() const { tmp = s->p, used = true; return &tmp; }
+    operator __ftl_strong<T>*() const { return s; }
+    ~__ftl_out() { if (used && tmp != s->p) *s = tmp; }
+};
+template <class T> struct __ftl_strong {
+    T* p = nullptr;
+    __ftl_strong() {}
+    __ftl_strong(decltype(nullptr)) {}
+    __ftl_strong(const __ftl_strong& o) : p(o.p) { objc_retain((id)p); }
+    __ftl_strong(__ftl_strong&& o) : p(o.p) { o.p = nullptr; }
+    template <class U> __ftl_strong(U* o) : p((T*)o) { objc_retain((id)p); }
+    template <class U> __ftl_strong(const __ftl_strong<U>& o) : p((T*)o.p) { objc_retain((id)p); }
+    template <class U> __ftl_strong(__ftl_strong<U>&& o) : p((T*)o.p) { o.p = nullptr; }
+    __ftl_strong(const __ftl_any& o);
+    ~__ftl_strong() { objc_release((id)p); }
+    __ftl_strong& operator=(const __ftl_strong& o) { set__(o.p); return *this; }
+    __ftl_strong& operator=(__ftl_strong&& o) {
+        T* old = p;
+        if (this != __builtin_addressof(o)) p = o.p, o.p = nullptr, objc_release((id)old);
+        return *this;
+    }
+    __ftl_strong& operator=(decltype(nullptr)) { set__(nullptr); return *this; }
+    void set__(T* o) {
+        T* old = p;
+        objc_retain((id)o);
+        p = o;
+        objc_release((id)old);
+    }
+    T* give__() { T* o = p; p = nullptr; return o; }
+    T* operator->() const { return p; }
+    operator T*() const& { return p; }
+    operator T*() && { return (T*)objc_autorelease((id)give__()); }
+    T* raw__() const& { return p; }
+    T* raw__() && { return (T*)objc_autorelease((id)give__()); }
+    __ftl_out<T> operator&() { return __ftl_out<T>(this); }
+    template <class... A> decltype(auto) operator()(A&&... a) const {
+        __ftl_strong keep(*this);
+        return (*keep.p)(static_cast<A&&>(a)...);
+    }
+    static __ftl_strong adopt__(void* o) {
+        __ftl_strong r;
+        r.p = (T*)o;
+        return r;
+    }
+};
+template <class T> struct __ftl_transfer : __ftl_strong<T> {      // (__bridge_transfer T*)x
+    template <class U> explicit __ftl_transfer(U* o) { this->p = (T*)o; }
+};
+extern "C" {
+id objc_initWeak(id*, id);
+id objc_storeWeak(id*, id);
+id objc_loadWeakRetained(id*);
+void objc_copyWeak(id*, id*);
+void objc_destroyWeak(id*);
+}
+template <class T> struct __ftl_weak {
+    mutable id slot = nullptr;
+    __ftl_weak() {}
+    __ftl_weak(decltype(nullptr)) {}
+    __ftl_weak(const __ftl_weak& o) { objc_copyWeak(&slot, &o.slot); }
+    template <class U> __ftl_weak(U* o) { objc_initWeak(&slot, (id)o); }
+    template <class U> __ftl_weak(const __ftl_strong<U>& o) { objc_initWeak(&slot, (id)o.p); }
+    ~__ftl_weak() { objc_destroyWeak(&slot); }
+    __ftl_weak& operator=(const __ftl_weak& o) { return *this = o.get__(); }
+    __ftl_weak& operator=(decltype(nullptr)) { objc_storeWeak(&slot, nullptr); return *this; }
+    template <class U> __ftl_weak& operator=(U* o) { objc_storeWeak(&slot, (id)o); return *this; }
+    template <class U> __ftl_weak& operator=(const __ftl_strong<U>& o) { objc_storeWeak(&slot, (id)o.p); return *this; }
+    __ftl_strong<T> get__() const { return __ftl_strong<T>::adopt__(objc_loadWeakRetained(&slot)); }
+    __ftl_strong<T> operator->() const { return get__(); }
+    template <class U> operator __ftl_strong<U>() const { return __ftl_strong<U>(get__()); }
+    operator T*() const { return get__().raw__(); }
+    T* raw__() const { return get__().raw__(); }
+};
+template <class T> struct __ftl_unsafe {
+    T* p = nullptr;
+    __ftl_unsafe() {}
+    __ftl_unsafe(decltype(nullptr)) {}
+    template <class U> __ftl_unsafe(U* o) : p((T*)o) {}
+    template <class U> __ftl_unsafe(const __ftl_strong<U>& o) : p((T*)o.p) {}
+    T* operator->() const { return p; }
+    operator T*() const { return p; }
+    T* raw__() const { return p; }
+};
+template <class T> struct __ftl_raw_of { using type = T; };
+template <class T> struct __ftl_raw_of<__ftl_strong<T>> { using type = T*; };
+template <class T> using __ftl_rawt = typename __ftl_raw_of<T>::type;
+template <class T> struct __ftl_promote<__ftl_strong<T>> { using type = T*; };
+template <class T> struct __ftl_promote<__ftl_weak<T>> { using type = T*; };
+// The families of methods that give what they return: 1 new, copy, alloc; 2 init, which takes its receiver.
+template <int K> inline void __ftl_pre(void* o) { if constexpr (K == 2) objc_retain((id)o); }
+template <class R, class T> R __ftl_got(T* o) { return R::adopt__((void*)o); }
+template <class T> __ftl_strong<T> __ftl_given(T* o) { return __ftl_strong<T>::adopt__((void*)o); }
+template <class T> __ftl_strong<T> __ftl_hold(T* o) { return __ftl_strong<T>(o); }
+template <class T> __ftl_strong<T> __ftl_hold(const __ftl_strong<T>& o) { return o; }
+template <class T> struct __ftl_pointee;
+template <class T> struct __ftl_pointee<T*> { using type = T; };
+template <class T> using __ftl_own = __ftl_strong<typename __ftl_pointee<T>::type>;
+
 template <class> inline constexpr bool __ftl_templated = false;       // std::optional<T>, std::pair<A, B>…: FTLC's own
 template <template <class...> class C, class... A> inline constexpr bool __ftl_templated<C<A...>> = true;
 template <class T> struct __ftl_wire {
@@ -79,6 +185,15 @@ template <> struct __ftl_wire<void> {
     static constexpr bool own = false, plain = true;
     using type = void;
 };
+template <class T> struct __ftl_wire<__ftl_strong<T>> {
+    static constexpr bool own = false, plain = false;
+    using type = T*;
+    static T* out(const __ftl_strong<T>& v) { return v.p; }
+    static __ftl_strong<T> in(T* v) { return __ftl_strong<T>(v); }
+    static __ftl_strong<T> take(T* v) { return __ftl_strong<T>(v); }
+};
+template <class T> inline constexpr bool __ftl_counted = false;
+template <class T> inline constexpr bool __ftl_counted<__ftl_strong<T>> = true;
 template <class T> struct __ftl_wire<T&> {
     static constexpr bool own = false, plain = false;
     using type = T*;
@@ -101,10 +216,18 @@ template <class R, class... P> R __ftl_sendsuper(__ftl_super* o, SEL s, std::rem
     if constexpr (std::is_void_v<R>) __ftl_msgsuper<void, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...);
     else return __ftl_wire<R>::take(__ftl_msgsuper<__ftl_w<R>, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...));
 }
-template <auto F> struct __ftl_entry;
-template <class R, class... A, R (*F)(A...)> struct __ftl_entry<F> {
+template <auto F, int K> struct __ftl_entry;
+template <class R, class... A, R (*F)(A...), int K> struct __ftl_entry<F, K> {
+    template <class S, class... X> static id first(S s, X...) { return (id)s; }
+
     static __ftl_w<R> call(__ftl_w<A>... a) {
-        if constexpr (std::is_void_v<R>) F(__ftl_wire<A>::in(a)...);
+        if constexpr (__ftl_counted<R>) {
+            id self = first(a...);
+            auto* o = R(F(__ftl_wire<A>::in(a)...)).give__();
+            if constexpr (K == 2) objc_release(self);
+            if constexpr (K) return o;
+            else return (__ftl_w<R>)objc_autorelease((id)o);
+        } else if constexpr (std::is_void_v<R>) F(__ftl_wire<A>::in(a)...);
         else if constexpr (std::is_reference_v<R>) return std::addressof(F(__ftl_wire<A>::in(a)...));
         else if constexpr (__ftl_wire<R>::own) return new R(F(__ftl_wire<A>::in(a)...));
         else return F(__ftl_wire<A>::in(a)...);
@@ -167,7 +290,7 @@ template <class T> const char* __ftl_encode() {
         else return __ftl_encoded<T>::v;
     } else return __ftl_encoded<T>::v;
 }
-template <auto F, class R, class... A> void __ftl_method_of(Class c, bool on_class, const char* sel, R (*f)(A...)) {
+template <auto F, int K, class R, class... A> void __ftl_method_of(Class c, bool on_class, const char* sel, R (*f)(A...)) {
     char types[512];
     char* to = types;
     for (const char* s : {__ftl_encode<__ftl_w<R>>(), __ftl_encode<__ftl_w<A>>()...})
@@ -176,10 +299,10 @@ template <auto F, class R, class... A> void __ftl_method_of(Class c, bool on_cla
     if (on_class) c = object_getClass((id)c);
     class_addMethod(c, sel_registerName(sel), (IMP)[&] {
         if constexpr ((__ftl_wire<A>::plain && ...) && __ftl_wire<R>::plain) return __ftl_host_address((void*)f);
-        else return __ftl_host_address((void*)&__ftl_entry<F>::call);
+        else return __ftl_host_address((void*)&__ftl_entry<F, K>::call);
     }(), types);
 }
-template <auto F> void __ftl_method(Class c, bool on_class, const char* sel) { __ftl_method_of<F>(c, on_class, sel, F); }
+template <auto F, int K = 0> void __ftl_method(Class c, bool on_class, const char* sel) { __ftl_method_of<F, K>(c, on_class, sel, F); }
 struct Protocol;
 extern "C" Protocol* objc_getProtocol(const char*);
 inline void __ftl_adopt(Class c, const char* name) {
@@ -196,6 +319,16 @@ template <class T> void __ftl_ivars(Class c, bool made, const char* name, long& 
     }
 }
 
+// The C++ life of the instance variables: made with the object, unmade before the superclass's dealloc.
+template <class T> void __ftl_make(id o, long at) { ::new ((void*)((char*)o + at)) T; }
+template <class T> void __ftl_unmake(void* o, long at) {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+        T* v = (T*)((char*)o + at);
+        v->~T();
+        ::new ((void*)v) T;
+    }
+}
+
 // ---- values
 inline NSString* __ftl_string(NSString*& at, const char* s, long n) {
     if (!at) at = (NSString*)CFStringCreateWithBytes(nullptr, (const unsigned char*)s, n, 0x08000100, 0);
@@ -207,10 +340,11 @@ struct __ftl_pool {
 };
 struct __ftl_sync {
     id o;
-    template <class T> explicit __ftl_sync(T* x) : o((id)x) { objc_sync_enter(o); }
+    template <class T> explicit __ftl_sync(const T& x) : o((id)x) { objc_sync_enter(o); }
     ~__ftl_sync() { objc_sync_exit(o); }
 };
 inline void* __ftl_block_copy(void* o) { return __ftl_msgsend<id>(o, sel_registerName("copy")); }
+template <class T> __ftl_strong<T> __ftl_copy(const __ftl_strong<T>& o) { return __ftl_strong<T>::adopt__(o.p ? __ftl_msgsend<id>((void*)o.p, sel_registerName("copy")) : nullptr); }
 template <class T> T* __ftl_copy(T* o) { return o ? (T*)__ftl_msgsend<id>((void*)o, sel_registerName("copy")) : nullptr; }
 template <class... T> NSArray* __ftl_array(T... x) {
     id v[sizeof...(T) + 1] = {(id)x...};
@@ -240,6 +374,7 @@ struct __ftl_any {
     id o;
     template <class T> operator T*() const { return (T*)o; }
 };
+template <class T> __ftl_strong<T>::__ftl_strong(const __ftl_any& o) : p((T*)o.o) { objc_retain((id)p); }
 struct __ftl_enumeration {
     unsigned long state = 0;
     id* items = nullptr;
@@ -252,6 +387,7 @@ struct __ftl_each {
     id room[16];
     unsigned long n = 0, k = 0;
     template <class T> explicit __ftl_each(T* x) : c((void*)x) {}
+    template <class T> explicit __ftl_each(const __ftl_strong<T>& x) : c((void*)x.p) {}
     void more() {
         k = 0;
         n = c ? __ftl_msgsend<unsigned long, __ftl_enumeration*, id*, unsigned long>(c, sel_registerName("countByEnumeratingWithState:objects:count:"), &s, room, 16) : 0;
@@ -295,8 +431,12 @@ template <class R, class... A> struct __ftl_blk<R(A...)> : __ftl_block_layout {
         else return __ftl_wire<R>::take(go(this, __ftl_wire<A>::out(a)...));
     }
 };
-extern "C" void* malloc(unsigned long);
 extern "C" void* __ftl_dlsym(void*, const char*);
+// The system frees blocks: they come from its malloc, not from the program's.
+inline void* __ftl_host_malloc(unsigned long n) {
+    static void* (*f)(unsigned long) = (void* (*)(unsigned long))__ftl_dlsym((void*)-2, "malloc");
+    return f(n);
+}
 inline void* __ftl_block_class() {
     static void* c = nullptr;
     return c ? c : c = __ftl_dlsym((void*)-2, "_NSConcreteMallocBlock");
@@ -304,7 +444,8 @@ inline void* __ftl_block_class() {
 template <class F> struct __ftl_block_of : __ftl_block_layout {
     F f;
     template <class R, class... A> static __ftl_w<R> call(__ftl_block_of* b, __ftl_w<A>... a) {
-        if constexpr (std::is_void_v<R>) b->f(__ftl_wire<A>::in(a)...);
+        if constexpr (__ftl_counted<R>) return R(b->f(__ftl_wire<A>::in(a)...)).raw__();
+        else if constexpr (std::is_void_v<R>) b->f(__ftl_wire<A>::in(a)...);
         else if constexpr (std::is_reference_v<R>) return std::addressof(b->f(__ftl_wire<A>::in(a)...));
         else if constexpr (__ftl_wire<R>::own) return new R(b->f(__ftl_wire<A>::in(a)...));
         else return b->f(__ftl_wire<A>::in(a)...);
@@ -315,12 +456,19 @@ template <class F> struct __ftl_block_of : __ftl_block_layout {
 };
 template <class R, class F, class... A> __ftl_blk<R(A...)>* __ftl_block_make(F&& f, R (std::decay_t<F>::*)(A...) const) {
     using B = __ftl_block_of<std::decay_t<F>>;
-    void* m = malloc(sizeof(B));
+    void* m = __ftl_host_malloc(sizeof(B));
     B* b = new (m) B{{__ftl_block_class(), (1 << 24) | (1 << 25) | 2, 0, __ftl_host_address((void*)&B::template call<R, A...>), &B::about}, std::forward<F>(f)};
     if (!B::about.size) B::about = {0, sizeof(B), __ftl_host_address((void*)&B::copy), __ftl_host_address((void*)&B::dispose)};
     return (__ftl_blk<R(A...)>*)b;
 }
-template <class F> auto __ftl_block(F f) { return __ftl_block_make(std::move(f), &F::operator()); }
+template <class F> auto __ftl_block(F f) {
+    auto* b = __ftl_block_make(std::move(f), &F::operator());
+#ifdef __FTL_ARC
+    return __ftl_strong<std::remove_pointer_t<decltype(b)>>::adopt__(b);
+#else
+    return b;
+#endif
+}
 template <class T> struct __ftl_shared {
     T* p;
     long* n;
@@ -334,15 +482,22 @@ template <class T> __ftl_shared<T> __ftl_boxed(T& v) { return {std::move(v)}; }
 template <class T> using __ftl_bare = std::remove_cv_t<std::remove_reference_t<T>>;
 template <class A, class... B> struct __ftl_last { using type = typename __ftl_last<B...>::type; };
 template <class A> struct __ftl_last<A> { using type = A; };
+template <class T> struct __ftl_owned { using type = T; };
+template <class T> struct __ftl_owned<T*> { using type = __ftl_strong<T>; };
 // NSArray<T>, NSDictionary<K, V>: what they give is a T, a V.
 template <class C, class... E> struct __ftl_of : C {
     using last__ = typename __ftl_last<E...>::type;
-    last__ m_objectAtIndexedSubscript_(unsigned long i) const { return (last__)C::m_objectAtIndexedSubscript_(i); }
-    last__ m_objectAtIndex_(unsigned long i) const { return (last__)C::m_objectAtIndex_(i); }
-    last__ m_objectForKeyedSubscript_(id k) const { return (last__)C::m_objectForKeyedSubscript_(k); }
-    last__ m_objectForKey_(id k) const { return (last__)C::m_objectForKey_(k); }
-    last__ m_firstObject() const { return (last__)C::m_firstObject(); }
-    last__ m_lastObject() const { return (last__)C::m_lastObject(); }
-    last__ m_anyObject() const { return (last__)C::m_anyObject(); }
+#ifdef __FTL_ARC
+    using give__ = typename __ftl_owned<last__>::type;
+#else
+    using give__ = last__;
+#endif
+    give__ m_objectAtIndexedSubscript_(unsigned long i) const { return (give__)C::m_objectAtIndexedSubscript_(i); }
+    give__ m_objectAtIndex_(unsigned long i) const { return (give__)C::m_objectAtIndex_(i); }
+    give__ m_objectForKeyedSubscript_(id k) const { return (give__)C::m_objectForKeyedSubscript_(k); }
+    give__ m_objectForKey_(id k) const { return (give__)C::m_objectForKey_(k); }
+    give__ m_firstObject() const { return (give__)C::m_firstObject(); }
+    give__ m_lastObject() const { return (give__)C::m_lastObject(); }
+    give__ m_anyObject() const { return (give__)C::m_anyObject(); }
 };
 struct __ftl_prelude_end;

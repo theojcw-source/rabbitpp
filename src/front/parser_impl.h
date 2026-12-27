@@ -4125,7 +4125,15 @@ class Parser {
         return !objc_types.empty() && t->kind == TypeKind::Ptr && !t->mem_of && !t->nullp && t->base && t->base->is_struct() && t->base->sd
             && (objc_types.contains(t->base->sd->name) || interner().name(t->base->sd->name).starts_with("__ftl_blk") || interner().name(t->base->sd->name).starts_with("__ftl_of"));
     }
-    Type* block_type(Type* fn, SrcLoc loc);
+    // __ftl_strong<T>, __ftl_weak<T>...: a counted pointer to an object.
+    static bool objc_counted(const Type* t) {
+        if (objc_types.empty() || !t->is_struct() || !t->sd) return false;
+        StringView n = interner().name(t->sd->name);
+        return n.starts_with("__ftl_strong") || n.starts_with("__ftl_weak") || n.starts_with("__ftl_unsafe") || n.starts_with("__ftl_transfer");
+    }
+    Expr* objc_raw(Expr* e, SrcLoc loc);          // the pointer it holds; anything else as it is
+    Type* objc_strong(Type* t, SrcLoc loc);
+    Type* block_type(Type* fn, SrcLoc loc, bool counted = false);
     Expr* objc_property(Expr* e, SrcLoc loc);
     Expr* objc_subscript(Expr* e, Expr* i, SrcLoc loc);
     bool x87_ld() const { return x87_long_double; }

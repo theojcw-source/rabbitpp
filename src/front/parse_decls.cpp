@@ -3286,7 +3286,7 @@ Type* Parser::paren_declarator(Type* base, Type* refd, u32* name, Vec<Var*>* par
         Type* fty = declarator(refd, nullptr, nullptr);
         c_fnptr_params_ = sv_fp;
         saw_ellipsis_ = pack;
-        Type* t = toks_[open_at + 1].suffix & SufBlock ? block_type(fty, toks_[open_at].loc()) : ptr(fty);
+        Type* t = toks_[open_at + 1].suffix & SufBlock ? block_type(fty, toks_[open_at].loc(), toks_[open_at + 1].suffix & SufCounted) : ptr(fty);
         if (vol || atom) t = qualified_type(t, atom);
         for (usize i = dims.size(); i-- > 0;) complete_lazy(t), t = declared_array(t, dims[i]);
         if (name) *name = inner;

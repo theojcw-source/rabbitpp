@@ -565,6 +565,8 @@ Expr* Parser::conditional_parse(Expr* c) {
     bounds_quiet_ += known_b == 1;
     Expr* b = assignment();
     bounds_quiet_ -= known_b == 1;
+    if (objc_counted(a->ty) != objc_counted(b->ty) || (objc_counted(a->ty) && !same_type(Types::unqual(a->ty), Types::unqual(b->ty))))
+        a = objc_raw(a, a->loc), b = objc_raw(b, b->loc);
     return finish_cond(c, a, b, {q0, a1, pos_, t0, t1, is_assign_or_incdec(peek(is(Tok::RParen) ? 1 : 0).kind)});
 }
 
@@ -2092,6 +2094,7 @@ Expr* Parser::finish_cast(Type* t, Expr* v, SrcLoc loc) {
     if (cxx() && t->kind == TypeKind::Ref && t->base->is_struct() && v->ty->is_class() && v->ty->sd != t->base->sd
         && !is_base_of(t->base, v->ty, nullptr) && !is_base_of(v->ty, t->base, nullptr) && !lib_base_of(t->base, v->ty))
         if (Expr* c = ref_conversion(v, t->base, t, true)) return c;
+    if (t->is_ptr()) v = objc_raw(v, loc);
     Override cstyle(cstyle_cast_, true);
     Expr* r = cxx() ? downcast(v, t, loc) : nullptr;
     return r ? r : explicit_cast(v, t);
@@ -2268,17 +2271,30 @@ Expr* Parser::objc_subscript(Expr* e, Expr* i, SrcLoc loc) {
     return send(keyed ? "m_setObject_forKeyedSubscript_" : "m_setObject_atIndexedSubscript_", {v, i});
 }
 
-Type* Parser::block_type(Type* fn, SrcLoc loc) {
+Expr* Parser::objc_raw(Expr* e, SrcLoc loc) {
+    if (!objc_counted(e->ty)) return e;
+    Vec<Expr*> none;
+    return method_call(e, interner().intern("raw__"), none, loc);
+}
+Type* Parser::objc_strong(Type* t, SrcLoc loc) {
+    const Entry* e = lookup_q(-1, interner().intern("__ftl_strong"));
+    if (!e || e->kind != EntryKind::Template) fatal(loc, "Objective-C: counted pointers need objc_prelude.h");
+    return instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{Types::unqual(t->base)}});
+}
+
+Type* Parser::block_type(Type* fn, SrcLoc loc, bool counted) {
     static const u32 name = interner().intern("__ftl_blk");
     const Entry* e = lookup(name);
     if (!e || e->kind != EntryKind::Template) fatal(loc, "Objective-C: block types need objc_prelude.h ({})", e ? int(e->kind) : -1);
-    return ptr(instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{fn}}));
+    Type* b = ptr(instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{fn}}));
+    return counted ? objc_strong(b, loc) : b;
 }
 
 Expr* Parser::postfix_full(Expr* e) {
     for (;;) {
         SrcLoc loc = peek().loc();
         if (accept(Tok::LBrack)) {
+            e = objc_raw(e, loc);
             if (cxx() && e->ty->is_class()) {
                 Vec<Expr*> ops{e};
                 if (!is(Tok::RBrack)) {
@@ -2311,6 +2327,9 @@ Expr* Parser::postfix_full(Expr* e) {
             e = finish_call(e, std::move(args), syntax);
         } else if ((is(Tok::Dot) || is(Tok::Arrow)) && !(cxx() && peek(1).kind == Tok::Star)) {
             bool arrow = next().kind == Tok::Arrow;
+            if (objc_counted(e->ty) && (is(Tok::Ident) || is(Tok::KwClass)) && (arrow || !interner().name(peek().sym).ends_with("__"))
+                && (!arrow || interner().name(peek().sym).starts_with("_")))
+                e = objc_raw(e, loc);
             if (!arrow && objc_pointer(e->ty)) {
                 e = objc_property(e, loc);
                 continue;

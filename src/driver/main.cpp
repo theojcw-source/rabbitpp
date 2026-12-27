@@ -981,7 +981,10 @@ Options parse_args(int argc, char** argv) {
             std::puts("install: \nprograms: \nlibraries: ");
             std::exit(0);
         }
-        else if (a == "-fobjc") {
+        else if (a == "-fobjc-arc") {
+            Ftl::lex_options.arc = true;
+            o.predefs += "#define __FTL_ARC 1\n#undef __unsafe_unretained\n#undef __autoreleasing\n";
+        } else if (a == "-fobjc") {
             Ftl::lex_options.objc = true;
             included_text_filter = objc_text;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"

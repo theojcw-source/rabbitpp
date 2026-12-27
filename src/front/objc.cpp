@@ -27,7 +27,7 @@ struct ObjC {
     struct Property {
         Toks type;
         String name, getter, setter;
-        bool cls = false, copy = false, weak = false, readonly = false;
+        bool cls = false, copy = false, weak = false, readonly = false, unsafe = false;
         usize at = 0;
     };
     struct Class {
@@ -125,6 +125,170 @@ struct ObjC {
         }
         return out;
     }
+
+    // ---- counted types (-fobjc-arc)
+    UnorderedSet<u32> object_typedefs;       // names of pointers to objects: dispatch_queue_t
+    usize typedef_end = 0;
+    bool counts(usize i) { return lex_options.arc && i > own_at && !in_system(t[i].loc().line); }
+    static bool lower(char c) { return c >= 'a' && c <= 'z'; }
+    // What a method gives by its name: 1 what it returns is the caller's, 2 and it takes its receiver.
+    static int family(StringView sel, bool cls) {
+        while (sel.starts_with("_")) sel.remove_prefix(1);
+        for (StringView w : {"init", "alloc", "new", "copy", "mutableCopy"})
+            if (sel.starts_with(w) && (sel.size() == w.size() || !lower(sel[w.size()]))) return w != "init" ? 1 : cls ? 0 : 2;
+        return 0;
+    }
+    bool object_name(const Token& k) const {
+        if (k.kind != Tok::Ident) return false;
+        StringView n = name(k);
+        return n == "id" || n == "__ftl_of" || n.starts_with("__P_") || (n != "Class" && classes.contains(String(n)));
+    }
+    static usize over(const Toks& v, usize i) {       // after the `>` of the `<` at i
+        int d = 0;
+        for (; i < v.size(); ++i) {
+            if (v[i].kind == Tok::Lt) ++d;
+            else if (v[i].kind == Tok::Gt && !--d) return i + 1;
+            else if (v[i].kind == Tok::Shr && (d -= 2) <= 0) return i + 1;
+        }
+        return i;
+    }
+    // A type that type() wrote: its pointers to objects are counted, inside `<>` only when not `top`.
+    Toks counted(const Toks& v, bool top, const char* how = "__ftl_strong") {
+        Toks r;
+        if (!lex_options.arc) return v;
+        int angles = 0;
+        for (usize i = 0; i < v.size(); ++i) {
+            SrcLoc loc = v[i].loc();
+            if (v[i].kind == Tok::Lt) ++angles;
+            else if (v[i].kind == Tok::Gt) --angles;
+            else if (v[i].kind == Tok::Shr) angles -= 2;
+            bool on = top || angles > 0;
+            if (on && v[i].kind == Tok::Star && v[i].suffix & SufBlock) {
+                r.push_back(v[i]);
+                if (StringView(how) == "__ftl_strong") r.back().suffix |= SufCounted;
+                continue;
+            }
+            if (v[i].kind == Tok::Ident && object_typedefs.contains(v[i].sym)) {
+                if (!on || (i + 1 < v.size() && v[i + 1].kind == Tok::Star)) r.push_back(v[i]);
+                else text(r, String(how) + "<typename __ftl_pointee<" + String(name(v[i])) + ">::type>", loc);
+                continue;
+            }
+            if (!object_name(v[i])) {
+                r.push_back(v[i]);
+                continue;
+            }
+            bool any = name(v[i]) == "id";
+            usize e = i + 1;
+            if (name(v[i]) == "__ftl_of") e = over(v, e);
+            usize star = e;
+            while (star < v.size() && v[star].kind == Tok::KwConst) ++star;
+            bool pointer = any || (star < v.size() && v[star].kind == Tok::Star);
+            usize next = any ? e : star + 1;
+            if (!pointer || !on || (next < v.size() && v[next].kind == Tok::Star)) {
+                r.insert(r.end(), v.begin() + isize(i), v.begin() + isize(min(pointer ? next : e, v.size())));
+                i = (pointer ? next : e) - 1;
+                continue;
+            }
+            text(r, String(how) + "<", loc);
+            if (any) text(r, "objc_object", loc);
+            else r.insert(r.end(), v.begin() + isize(i), v.begin() + isize(e));
+            text(r, ">", loc);
+            i = next - 1;
+        }
+        return r;
+    }
+    // A type of the program at i: `NSView*`, `id<P>`, `NSArray<NSView*>*`, dispatch_queue_t. What follows it, or 0.
+    usize own_type(usize i, Toks& out) {
+        SrcLoc loc = t[i].loc();
+        if (i < typedef_end) return 0;
+        Tok before = t[i - 1].kind;
+        if (before == Tok::Dot || before == Tok::Arrow || before == Tok::ColonColon) return 0;
+        bool alias = object_typedefs.contains(t[i].sym), any = is(i, "id");
+        if (!alias && !object_name(t[i])) return 0;
+        usize e = i + 1;
+        if (!alias && t[e].kind == Tok::Lt) e = angle(e) + 1;
+        usize base = e;
+        if (alias || any) {
+            Tok n = t[e].kind;
+            if (n == Tok::LParen || n == Tok::Dot || n == Tok::Assign || n == Tok::ColonColon || n == Tok::RBrack) return 0;
+        } else {
+            while (t[e].kind == Tok::KwConst) ++e;
+            if (t[e].kind != Tok::Star) return 0;
+            ++e;
+        }
+        auto mark = [&](usize k) -> const char* {
+            return is(k, "__weak") ? "__ftl_weak" : is(k, "__unsafe_unretained") ? "__ftl_unsafe" : is(k, "__strong") ? "__ftl_strong" : is(k, "__autoreleasing") ? "" : nullptr;
+        };
+        const char* how = nullptr;
+        for (usize k = i; k-- > i - 3 && !how && (t[k].kind == Tok::Ident || t[k].kind == Tok::KwConst || t[k].kind == Tok::KwStatic);) how = mark(k);
+        bool said = false;
+        while (t[e].kind == Tok::Ident && (mark(e) || is(e, "_Nullable") || is(e, "_Nonnull"))) {
+            if (const char* m = mark(e)) how = m, said = true;
+            ++e;
+        }
+        Toks raw = type(i, base);
+        auto plain = [&] {
+            put(out, raw);
+            if (!alias && !any) text(out, "*", loc);
+            return e;
+        };
+        if (t[e].kind == Tok::Star && !said) return plain();      // NSError**
+        if (how && !*how) return plain();
+        // (T*)x
+        usize open = i;
+        while (t[open - 1].kind == Tok::Ident && (mark(open - 1) || name(t[open - 1]).starts_with("__bridge") || is(open - 1, "__kindof"))) --open;
+        if (t[open - 1].kind == Tok::LParen && t[e].kind == Tok::RParen) {
+            const Token &a = t[open - 2], &z = t[e + 1];
+            bool named = a.kind == Tok::Ident || a.kind == Tok::RBrack || a.kind == Tok::Caret || a.kind == Tok::Gt || a.kind == Tok::Star
+                || a.kind == Tok::KwVoid || a.kind == Tok::KwBool || a.kind == Tok::KwInt || a.kind == Tok::KwDouble || a.kind == Tok::KwFloat;
+            bool value = word(z) || operand_end(z) || z.kind == Tok::LBrack || z.kind == Tok::LParen || z.kind == Tok::Amp || z.kind == Tok::Star || z.kind == Tok::Caret;
+            if (z.kind == Tok::KwConst || z.kind == Tok::RParen || z.kind == Tok::RBrace || z.kind == Tok::RBrack) value = false;
+            if (!named && value) {
+                if (!is(open, "__bridge_transfer")) return plain();
+                how = "__ftl_transfer";
+            }
+        }
+        if (t[i - 1].kind == Tok::Lt && t[i - 2].kind == Tok::Ident && name(t[i - 2]).ends_with("_cast")) return plain();
+        text(out, String(how ? how : "__ftl_strong") + "<", loc);
+        if (alias) text(out, "typename __ftl_pointee<", loc);
+        if (any && raw.size() == 1) text(out, "objc_object", loc);
+        else {
+            if (any) raw.pop_back();       // __P_X *
+            put(out, raw);
+        }
+        text(out, alias ? ">::type>" : ">", loc);
+        if (t[e - 1].kind == Tok::Shr) text(out, ">", loc);
+        return e;
+    }
+    void find_object_typedefs() {
+        for (usize i = from; i + 1 < t.size(); ++i) {
+            if (t[i].kind != Tok::KwTypedef) continue;
+            usize e = i + 1, stars = 0, last = 0;
+            bool block = false, object = false;
+            for (int d = 0; (d || t[e].kind != Tok::Semi) && t[e].kind != Tok::Eof; ++e) {
+                if (is(e, "__attribute__")) {
+                    e = close(e + 1);
+                    continue;
+                }
+                d += nesting(t[e].kind);
+                if (t[e].kind == Tok::Caret && !last) {
+                    block = true;
+                    while (t[e + 1].kind == Tok::Ident && t[e + 2].kind == Tok::Ident) ++e;
+                    last = e + 1;
+                }
+                if (d || block) continue;
+                if (t[e].kind == Tok::Lt) {
+                    e = angle(e);
+                    continue;
+                }
+                if (t[e].kind == Tok::Star) ++stars;
+                if (t[e].kind == Tok::Ident && !object && !last) object = object_name(t[e]) && !is(e, "id");
+                if (t[e].kind == Tok::Ident) last = e;
+            }
+            if (last && (block || (object && stars == 1))) object_typedefs.insert(t[last].sym);
+            i = e;
+        }
+    }
     // `>>` that closes one more than what opens at i.
     bool angle_over(usize i) const {
         int d = 0;
@@ -202,6 +366,7 @@ struct ObjC {
                 if (n == "class") p.cls = true;
                 else if (n == "copy") p.copy = true;
                 else if (n == "weak") p.weak = true;
+                else if (n == "assign" || n == "unsafe_unretained") p.unsafe = true;
                 else if (n == "readonly") p.readonly = true;
                 else if (n == "getter" || n == "setter") {
                     String& s = n == "getter" ? p.getter : p.setter;
@@ -456,6 +621,10 @@ struct ObjC {
     usize one(usize i, usize b, Toks& out, Scope& s) {
         const Token& k = t[i];
         SrcLoc loc = k.loc();
+        if (k.kind == Tok::KwTypedef) {
+            typedef_end = i;
+            for (int d = 0; d || t[typedef_end].kind != Tok::Semi; ++typedef_end) d += nesting(t[typedef_end].kind);
+        }
         if (k.kind == Tok::LBrace) {
             ++s.depth;
         } else if (k.kind == Tok::RBrace) {
@@ -463,6 +632,10 @@ struct ObjC {
             if (!s.boxed.empty()) std::erase_if(s.boxed, [&](auto& v) { return v.second > s.depth; });
         } else if (k.kind == Tok::LBrack) {
             if (usize sel = message(i)) return send(i, sel, out, s);
+            if (!s.cls.empty() && !s.cls_method && counts(i) && i && !(operand_end(t[i - 1]))) {
+                usize e = close(i);
+                if (t[e + 1].kind == Tok::LParen || t[e + 1].kind == Tok::LBrace) return captures(i, e, out);
+            }
         } else if (k.kind == Tok::Caret) {
             Tok n = t[i + 1].kind;
             usize q = i + 1;
@@ -486,6 +659,18 @@ struct ObjC {
         } else if (k.kind == Tok::Ident) {
             StringView n = name(k);
             if (n == "@") return at_expr(i, b, out, s);
+            if (i && counts(i)) {
+                if (usize e = own_type(i, out)) return e;
+                if (t[i + 1].kind == Tok::LParen && t[i - 1].kind != Tok::Ident
+                    && ((n.starts_with("dispatch_") && n.find("_create") != StringView::npos) || n == "CFBridgingRelease" || n == "MTLCreateSystemDefaultDevice" || n == "MTLCopyAllDevices")) {
+                    usize e = close(i + 1);
+                    text(out, "__ftl_given(", loc);
+                    out.push_back(k);
+                    code(i + 1, e + 1, out, s);
+                    text(out, ")", loc);
+                    return e + 1;
+                }
+            }
             if (s.generics && s.generics->contains(k.sym)) {
                 out.push_back(k);
                 out.back().sym = interner().intern("id");
@@ -543,7 +728,8 @@ struct ObjC {
             }
         }
         out.push_back(k);
-        if (k.kind == Tok::Caret && !out.empty() && out.size() > 1 && out[out.size() - 2].kind == Tok::LParen) out.back().kind = Tok::Star, out.back().suffix = SufBlock;
+        if (k.kind == Tok::Caret && !out.empty() && out.size() > 1 && out[out.size() - 2].kind == Tok::LParen)
+            out.back().kind = Tok::Star, out.back().suffix = SufBlock | (counts(i) && i >= typedef_end ? SufCounted : 0);
         return i + 1;
     }
 
@@ -639,7 +825,9 @@ struct ObjC {
             k = j;
         }
         usize e = close(k);
-        text(out, "__ftl_block([=]", loc);
+        usize at = out.size();
+        Toks whole;
+        std::swap(whole, out);
         if (params && !(close(params) == params + 2 && t[params + 1].kind == Tok::KwVoid)) code(params, close(params) + 1, out, s);
         else text(out, "()", loc);
         if (ret) {
@@ -650,6 +838,33 @@ struct ObjC {
         Scope in = s;
         code(k + 1, e, out, in);
         text(out, "})", loc);
+        bool self = false;
+        if (lex_options.arc && !s.cls_method && !s.cls.empty())
+            for (const Token& x : out) self |= x.kind == Tok::Ident && name(x) == "self";
+        std::swap(whole, out);
+        text(out, self ? "__ftl_block([=,self=__ftl_hold(self)]" : "__ftl_block([=]", loc);
+        put(out, whole);
+        (void)at;
+        return e + 1;
+    }
+    // [self], [=]: what a C++ closure keeps of the object whose method it is in
+    usize captures(usize i, usize e, Toks& out) {
+        SrcLoc loc = t[i].loc();
+        bool named = false, all = t[i + 1].kind == Tok::Assign;
+        for (usize k = i + 1; k < e; ++k) named |= is(k, "self") && t[k + 1].kind != Tok::Assign;
+        bool used_in = false;
+        if (all && !named) {
+            usize b = e + 1;
+            while (t[b].kind != Tok::LBrace && t[b].kind != Tok::Semi) b = t[b].kind == Tok::LParen ? close(b) + 1 : b + 1;
+            if (t[b].kind == Tok::LBrace)
+                for (usize k = b, z = close(b); k < z; ++k) used_in |= t[k].kind == Tok::Ident && (name(t[k]) == "self" || ivar_names.contains(String(name(t[k]))));
+        }
+        for (usize k = i; k < e; ++k) {
+            out.push_back(t[k]);
+            if (k > i && is(k, "self") && (t[k - 1].kind == Tok::LBrack || t[k - 1].kind == Tok::Comma) && t[k + 1].kind != Tok::Assign) text(out, "=__ftl_hold(self)", loc);
+        }
+        if (used_in) text(out, ",self=__ftl_hold(self)", loc);
+        out.push_back(t[e]);
         return e + 1;
     }
     usize boxed(usize i, Toks& out, Scope& s) {
@@ -784,12 +999,12 @@ struct ObjC {
     void head_of(Toks& out, const Method& m, const String& cls, const String& fn, bool own) {
         SrcLoc loc = m.ret[0].loc();
         text(out, own ? "static __ftl_t<" : "__ftl_t<", loc);
-        if (m.related) text(out, cls + "*", loc);
-        else put(out, m.ret);
-        text(out, ">" + fn + "(" + (m.cls ? String("Class") : cls + "*") + " self, SEL _cmd", loc);
+        if (m.related) text(out, lex_options.arc ? "__ftl_strong<" + cls + ">" : cls + "*", loc);
+        else put(out, counted(m.ret, true));
+        text(out, ">" + fn + "(" + (m.cls ? String("Class") : lex_options.arc && family(m.sel, false) == 2 ? "__ftl_strong<" + cls + ">" : cls + "*") + " self, SEL _cmd", loc);
         for (const Param& p : m.params) {
             text(out, ",__ftl_t<", loc);
-            put(out, p.type);
+            put(out, counted(p.type, true));
             text(out, ">", loc);
             Token n = p.type[0];
             n.kind = Tok::Ident, n.sym = p.name;
@@ -896,7 +1111,7 @@ struct ObjC {
                 if (c.ivars.contains(v)) continue;
                 c.ivars.insert(v);
                 text(fields, "__ftl_t<", loc);
-                put(fields, p.type);
+                put(fields, counted(p.type, true, p.weak ? "__ftl_weak" : p.unsafe ? "__ftl_unsafe" : "__ftl_strong"));
                 text(fields, "> " + v + ";", loc);
                 fn.push_back(v);
             }
@@ -948,11 +1163,32 @@ struct ObjC {
                 k = one(k, end, out, none);
             }
         }
+        if (!h.category && (!blocks_[h.cls].empty() || (lex_options.arc && written.contains("-dealloc")))) {
+            // allocWithZone: makes the variables; dealloc, after the program's own, unmakes them.
+            String a = h.cls + "__a" + std::to_string(++unique), d = h.cls + "__d" + std::to_string(unique), up = "{__ftl_super u{(void*)self,";
+            text(out, "static id " + a + "(Class self,SEL _cmd,void* z)" + up + "__ftl_meta(\"" + h.cls + "\")};id o=__ftl_msgsuper<id,void*>(&u,sel_registerName(\"allocWithZone:\"),z);if(o){", loc);
+            for (const String& v : blocks_[h.cls]) text(out, "__ftl_make<" + v + ">(o," + v + "_at);", loc);
+            text(out, "}return o;}", loc);
+            Method m;
+            m.cls = true, m.sel = "allocWithZone:";
+            if (!written.contains("+allocWithZone:")) given.push_back({a, m});
+            if (lex_options.arc) {
+                String mine;
+                std::erase_if(given, [&](auto& g) { return !g.second.cls && g.second.sel == "dealloc" && (mine = g.first, true); });
+                text(out, "static void " + d + "(" + h.cls + "* self,SEL _cmd){" + (mine.empty() ? String() : mine + "(self,_cmd);"), loc);
+                for (const String& v : blocks_[h.cls]) text(out, "__ftl_unmake<" + v + ">((void*)self," + v + "_at);", loc);
+                text(out, "__ftl_super u{(void*)self,__ftl_class(\"" + h.cls + "\")};__ftl_msgsuper<void>(&u,_cmd);}", loc);
+                Method n;
+                n.sel = "dealloc";
+                given.push_back({d, n});
+            }
+        }
         // What the runtime is told when the program starts.
         String id = h.cls + "__r" + std::to_string(++unique);
         text(out, "static void " + id + "(Class c){", loc);
         for (auto& [f, m] : given) {
-            text(out, "__ftl_method<" + f + ">(c," + String(m.cls ? "true" : "false") + ",\"" + m.sel + "\");", loc);
+            int k = lex_options.arc ? family(m.sel, m.cls) : 0;
+            text(out, "__ftl_method<" + f + (k ? "," + std::to_string(k) : String()) + ">(c," + String(m.cls ? "true" : "false") + ",\"" + m.sel + "\");", loc);
         }
         if (!h.category)
             for (const String& p : c.protocols) text(out, "__ftl_adopt(c,\"" + p + "\");", loc);
@@ -975,12 +1211,29 @@ struct ObjC {
 
     // ---- the structures
     // A member that sends a message. kind: 'm', 'c' (class method), 's' and 'S' (to super).
+    static bool stat_of(char kind) { return kind == 'c' || kind == 'S'; }
+    bool object_result(const Toks& r) const {
+        if (r.empty()) return false;
+        usize i = 0;
+        while (i < r.size() && r[i].kind == Tok::KwConst) ++i;
+        if (i == r.size() || !object_name(r[i])) return false;
+        usize stars = 0;
+        for (const Token& k : r) stars += k.kind == Tok::Star;
+        return name(r[i]) == "id" ? !stars : r.back().kind == Tok::Star && r[r.size() - 2].kind != Tok::Star;
+    }
     void sender(Toks& out, const Method& m, const String& cls, char kind, bool on_class = false) {
         if (m.ret.empty()) return;
         SrcLoc loc = m.ret[0].loc();
         auto type_of = [&](Toks& to, const Toks& ty) {
             if (ty.size() == 1 && name(ty[0]) == "instancetype") text(to, cls + "*", loc);
-            else put(to, ty);
+            else put(to, counted(ty, false));
+        };
+        int gives = lex_options.arc ? family(m.sel, stat_of(kind)) : 0;
+        if (gives && !(m.related || object_result(m.ret))) gives = 0;
+        auto result = [&](Toks& to) {
+            if (!gives) return type_of(to, m.ret);
+            if (m.related) text(to, "__ftl_strong<" + cls + ">", loc);
+            else put(to, counted(m.ret, true));
         };
         bool sup = kind == 's' || kind == 'S', stat = kind == 'c' || kind == 'S';
         if (!m.variadic && later_types(m)) {
@@ -992,7 +1245,7 @@ struct ObjC {
                           + (sup ? ",u__" : "") + ",static_cast<A__&&>(a__)...);}", loc);
             Toks to;
             text(to, "template<class> struct " + n + "{static __ftl_t<", loc);
-            type_of(to, m.ret);
+            result(to);
             text(to, "> go(void* t__" + String(sup ? ",Class u__" : ""), loc);
             for (usize k = 0; k < m.params.size(); ++k) {
                 text(to, ",__ftl_t<", loc);
@@ -1000,14 +1253,14 @@ struct ObjC {
                 text(to, "> a" + std::to_string(k), loc);
             }
             text(to, "){", loc);
-            body(to, m, type_of, sup, "t__", loc);
+            body(to, m, type_of, sup, "t__", loc, gives, result);
             text(to, "};", loc);
             late_defs.push_back({m.at, std::move(to)});
             return;
         }
         if (m.variadic) text(out, "template<class... V__>", loc);
         text(out, stat ? "static __ftl_t<" : "__ftl_t<", loc);
-        type_of(out, m.ret);
+        result(out);
         text(out, ">" + String(kind == 'm' ? "m_" : kind == 'c' ? "c_" : kind == 's' ? "s_" : "cs_") + m.as + "(", loc);
         if (stat) text(out, "Class c__", loc);
         if (sup) text(out, stat ? ",Class u__" : "Class u__", loc);
@@ -1018,7 +1271,7 @@ struct ObjC {
         }
         if (m.variadic) text(out, m.params.empty() ? "V__... v__" : ",V__... v__", loc);
         text(out, stat ? "){" : ")const{", loc);
-        body(out, m, type_of, sup, stat ? "(void*)c__" : "(void*)this", loc);
+        body(out, m, type_of, sup, stat ? "(void*)c__" : "(void*)this", loc, gives, result);
         (void)on_class;
     }
     Toks fwd;                                // declarations of the templates of late methods
@@ -1041,9 +1294,16 @@ struct ObjC {
             if (any(p.type)) return true;
         return any(m.ret);
     }
-    void body(Toks& out, const Method& m, auto& type_of, bool sup, const String& recv, SrcLoc loc) {
+    void body(Toks& out, const Method& m, auto& type_of, bool sup, const String& recv, SrcLoc loc, int gives, auto& result) {
+        if (gives == 2) text(out, "objc_retain((id)" + recv + ");", loc);
         if (sup) text(out, "__ftl_super u{" + recv + ",u__};", loc);
-        text(out, "return " + String(m.variadic ? sup ? "__ftl_msgsuperv" : "__ftl_msgsendv" : sup ? "__ftl_sendsuper" : "__ftl_send") + "<__ftl_t<", loc);
+        text(out, "return ", loc);
+        if (gives) {
+            text(out, "__ftl_got<", loc);
+            result(out);
+            text(out, ">(", loc);
+        }
+        text(out, String(m.variadic ? sup ? "__ftl_msgsuperv" : "__ftl_msgsendv" : sup ? "__ftl_sendsuper" : "__ftl_send") + "<__ftl_t<", loc);
         type_of(out, m.ret);
         text(out, ">", loc);
         for (const Param& p : m.params) {
@@ -1056,7 +1316,7 @@ struct ObjC {
         selectors[m.sel] = member(m.sel);
         for (usize k = 0; k < m.params.size(); ++k) text(out, ",a" + std::to_string(k), loc);
         if (m.variadic) text(out, ",nullptr,v__...", loc);
-        text(out, ");}", loc);
+        text(out, gives ? "));}" : ");}", loc);
     }
     const Method* find(const String& cls, const String& as, bool cls_m, int depth = 0) const {
         for (String n = cls; depth < 40 && !n.empty(); ++depth) {
@@ -1173,6 +1433,7 @@ struct ObjC {
         if (!any) return;
         collect();
         find_host_data();
+        if (lex_options.arc) find_object_typedefs();
         for (const char* n : {"objectAtIndexedSubscript:", "objectForKeyedSubscript:", "setObject:atIndexedSubscript:", "setObject:forKeyedSubscript:"})
             used.insert("m_" + member(n));
         for (const String& n : order) objc_types.insert(interner().intern(classes[n].protocol ? "__P_" + n.substr(1, n.size() - 2) : n));
@@ -1184,6 +1445,7 @@ struct ObjC {
         usize first = t.size() - 1, own = from;
         while (own + 1 < t.size() && !is(own, "__ftl_prelude_end")) ++own;
         if (own + 1 == t.size()) own = from;
+        own_at = own;
         usize system_end = own;
         for (usize i = t.size() - 1; i > own; --i)
             if (in_system(t[i].loc().line)) {
