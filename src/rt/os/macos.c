@@ -444,6 +444,8 @@ long __FTL_NR_rt_sigaction(long sig, long act, long old, long, long, long) {
 }
 void __ftl_host_signal(int sig, void* info, void* uc);
 void __ftl_host_thread(struct __ftl_thread* t);
+void __ftl_host_attach(void);
+void __ftl_host_detach(char* tcb);
 __attribute__((noinline)) long __ftl_host_entry(long which) {
   long never = __darwin_getpid();
   if (never == -1) __ftl_host_signal((int)which, (void*)which, (void*)which);
@@ -798,13 +800,58 @@ char** __ftl_argv;
 void __ftl_host_init(char* tcb, int argc, char** argv) {
   __ftl_argc = argc, __ftl_argv = argv;
   if (__builtin_ftl_threads_used()) {
-    if (__darwin_pthread_key_create(&__ftl_tls_key, 0) || __darwin_pthread_setspecific(__ftl_tls_key, tcb)) __darwin__exit(134);
+    if (__darwin_pthread_key_create(&__ftl_tls_key, (void*)__ftl_host_entry(2)) || __darwin_pthread_setspecific(__ftl_tls_key, tcb)) __darwin__exit(134);
     __ftl_tls_slot = (long)__ftl_tls_key * 8;
+    if (__darwin_getpid() == -1) __ftl_host_attach(), __ftl_host_detach(tcb);      // never: the compiler calls them
+    if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
+    __ftl_threaded = 1;       // macOS may call in from its own threads at any time
   }
 }
 __attribute__((noinline)) void __ftl_host_thread(struct __ftl_thread* t) {
   __darwin_pthread_setspecific(__ftl_tls_key, (char*)(((long)t - 64) & -__ftl_tls_info[3]));
   __FTL_CAS4(&t->tid, -1, (int)__darwin_pthread_mach_thread_np(__darwin_pthread_self()));
+}
+// A thread macOS made (a dispatch queue's, a framework's) that calls into the program: it gets the thread-local
+// storage a thread of ours has, and gives it back when it ends.
+__attribute__((noinline)) static void __ftl_host_attached(struct __ftl_thread* t) {
+  __ftl_self_thread = t;
+  __ftl_tid = t->tid;
+  __ftl_tls_init();
+  if (__FTL_LOADP(&__ftl_dead_owners)) __ftl_me_get();
+}
+__attribute__((noinline)) void __ftl_host_attach(void) {
+  long align = __ftl_tls_info[3], tls = __ftl_tls_info[1], init = __ftl_tls_info[4], size = (tls + 128 + align + 4095) & ~4095L;
+  char* map = (char*)__darwin_mmap(0, (unsigned long)size, 3, 0x1002, -1, 0);
+  if (map == (char*)-1L) __darwin__exit(134);
+  struct __ftl_thread* t = (struct __ftl_thread*)(map + size - 64);
+  char* tcb = (char*)(((long)t - 64) & -align);
+  *(char**)tcb = tcb;
+  if (__builtin_ftl_stack_protector()) ((long*)tcb)[5] = ((long*)__ftl_tls_info[2])[5];
+  if (init) memcpy(tcb - init, (char*)__ftl_tls_info[0] + tls - init, (unsigned long)init);
+  t->tid = (int)__FTL_NR_gettid(0, 0, 0, 0, 0, 0), t->detached = 1, t->map = map, t->map_size = size;
+  *(struct __ftl_thread**)(tcb + 8) = t;
+  __FTL_XADD4(&__ftl_live_threads, 1);
+  __darwin_pthread_setspecific(__ftl_tls_key, tcb);
+  __ftl_host_attached(t);
+}
+__attribute__((noinline)) static void __ftl_host_detaching(void) {
+  __ftl_tls_fini();
+  __ftl_tls_dtors();
+  if (__ftl_exit_notes_run) __ftl_exit_notes_run();
+  __ftl_free_later(0);
+  __FTL_XADD4(&__ftl_live_threads, -1);
+  if (__ftl_alloca_base) __builtin_syscall(__FTL_NR_munmap, (long)__ftl_alloca_base, __ftl_alloca_cap);
+  __ftl_owner_exit();
+  __ftl_spare_put_all_at_exit();
+  for (int k = 0; k < 2; k++)
+    if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
+}
+__attribute__((noinline)) void __ftl_host_detach(char* tcb) {
+  __darwin_pthread_setspecific(__ftl_tls_key, tcb);
+  __ftl_host_detaching();
+  __darwin_pthread_setspecific(__ftl_tls_key, 0);
+  struct __ftl_thread* t = *(struct __ftl_thread**)(tcb + 8);
+  __FTL_NR_munmap((long)t->map, t->map_size, 0, 0, 0, 0);
 }
 __attribute__((noinline)) long __ftl_clone(long stack, char*, int* ptid, int*, char*, struct __ftl_thread* t) {
   long attr[8], th;
@@ -826,6 +873,7 @@ long __FTL_NR_exit(long code, long, long, long, long, long) {
   int* tid = &__FTL_HANDLE(__ftl_self_thread)->tid;
   unsigned all = ~0u;
   __darwin_pthread_sigmask(3, &all, 0);
+  if (__builtin_ftl_threads_used()) __darwin_pthread_setspecific(__ftl_tls_key, 0);
   __FTL_XCHG4(tid, 0);
   __FTL_NR_futex((long)tid, 1, 0x7fffffff, 0, 0, 0);
   __darwin_pthread_exit(0);

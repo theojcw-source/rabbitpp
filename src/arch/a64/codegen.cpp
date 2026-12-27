@@ -2407,13 +2407,18 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
     }
     if (n == "__ftl_host_entry") {
         bool threads = find_function(m, "__ftl_clone") != nullptr;
-        if (!find_function(m, "__ftl_host_signal")
+        if ((!target_os_macos && !find_function(m, "__ftl_host_signal"))
             || (threads && (!find_function(m, "__ftl_host_thread") || !find_function(m, "__ftl_thread_main"))))
             fatal("internal: a64: the optimizer dropped a function __ftl_host_entry calls");
+        // 0: a signal; 1: a thread of ours; 2: a thread of the host's that ends.
+        Function* detach = target_os_macos ? find_function(m, "__ftl_host_detach") : nullptr;
         a.ins(cmp_imm(1, X0, 0));
-        a.ins(adr(X0, 4 * 4));
-        a.ins(adr(1, 8 * 4));
-        a.ins(csel(1, X0, X0, 1, EQ));
+        a.ins(adr(1, 7 * 4));
+        a.ins(adr(2, 11 * 4));
+        a.ins(csel(1, 1, 1, 2, EQ));
+        a.ins(cmp_imm(1, X0, 2));
+        a.ins(adr(2, 15 * 4));
+        a.ins(csel(1, X0, 2, 1, EQ));
         a.ins(ret());
         a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
         a.ins(mov_sp(FP, SP));
@@ -2427,6 +2432,8 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
         a.ins(mov_reg(1, X0, 19));
         emit_call(out, find_function(m, "__ftl_thread_main"));
         a.ins(brk0());
+        if (detach) emit_jump(out, detach);
+        else a.ins(ret());
         return true;
     }
     if (n == "__ftl_sig_tramp" && !target_os_macos) {
@@ -2604,7 +2611,7 @@ void emit_host_addresses(const Module& m, FuncCode& out, const Vec<Function*>& e
 }
 
 // Called by the host: hands what it received to a function of FTLC's, structures by address.
-void emit_host_callback(const Module::HostAbi& abi, FuncCode& out) {
+void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& out) {
     using Abi = Module::HostAbi;
     A64Asm& a = out.a;
     constexpr u32 saved_x = 16, saved_d = 80, saved = 144;
@@ -2653,6 +2660,22 @@ void emit_host_callback(const Module::HostAbi& abi, FuncCode& out) {
         a.ins(ldstp(false, false, 2, k, k + 1, FP, i32(saved_x + 8 * k)));
         a.ins(ldstp(false, true, 2, k, k + 1, FP, i32(saved_d + 8 * k)));
     }
+    // A thread the host made has no thread-local storage of ours the first time it comes.
+    if (Function* attach = find_function(m, "__ftl_host_attach"))
+        if (auto slot = find(m.globals, "__ftl_tls_slot", &Global::name); slot != m.globals.end()) {
+            i32 g = i32(slot - m.globals.begin());
+            a.ins(mrs_tpidrro(T0));
+            a.ins(logic_imm(Logic::And, 1, T0, T0, u32(bitmask_imm(~u64{7}, 1))));
+            out.data.push_back({u32(a.pos()), g, 0, false, RelocKind::A64AdrPage21});
+            a.ins(0x90000000u | T1);
+            out.data.push_back({u32(a.pos()), g, 0, false, RelocKind::A64Lo12});
+            a.ins(ldst_uimm(3, 1, false, T1, T1, 0));
+            a.ins(ldst_reg(3, 1, false, T0, T0, T1));
+            a.ins(cbnz(1, T0, 4 * 4));
+            a.ins(0xF81F0FE8u);      // str x8, [sp, #-16]!
+            emit_call(out, attach);
+            a.ins(0xF84107E8u);      // ldr x8, [sp], #16
+        }
     if (area) a.ins(sub_imm(1, SP, SP, area));
     for (const Copy& c : copies) {
         u32 size = c.size == 4 ? 2 : 3;
@@ -2820,7 +2843,7 @@ void Executable::write(const char* path) {
                 f = arena().make<Function>();
                 f->name = "__ftl_callback." + abi.target->name;
                 FuncCode fc;
-                emit_host_callback(abi, fc);
+                emit_host_callback(m, abi, fc);
                 f->text_pos = place(fc);
             }
             entries.push_back(f);

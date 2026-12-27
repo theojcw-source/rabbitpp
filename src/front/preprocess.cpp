@@ -2084,6 +2084,7 @@ struct Preprocessor {
                 for (const char* f : {"attribute_deprecated_with_message", "attribute_unavailable_with_message", "blocks",
                                       "objc_instancetype", "objc_fixed_enum"})
                     r |= arg == f;
+            r |= lex_options.arc && arg == "objc_arc";
         } else if (q == "__has_attribute") {
             r = known_gnu_attribute(attr_plain_name(arg));
         }

@@ -86,7 +86,8 @@ struct ObjC {
             StringView n = name(t[i]);
             if (t[i].kind == Tok::Ident) {
                 if (n == "nullable" || n == "nonnull" || n == "null_unspecified" || n == "null_resettable" || n == "inout"
-                    || n == "in" || n == "out" || n == "oneway" || n == "bycopy" || n == "byref" || n == "__kindof")
+                    || n == "in" || n == "out" || n == "oneway" || n == "bycopy" || n == "byref" || n == "__kindof"
+                    || n == "__autoreleasing" || n == "__strong" || n == "__unsafe_unretained")
                     continue;
                 if (n == "__attribute__" && i + 1 < b && t[i + 1].kind == Tok::LParen) {
                     i = close(i + 1);
@@ -209,7 +210,7 @@ struct ObjC {
             Tok n = t[i + 1].kind;
             bool in_list = before == Tok::Lt || before == Tok::Comma, params = before == Tok::LParen && (t[i - 2].kind == Tok::Caret || t[i - 2].kind == Tok::RBrack || t[i - 2].kind == Tok::KwVoid);
             if (n == Tok::Lt ? !(t[i + 2].kind == Tok::Ident && classes.contains("<" + String(name(t[i + 2])) + ">"))
-                             : n != Tok::Ident && !(in_list && n == Tok::Gt) && !(params && (n == Tok::RParen || n == Tok::Comma)))
+                             : n != Tok::Ident && !is(i - 1, "__bridge_transfer") && !(in_list && n == Tok::Gt) && !(params && (n == Tok::RParen || n == Tok::Comma)))
                 return 0;
         }
         usize e = i + 1;
@@ -671,6 +672,17 @@ struct ObjC {
             if (n == "@") return at_expr(i, b, out, s);
             if (i && counts(i)) {
                 if (usize e = own_type(i, out)) return e;
+                if (n == "CFBridgingRetain" && t[i + 1].kind == Tok::LParen) {
+                    text(out, "__ftl_kept", loc);
+                    return i + 1;
+                }
+                if (n == "__bridge_retained" && t[i - 1].kind == Tok::LParen) {
+                    usize e = close(i - 1);
+                    text(out, "__ftl_retained<", loc);
+                    for (usize j = i + 1; j < e; ++j) out.push_back(t[j]);
+                    text(out, ">", loc);
+                    return e;
+                }
                 if (t[i + 1].kind == Tok::LParen && t[i - 1].kind != Tok::Ident
                     && ((n.starts_with("dispatch_") && n.find("_create") != StringView::npos) || n == "CFBridgingRelease" || n == "MTLCreateSystemDefaultDevice" || n == "MTLCopyAllDevices")) {
                     usize e = close(i + 1);
@@ -1480,6 +1492,7 @@ struct ObjC {
                 if (t[i].kind != Tok::Ident || !host_data.contains(t[i].sym) || in_system(t[i].loc().line)) continue;
                 Tok a = t[i - 1].kind, z = t[i + 1].kind;
                 bool typed = (a == Tok::Ident && name(t[i - 1]) != "in") || a == Tok::KwDouble || a == Tok::KwFloat || a == Tok::KwInt || a == Tok::KwLong || a == Tok::KwBool || a == Tok::KwAuto || a == Tok::KwChar;
+                typed |= (a == Tok::Star || a == Tok::Amp) && z == Tok::Assign;
                 if (typed && (z == Tok::Assign || z == Tok::Semi || z == Tok::LBrace || z == Tok::Comma || z == Tok::RParen || z == Tok::Colon)) host_data.erase(t[i].sym);
             }
     }

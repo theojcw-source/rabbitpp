@@ -113,6 +113,13 @@ template <class T> struct __ftl_strong {
 template <class T> struct __ftl_transfer : __ftl_strong<T> {      // (__bridge_transfer T*)x
     template <class U> explicit __ftl_transfer(U* o) { this->p = (T*)o; }
 };
+inline const void* __ftl_kept(id o) { return (const void*)objc_retain(o); }      // CFBridgingRetain(x)
+template <class R> struct __ftl_retained {                        // (__bridge_retained R)x
+    R p;
+    template <class U> explicit __ftl_retained(U* o) : p((R)objc_retain((id)o)) {}
+    template <class U> explicit __ftl_retained(const __ftl_strong<U>& o) : p((R)objc_retain((id)o.p)) {}
+    operator R() const { return p; }
+};
 extern "C" {
 id objc_initWeak(id*, id);
 id objc_storeWeak(id*, id);

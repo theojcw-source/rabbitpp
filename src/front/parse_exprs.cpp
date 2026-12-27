@@ -551,7 +551,7 @@ Expr* Parser::conditional_parse(Expr* c) {
     if (!accept(Tok::Question)) return c;
     usize t0 = temps_.size();
     Expr* a;
-    if (is(Tok::Colon)) a = omitted_middle_arm(c);
+    if (is(Tok::Colon)) c = objc_raw(c, c->loc), a = omitted_middle_arm(c);
     else {
         int known = bounds_cond(c);
         bounds_quiet_ += known == 0;
