@@ -1459,7 +1459,10 @@ struct ObjC {
         own_at = own;
         common = own > from ? t[own].loc() : t[first].loc();
         usize system_end = own;
-        for (usize i = t.size() - 1; i > own; --i)
+        for (usize i = own; i < t.size() && system_end == own; ++i)
+            if (is(i, "__ftl_system_end")) system_end = i;
+        if (system_end != own) common = t[system_end].loc();
+        else for (usize i = t.size() - 1; i > own; --i)
             if (in_system(t[i].loc().line)) {
                 system_end = i;
                 break;
