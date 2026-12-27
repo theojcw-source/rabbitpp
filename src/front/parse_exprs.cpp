@@ -2217,6 +2217,50 @@ Expr* Parser::field_of(Expr* e, u32 off, const Field* fd, bool xv, const SrcLoc*
     return xv && moves ? as_xvalue(e) : e;
 }
 
+// `x.y` on an object: a message, `[x y]`; `x.y = v` is `[x setY:v]`.
+Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
+    String n(interner().name(expect(Tok::Ident).sym));
+    auto send = [&](Expr* to, const String& m, Vec<Expr*> args) {
+        return method_call(deref(to, loc), interner().intern(m), args, loc);
+    };
+    Tok op = peek().kind;
+    if (!is_assign_or_incdec(op)) return send(e, "m_" + n, {});
+    String set = "m_set" + n + "_";
+    set[5] = char(toupper(set[5]));
+    Var* o = new_temp(e->ty, loc);
+    Expr* keep = assign(var_ref(o, loc), e);
+    next();
+    Expr* v;
+    if (op == Tok::Assign) {
+        v = is(Tok::LBrace) ? initializer() : assignment();
+        return comma(keep, send(var_ref(o, loc), set, {v}));
+    }
+    ExprKind k = ExprKind::Add;
+    switch (op) {
+        case Tok::PlusPlus: case Tok::PlusEq: k = ExprKind::Add; break;
+        case Tok::MinusMinus: case Tok::MinusEq: k = ExprKind::Sub; break;
+        case Tok::StarEq: k = ExprKind::Mul; break;
+        case Tok::SlashEq: k = ExprKind::Div; break;
+        case Tok::PercentEq: k = ExprKind::Rem; break;
+        case Tok::AmpEq: k = ExprKind::BitAnd; break;
+        case Tok::PipeEq: k = ExprKind::BitOr; break;
+        case Tok::CaretEq: k = ExprKind::BitXor; break;
+        case Tok::ShlEq: k = ExprKind::Shl; break;
+        default: k = ExprKind::Shr; break;
+    }
+    v = op == Tok::PlusPlus || op == Tok::MinusMinus ? int_lit(1, int_type, loc) : assignment();
+    Expr* old = send(var_ref(o, loc), "m_" + n, {});
+    Type* t = old->ty;
+    return comma(keep, send(var_ref(o, loc), set, {cast(binary(k, old, v, loc), t)}));
+}
+
+Type* Parser::block_type(Type* fn, SrcLoc loc) {
+    static const u32 name = interner().intern("__ftl_blk");
+    const Entry* e = lookup(name);
+    if (!e || e->kind != EntryKind::Template) fatal(loc, "Objective-C: block types need objc_prelude.h");
+    return ptr(instantiate_class(static_cast<TemplateDef*>(e->p), {TArg{fn}}));
+}
+
 Expr* Parser::postfix_full(Expr* e) {
     for (;;) {
         SrcLoc loc = peek().loc();
@@ -2249,6 +2293,10 @@ Expr* Parser::postfix_full(Expr* e) {
             e = finish_call(e, std::move(args), syntax);
         } else if ((is(Tok::Dot) || is(Tok::Arrow)) && !(cxx() && peek(1).kind == Tok::Star)) {
             bool arrow = next().kind == Tok::Arrow;
+            if (!arrow && objc_pointer(e->ty)) {
+                e = objc_property(e, loc);
+                continue;
+            }
             bool of_prvalue = !arrow && cxx() && e->ty->is_struct() && is_rvalue(e);
             if (arrow) e = finish_arrow(e, loc);
             bool global_q = cxx() && is(Tok::ColonColon) && peek(1).kind == Tok::Ident;
@@ -2568,6 +2616,7 @@ Expr* Parser::finish_call(Expr* e, Vec<Expr*> args, const CallSyntax& syntax) {
         return e;
     }
     if (is_function_wrapper(e->ty)) return call_function(e, args, loc);
+    if (objc_pointer(e->ty)) return method_call(deref(e, loc), S_operator_call, args, loc);
     bool fp = e->ty->kind == TypeKind::Ptr && e->ty->base->kind == TypeKind::Func;
     if (fp || (e->kind == ExprKind::Deref && e->ty->kind == TypeKind::Func)) {
         Type* fty = fp ? e->ty->base : e->ty;

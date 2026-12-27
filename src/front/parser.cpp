@@ -1877,6 +1877,7 @@ void Parser::set_lang(bool cxx) {
 
 Program parse(LexResult& lx, usize user_start, bool cxx) {
     Types::init();
+    if (lex_options.objc) objc_rewrite(lx, user_start);
     strip_attributes(lx, user_start, cxx);
     if (lx.plugin_attr_lists) plugin_attributes(lx, user_start);
     Program prog = skip_teardown ? (new Parser(lx, user_start, cxx))->run() : Parser(lx, user_start, cxx).run();

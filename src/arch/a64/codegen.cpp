@@ -2514,6 +2514,11 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
     if (abi.ret.kind != Abi::Scalar) input(false);
     for (const Abi::Value& v : abi.args) {
         u32 from = input(v.kind == Abi::Scalar && is_fp(v.ty));
+        if (v.kind == Abi::Variadic) {      // what follows goes to the stack, eight bytes each
+            x = d = 8;
+            stack = (stack + 7) & ~7u;
+            continue;
+        }
         if (v.kind == Abi::Scalar || v.kind == Abi::Code) {
             place(from, -1, v.ty, max<u32>(v.size, 1));
             moves.back().code = v.kind == Abi::Code;

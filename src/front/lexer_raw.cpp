@@ -2006,6 +2006,10 @@ struct RawLexer {
                 if (k == ExtStart::Ident) ident(t, 0);
                 else if (k == ExtStart::NotIdentInChunk) return fail_chunk();
                 else continue;
+            } else if (c == '@' && lex_options.objc) {
+                ++p;
+                t.kind = Tok::Ident;
+                t.sym = intern_name("@");
             } else {
                 t.kind = punct();
                 mark_digraph(t, c);

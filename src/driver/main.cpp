@@ -89,6 +89,28 @@ void dep_list(String& d, const Vec<String>& includes, const Vec<String>& loads, 
 }
 
 [[noreturn]] void usage(const char* problem, const char* arg, bool usage_line = false);
+// An Objective-C file's text: #import is #include, and a header is read once.
+String objc_text(StringView s) {
+    String r = "#pragma once\n";
+    r.reserve(s.size() + 256);
+    for (usize i = 0; i < s.size();) {
+        usize e = min(s.find('\n', i), s.size() - 1) + 1;
+        StringView line = s.substr(i, e - i);
+        usize h = line.find_first_not_of(" \t");
+        if (h != StringView::npos && line[h] == '#') {
+            usize w = line.find_first_not_of(" \t", h + 1);
+            if (w != StringView::npos && line.substr(w).starts_with("import")) {
+                r += "#include", r += line.substr(w + 6);
+                i = e;
+                continue;
+            }
+        }
+        r += line;
+        i = e;
+    }
+    return r;
+}
+
 [[noreturn]] __attribute__((format(printf, 1, 2))) void option_error(const char* fmt, ...);
 
 struct WpArgs {
@@ -958,6 +980,13 @@ Options parse_args(int argc, char** argv) {
         } else if (a == "-print-search-dirs") {
             std::puts("install: \nprograms: \nlibraries: ");
             std::exit(0);
+        }
+        else if (a == "-fobjc") {
+            Ftl::lex_options.objc = true;
+            included_text_filter = objc_text;
+            o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
+                         "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
+                         "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define IBAction void\n";
         }
         else if (a == "-include" && i + 1 < argc) {
             String f = argv[++i];
@@ -2033,6 +2062,7 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.path = canonical_path(path);
     u.shown = std::strcmp(path, "-") == 0 ? "<stdin>" : path;
     u.src = read_source(path);
+    if (Ftl::lex_options.objc) u.src = objc_text(u.src).substr(13);
     u.predefs = opt.predefs;
     if (dirs) u.include_dirs = *dirs;
     else
@@ -2841,6 +2871,13 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
     for (usize k = 0; k < opt.frameworks.size(); ++k) prog.host_libraries.push_back(libraries[k].install_name);
     for (Ftl::Func* f : prog.funcs) {
         if (!f->body && interner().name(f->name) == "__ftl_host_address") prog.host_calls_back = true;
+        if (const StringView n = interner().name(f->name); !f->body && n.starts_with("__ftl_msgs")) {
+            Array<u32, 3>& names = prog.host_names[f];
+            names[0] = interner().intern("/usr/lib/libobjc.A.dylib") + 1;
+            names[1] = interner().intern(n.starts_with("__ftl_msgsuper") ? "objc_msgSendSuper2" : "objc_msgSend") + 1;
+            prog.host_calls_back = true;
+            continue;
+        }
         if (f->body || !f->extern_c || f->runtime || prog.host_names.contains(f)) continue;
         const String name(interner().name(f->name));
         for (const auto& l : libraries)
@@ -2968,6 +3005,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
         parse_setup.foreign_lines = &foreign_main_lines;
     } else {
         src = units ? (*units)[0].src : read_source(opt.input);
+        if (Ftl::lex_options.objc && !units) src = objc_text(src).substr(13);
         Ftl::lex_options.cxx26 = opt.cxx26, Ftl::lex_options.contracts = opt.contracts;
         if (warn_requested(Warn::Include)) main_text = src, hygiene = true;
         code_flags(opt);

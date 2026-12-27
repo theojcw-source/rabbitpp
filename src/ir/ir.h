@@ -794,7 +794,7 @@ struct Module {
     // How an imported function takes and returns the structures of its C declaration. FTLC passes them by address,
     // the result's first: code generation adds a thunk between the two conventions.
     struct HostAbi {
-        enum Kind : u8 { Scalar, Floats, Words, Memory, Code };
+        enum Kind : u8 { Scalar, Floats, Words, Memory, Code, Variadic };
         struct Value {
             Kind kind = Scalar;
             Ty ty = Ty::None;

@@ -132,6 +132,7 @@ enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 
 enum : u8 { SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufFallthrough = 1 };
+enum : u8 { SufBlock = 0x20 };       // on the `*` read for the `^` of a block type
 
 struct Token {
     Tok kind;
@@ -312,6 +313,8 @@ struct LexResult {
 };
 
 const char* token_name(Tok kind);
+void objc_rewrite(LexResult& lx, usize from);
+inline UnorderedSet<u32> objc_types;      // the names of the structures that are classes, protocols and blocks
 String spell_token(const LexResult& lx, const Token& t);
 String macro_definitions(LexResult& lx);
 struct HeaderInt {
@@ -334,6 +337,7 @@ struct LexOptions {
     bool optimize = false;
     bool optimize_size = false;
     bool cxx26 = false;
+    bool objc = false;
     bool hardened = false;
     bool spellings = false;
     bool plugin_trace = false;

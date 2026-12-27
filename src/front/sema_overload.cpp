@@ -2006,7 +2006,8 @@ class_ref:
             if (Type* lb = at->base->is_class() ? lib_base_type(at->base) : nullptr;
                 lb && same_type(lb, Types::unqual(q->base)) && (!(at->base->cv & ~q->base->cv)) && public_base(lb, at->base))
                 return seq(ConvSeq::Standard, ConvSeq::Conversion, Pointer);
-            if (at->base->kind == TypeKind::Void && !cxx()) return seq(ConvSeq::Standard, ConvSeq::Conversion, Pointer);
+            if ((at->base->kind == TypeKind::Void && !cxx()) || (objc_pointer(at) && objc_pointer(q)))
+                return seq(ConvSeq::Standard, ConvSeq::Conversion, Pointer);
             return bad;
         }
         if (at->is_integer() && zero_literal(a)) return seq(ConvSeq::Standard, ConvSeq::Conversion);

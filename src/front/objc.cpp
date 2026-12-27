@@ -1,0 +1,1205 @@
+// MIT License, see LICENSE
+
+// Objective-C, read as C++. Before parsing, the tokens of a program are rewritten:
+//   - each class becomes a structure derived from its superclass's, whose members are the messages the program sends:
+//     `[x setFrame:r]` is `(x)->m_setFrame_(r)`, `[NSColor redColor]` is `NSColor::c_redColor(class)`;
+//   - methods become functions, given to the runtime when the program starts;
+//   - literals, blocks, fast enumeration and the @ statements call src/front/objc_prelude.h.
+// Only the messages sent and the properties read are declared: the thousands of methods of AppKit cost nothing.
+#include "front/lexer.h"
+
+namespace Ftl {
+namespace {
+
+struct ObjC {
+    using Toks = Vec<Token>;
+    struct Param {
+        Toks type;
+        u32 name;
+    };
+    struct Method {
+        bool cls = false, variadic = false, related = false;
+        Toks ret;
+        Vec<Param> params;
+        String sel, as;   // the selector, and the name it has as a member
+    };
+    struct Property {
+        Toks type;
+        String name, getter, setter;
+        bool cls = false, copy = false, weak = false, readonly = false;
+    };
+    struct Class {
+        String super;
+        bool declared = false, defined = false, protocol = false, emitted = false;
+        Vec<String> protocols;
+        Vec<Method> methods;
+        Vec<Property> props;
+        UnorderedSet<String> ivars;
+        usize at = 0;
+    };
+    LexResult& lx;
+    Toks& t;
+    usize from;
+    UnorderedMap<String, Class> classes;       // protocols under "<P>"
+    Vec<String> order;
+    StringSet used, super_used, names;         // member names sent; names seen in the program's own code
+    UnorderedMap<String, String> selectors;    // selector -> member name
+    UnorderedMap<u32, u32> strings;            // string literal -> its variable
+    Vec<Pair<u32, String>> string_list;
+    StringSet ivar_names;
+    int unique = 0;
+    Vec<Pair<usize, usize>> waiting;           // inline functions of the headers that send messages
+
+    explicit ObjC(LexResult& l, usize f) : lx(l), t(l.tokens), from(f) {}
+
+    static StringView name(const Token& k) {
+        if (k.kind == Tok::Ident) return interner().name(k.sym);
+        const char* w = keyword_text(k.kind);
+        return w ? StringView(w) : StringView();
+    }
+    static bool word(const Token& k) { return k.kind == Tok::Ident || keyword_text(k.kind); }
+    bool is(usize i, StringView w) const { return i < t.size() && t[i].kind == Tok::Ident && name(t[i]) == w; }
+    bool at(usize i, StringView w) const { return is(i, "@") && i + 1 < t.size() && name(t[i + 1]) == w; }
+    static String member(StringView sel) {
+        String s(sel);
+        std::ranges::replace(s, ':', '_');
+        return s;
+    }
+    void text(Toks& out, const String& s, SrcLoc loc) { lex_code(s, loc, lx, out); }
+    static void put(Toks& out, const Toks& in) { out.insert(out.end(), in.begin(), in.end()); }
+    usize close(usize i) const {
+        int d = 0;
+        for (; i < t.size(); ++i) {
+            d += nesting(t[i].kind);
+            if (!d) return i;
+        }
+        fatal(t.back().loc(), "Objective-C: a bracket is never closed");
+    }
+
+    // ---- types
+    // [a, b) without what only the reader needs: nullability, protocols and type arguments, attributes.
+    Toks type(usize a, usize b, const UnorderedSet<u32>* generics = nullptr) {
+        Toks out;
+        for (usize i = a; i < b; ++i) {
+            StringView n = name(t[i]);
+            if (t[i].kind == Tok::Ident) {
+                if (n == "nullable" || n == "nonnull" || n == "null_unspecified" || n == "null_resettable" || n == "inout"
+                    || n == "in" || n == "out" || n == "oneway" || n == "bycopy" || n == "byref" || n == "__kindof")
+                    continue;
+                if (n == "__attribute__" && i + 1 < b && t[i + 1].kind == Tok::LParen) {
+                    i = close(i + 1);
+                    continue;
+                }
+                Token k = t[i];
+                if (generics && generics->contains(t[i].sym)) k.sym = interner().intern("id");
+                if ((n == "id" || n == "Class" || classes.contains(String(n))) && i + 1 < b && t[i + 1].kind == Tok::Lt) {
+                    if (n == "id" && t[i + 2].kind == Tok::Ident && classes.contains("<" + String(name(t[i + 2])) + ">")) {
+                        k.sym = interner().intern("__P_" + String(name(t[i + 2])));
+                        out.push_back(k);
+                        k.kind = Tok::Star;
+                        out.push_back(k);
+                    } else {
+                        out.push_back(k);
+                    }
+                    i = angle(i + 1);
+                    continue;
+                }
+                out.push_back(k);
+                continue;
+            }
+            out.push_back(t[i]);
+            if (t[i].kind == Tok::Caret) {
+                out.back().kind = Tok::Star;
+                out.back().suffix = SufBlock;
+            }
+        }
+        return out;
+    }
+    usize angle(usize i) const {
+        int d = 0;
+        for (; i < t.size(); ++i) {
+            d += angle_nesting(t[i].kind);
+            if (d <= 0) return i;
+        }
+        return i;
+    }
+
+    // ---- declarations
+    // A method's head: `- (T)a:(T1)x b:(T2)y`. Returns the index after it.
+    usize method(usize i, Method& m, const UnorderedSet<u32>* generics) {
+        m.cls = t[i++].kind == Tok::Plus;
+        auto paren_type = [&](Toks& to) {
+            if (t[i].kind != Tok::LParen) {
+                text(to, "id", t[i].loc());
+                return;
+            }
+            usize e = close(i);
+            to = type(i + 1, e, generics);
+            i = e + 1;
+        };
+        for (; is(i, "__attribute__"); i = close(i + 1) + 1) {}
+        paren_type(m.ret);
+        m.related = m.ret.size() == 1 && name(m.ret[0]) == "instancetype";
+        for (;;) {
+            if (is(i, "__attribute__") && t[i + 1].kind == Tok::LParen) {
+                i = close(i + 1) + 1;
+                continue;
+            }
+            if (t[i].kind == Tok::Comma) {
+                m.variadic = true;
+                i += 2;
+                continue;
+            }
+            bool named = word(t[i]);
+            if (named && t[i + 1].kind != Tok::Colon) {
+                if (!m.sel.empty()) {
+                    ++i;      // a macro that expands to a word FTLC keeps
+                    continue;
+                }
+                m.sel = String(name(t[i++]));
+                if (t[i].kind == Tok::ColonColon) fatal(t[i].loc(), "Objective-C: '::' in a selector");
+                continue;
+            }
+            if (!named && t[i].kind != Tok::Colon) break;
+            m.sel += String(named ? name(t[i]) : "") + ":";
+            i += named ? 2 : 1;
+            Param p;
+            paren_type(p.type);
+            while (is(i, "__attribute__") && t[i + 1].kind == Tok::LParen) i = close(i + 1) + 1;
+            if (!word(t[i])) fatal(t[i].loc(), "Objective-C: expected the name of a parameter");
+            p.name = interner().intern(name(t[i++]));
+            m.params.push_back(std::move(p));
+        }
+        if (m.sel.empty()) fatal(t[i].loc(), "Objective-C: expected the name of a method");
+        m.as = member(m.sel);
+        return i;
+    }
+    usize property(usize i, Class& c, const UnorderedSet<u32>* generics) {
+        Property p;
+        if (t[i].kind == Tok::LParen) {
+            usize e = close(i);
+            for (usize k = i + 1; k < e; ++k) {
+                StringView n = name(t[k]);
+                if (n == "class") p.cls = true;
+                else if (n == "copy") p.copy = true;
+                else if (n == "weak") p.weak = true;
+                else if (n == "readonly") p.readonly = true;
+                else if (n == "getter" || n == "setter") {
+                    String& s = n == "getter" ? p.getter : p.setter;
+                    s = String(name(t[k + 2]));
+                    if (n == "setter") s += ':';
+                    k += 2;
+                }
+            }
+            i = e + 1;
+        }
+        while (is(i, "__attribute__")) i = close(i + 1) + 1;
+        usize e = i, at = 0;
+        for (int d = 0; t[e].kind != Tok::Semi || d; ++e) {
+            d += nesting(t[e].kind);
+            if (t[e].kind == Tok::Caret || (t[e].kind == Tok::Star && t[e - 1].kind == Tok::LParen)) {
+                for (at = e + 1; is(at, "_Nullable") || is(at, "_Nonnull") || t[at].kind == Tok::KwConst; ++at) {}
+                while (t[e].kind != Tok::RParen) ++e;
+                --d;
+            }
+            if (is(e, "__attribute__")) {
+                e = close(e + 1);
+                continue;
+            }
+            if (!d && !at && t[e].kind == Tok::Ident
+                && (t[e + 1].kind == Tok::Semi || t[e + 1].kind == Tok::Comma || is(e + 1, "__attribute__")
+                    || is(e + 1, "NS_SWIFT_NAME")))
+                at = e;
+        }
+        if (!at) fatal(t[i].loc(), "Objective-C: expected the name of a property");
+        p.name = String(name(t[at]));
+        p.type = type(i, at, generics);
+        bool simple = t[at + 1].kind == Tok::Semi || t[at + 1].kind == Tok::Comma || is(at + 1, "__attribute__");
+        if (!simple) put(p.type, type(at + 1, e, generics));
+        if (p.getter.empty()) p.getter = p.name;
+        if (p.setter.empty()) {
+            p.setter = "set" + p.name + ":";
+            p.setter[3] = char(toupper(p.setter[3]));
+        }
+        accessors(c, p);
+        c.props.push_back(p);
+        for (usize k = at + 1; k < e && t[k].kind == Tok::Comma; k += 2) {
+            Property q = p;
+            q.name = q.getter = String(name(t[k + 1]));
+            q.setter = "set" + q.name + ":";
+            q.setter[3] = char(toupper(q.setter[3]));
+            accessors(c, q);
+            c.props.push_back(q);
+        }
+        return e + 1;
+    }
+    void accessors(Class& c, const Property& p) {
+        Method g;
+        g.cls = p.cls, g.ret = p.type, g.sel = p.getter, g.as = member(p.getter);
+        add(c, g);
+        if (p.getter != p.name) g.as = p.name, add(c, g);
+        if (p.readonly) return;
+        Method s;
+        s.cls = p.cls, s.sel = p.setter;
+        text(s.ret, "void", p.type.empty() ? SrcLoc{} : p.type[0].loc());
+        s.params.push_back({p.type, interner().intern("v")});
+        s.as = "set" + p.name + "_";
+        s.as[3] = char(toupper(s.as[3]));
+        add(c, s);
+        if (s.as != member(p.setter)) s.as = member(p.setter), add(c, s);
+    }
+    static void add(Class& c, const Method& m) {
+        for (Method& o : c.methods)
+            if (o.cls == m.cls && o.as == m.as) return;
+        c.methods.push_back(m);
+    }
+    // The members of an @interface or @protocol, from after its head to its @end.
+    usize members(usize i, Class& c, const UnorderedSet<u32>* generics, Toks* others = nullptr) {
+        while (!at(i, "end")) {
+            if (i + 1 >= t.size()) fatal(t.back().loc(), "Objective-C: @end is missing");
+            if (at(i, "property")) i = property(i + 2, c, generics);
+            else if (is(i, "@")) i += 2;    // @optional, @required
+            else if (starts_method(i)) {
+                Method m;
+                i = method(i, m, generics);
+                add(c, m);
+                if (t[i].kind == Tok::Semi) ++i;
+            } else {
+                if (others) others->push_back(t[i]);
+                ++i;
+            }
+        }
+        return i + 2;
+    }
+    Class& entry(const String& n) {
+        auto [it, fresh] = classes.try_emplace(n);
+        if (fresh) order.push_back(n);
+        return it->second;
+    }
+    struct Head {
+        String cls;
+        bool category = false, extension = false;
+        Vec<String> protocols;
+        String super;
+        usize body = 0, ivars = 0;      // what follows the head; the `{` of its instance variables
+        UnorderedSet<u32> generics;
+    };
+    Head head(usize i) {      // i: after @interface or @implementation
+        Head h;
+        h.cls = String(name(t[i++]));
+        auto protocols = [&] {
+            usize e = angle(i);
+            for (usize k = i + 1; k < e; ++k)
+                if (t[k].kind == Tok::Ident) h.protocols.push_back(String(name(t[k])));
+            i = e + 1;
+        };
+        if (t[i].kind == Tok::Lt) {
+            usize e = angle(i);
+            for (usize k = i; k < e; ++k)
+                if (t[k].kind == Tok::Ident && !name(t[k]).starts_with("__co")
+                    && (t[k + 1].kind != Tok::Ident) && (t[k - 1].kind == Tok::Lt || t[k - 1].kind == Tok::Comma || name(t[k - 1]).starts_with("__co")))
+                    h.generics.insert(t[k].sym);
+            i = e + 1;
+        }
+        if (t[i].kind == Tok::Colon) {
+            h.super = String(name(t[i + 1]));
+            i += 2;
+            if (t[i].kind == Tok::Lt && at_generic(i)) i = angle(i) + 1;
+        }
+        if (t[i].kind == Tok::LParen) {
+            h.category = true;
+            h.extension = t[i + 1].kind == Tok::RParen;
+            i = close(i) + 1;
+        }
+        if (t[i].kind == Tok::Lt) protocols();
+        if (t[i].kind == Tok::Lt) protocols();
+        if (t[i].kind == Tok::LBrace) h.ivars = i, i = close(i) + 1;
+        h.body = i;
+        return h;
+    }
+    bool at_generic(usize) const { return false; }
+
+    // First pass: every class, protocol and method the program declares.
+    void collect() {
+        for (usize i = from; i + 1 < t.size(); ++i) {
+            if (!is(i, "@")) continue;
+            StringView w = name(t[i + 1]);
+            if (w == "class") {
+                for (i += 2; t[i].kind != Tok::Semi; ++i)
+                    if (t[i].kind == Tok::Lt) i = angle(i);
+                    else if (t[i].kind == Tok::Ident) entry(String(name(t[i])));
+            } else if (w == "protocol" && t[i + 2].kind == Tok::Ident) {
+                if (t[i + 3].kind == Tok::Semi || t[i + 3].kind == Tok::Comma) {
+                    for (i += 2; t[i].kind != Tok::Semi; ++i)
+                        if (t[i].kind == Tok::Ident) entry("<" + String(name(t[i])) + ">").protocol = true;
+                    continue;
+                }
+                entry("<" + String(name(t[i + 2])) + ">").protocol = true;
+            } else if (w == "interface") {
+                entry(String(name(t[i + 2])));
+            }
+        }
+        for (usize i = from; i + 1 < t.size(); ++i) {
+            if (!is(i, "@")) continue;
+            StringView w = name(t[i + 1]);
+            if (w == "protocol" && t[i + 2].kind == Tok::Ident && t[i + 3].kind != Tok::Semi && t[i + 3].kind != Tok::Comma) {
+                Class& c = entry("<" + String(name(t[i + 2])) + ">");
+                c.at = i, c.declared = true;
+                usize k = i + 3;
+                if (t[k].kind == Tok::Lt) {
+                    usize e = angle(k);
+                    for (++k; k < e; ++k)
+                        if (t[k].kind == Tok::Ident) c.protocols.push_back(String(name(t[k])));
+                    ++k;
+                }
+                i = members(k, c, nullptr) - 1;
+            } else if (w == "interface") {
+                Head h = head(i + 2);
+                Class& c = entry(h.cls);
+                if (!h.category) c.declared = true, c.super = h.super, c.at = i;
+                for (const String& p : h.protocols) c.protocols.push_back(p);
+                i = members(h.body, c, &h.generics) - 1;
+            } else if (w == "implementation") {
+                Head h = head(i + 2);
+                Class& c = entry(h.cls);
+                c.defined |= !h.category;
+                for (i = h.body; !at(i, "end"); ++i) {
+                    if (i + 1 >= t.size()) fatal(t.back().loc(), "Objective-C: @end is missing");
+                    if (t[i].kind == Tok::LBrace) i = close(i);
+                    else if ((t[i].kind == Tok::Minus || t[i].kind == Tok::Plus) && t[i + 1].kind == Tok::LParen
+                             && (t[i - 1].kind == Tok::RBrace || t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::Ident
+                                 || t[i - 1].kind == Tok::RParen)) {
+                        Method m;
+                        i = method(i, m, nullptr) - 1;
+                        add(c, m);
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- expressions
+    static bool operand_end(const Token& k) {
+        return k.kind == Tok::Ident || k.kind == Tok::RParen || k.kind == Tok::RBrack || k.kind == Tok::RBrace
+            || k.kind == Tok::StrLit || k.kind == Tok::IntLit || k.kind == Tok::CharLit || k.kind == Tok::FloatLit;
+    }
+    // The first word of the selector of the message `[` at i holds, or 0: `[receiver word]`, `[receiver word:`.
+    usize message(usize i) const {
+        usize e = close(i);
+        for (usize k = i + 2; k < e; ++k) {
+            if (opens(t[k - 1].kind)) k = close(k - 1) + 1;
+            if (k >= e) return 0;
+            if (t[k].kind == Tok::Semi) return 0;
+            if (!word(t[k]) || (t[k + 1].kind != Tok::Colon && k + 1 != e)) continue;
+            if (t[k - 1].kind == Tok::Gt && k > i + 3) continue;
+            if (!operand_end(t[k - 1])) continue;
+            if (t[k - 1].kind == Tok::Ident && (name(t[k - 1]) == "@" || name(t[k - 1]) == "sizeof")) continue;
+            if (t[k - 1].kind == Tok::RParen && k + 1 == e && t[i + 1].kind == Tok::LParen && close(i + 1) == k - 1
+                && operand_end(t[i - 1]) && t[i - 1].kind != Tok::RParen)
+                continue;        // a[(int)x]
+            return k;
+        }
+        return 0;
+    }
+
+    struct Scope {
+        String cls;
+        bool cls_method = false;
+        StringSet boxed;          // __block variables
+        String sup;
+    };
+
+    // Rewrites [a, b) to out.
+    void code(usize a, usize b, Toks& out, Scope& s) {
+        for (usize i = a; i < b; ++i) i = one(i, b, out, s) - 1;
+    }
+    Toks sub(usize a, usize b, Scope& s) {
+        Toks r;
+        code(a, b, r, s);
+        return r;
+    }
+    usize one(usize i, usize b, Toks& out, Scope& s) {
+        const Token& k = t[i];
+        SrcLoc loc = k.loc();
+        if (k.kind == Tok::LBrack) {
+            if (usize sel = message(i)) return send(i, sel, out, s);
+        } else if (k.kind == Tok::Caret) {
+            Tok n = t[i + 1].kind;
+            usize q = i + 1;
+            while (word(t[q])) ++q;
+            bool declares = !out.empty() && out.back().kind == Tok::LParen && (t[q].kind == Tok::RParen || t[q].kind == Tok::LBrack);
+            bool binary = declares || i && operand_end(t[i - 1]) && !(t[i - 1].kind == Tok::RParen && n == Tok::LBrace);
+            if (!binary && (n == Tok::LBrace || n == Tok::LParen || word(t[i + 1]))) return block(i, out, s);
+        } else if (k.kind == Tok::KwFor && t[i + 1].kind == Tok::LParen) {
+            usize e = close(i + 1);
+            for (usize j = i + 2; j < e; ++j) {
+                if (opens(t[j].kind)) j = close(j);
+                if (t[j].kind == Tok::Semi) break;
+                if (!is(j, "in")) continue;
+                out.push_back(k), out.push_back(t[i + 1]);
+                code(i + 2, j, out, s);
+                text(out, ": __ftl_each(", loc);
+                code(j + 1, e, out, s);
+                text(out, "))", loc);
+                return e + 1;
+            }
+        } else if (k.kind == Tok::Ident) {
+            StringView n = name(k);
+            if (n == "@") return at_expr(i, b, out, s);
+            if (n == "__block") return boxed(i, out, s);
+            if (n == "__weak" || n == "__unsafe_unretained" || n == "__strong" || n == "__autoreleasing"
+                || n == "__kindof" || n == "_Nullable" || n == "_Nonnull" || n == "__nullable" || n == "__nonnull")
+                return i + 1;
+            if (n == "__bridge" || n == "__bridge_transfer" || n == "__bridge_retained") return i + 1;
+            Tok prev = i ? t[i - 1].kind : Tok::Eof;
+            if (t[i + 1].kind == Tok::Dot && t[i + 2].kind == Tok::Ident && prev != Tok::Dot && prev != Tok::Arrow
+                && prev != Tok::ColonColon && classes.contains(String(n))) {
+                String m = "c_" + String(name(t[i + 2]));
+                used.insert(m);
+                text(out, String(n) + "::" + m + "(__ftl_class(\"" + String(n) + "\"))", loc);
+                return i + 3;
+            }
+            if ((n == "id" || n == "Class" || classes.contains(String(n))) && t[i + 1].kind == Tok::Lt) {
+                usize e = angle(i + 1);
+                put(out, type(i, e + 1));
+                return e + 1;
+            }
+            if (ivar_names.contains(String(n))) {
+                if (prev == Tok::Arrow && out.size() > 1) {      // x->_y: the receiver is the postfix expression before
+                    out.back().kind = Tok::Dot;
+                    usize p = out.size() - 1;
+                    // `x->` : wrap by a member that every class has.
+                    out.back().kind = Tok::Arrow;
+                    text(out, "__i_" + String(n) + "()", loc);
+                    (void)p;
+                    return i + 1;
+                }
+                if (prev != Tok::Dot && prev != Tok::ColonColon && !s.cls.empty() && !s.cls_method) {
+                    text(out, "__iv_" + String(n) + "(self)", loc);
+                    return i + 1;
+                }
+            }
+        }
+        out.push_back(k);
+        if (k.kind == Tok::Caret && !out.empty() && out.size() > 1 && out[out.size() - 2].kind == Tok::LParen) out.back().kind = Tok::Star, out.back().suffix = SufBlock;
+        return i + 1;
+    }
+
+    usize send(usize i, usize sel, Toks& out, Scope& s) {
+        SrcLoc loc = t[i].loc();
+        usize e = close(i);
+        String full;
+        Vec<Pair<usize, usize>> args;
+        if (sel + 1 == e) {
+            full = String(name(t[sel]));
+        } else {
+            for (usize k = sel; k < e;) {
+                full += (word(t[k]) ? String(name(t[k++])) : String()) + ":";
+                usize a = ++k;
+                int ask = 0;
+                for (; k < e; ++k) {
+                    if (opens(t[k].kind)) {
+                        k = close(k);
+                        continue;
+                    }
+                    if (t[k].kind == Tok::Question) ++ask;
+                    else if (t[k].kind == Tok::Colon && ask) --ask;
+                    else if (!ask && k > a && word(t[k]) && t[k + 1].kind == Tok::Colon && operand_end(t[k - 1])) break;
+                    else if (!ask && t[k].kind == Tok::Colon) break;
+                    else if (t[k].kind == Tok::Comma) {      // variadic
+                        args.push_back({a, k});
+                        a = k + 1;
+                    }
+                }
+                args.push_back({a, k});
+            }
+        }
+        String as = member(full);
+        String r = String(name(t[i + 1]));
+        bool one_word = sel == i + 2, super = one_word && r == "super";
+        bool to_class = one_word && !super && classes.contains(r);
+        String m;
+        if (super) {
+            bool c = s.cls_method;
+            m = (c ? "cs_" : "s_") + as;
+            super_used.insert((c ? "c_" : "m_") + as);
+            text(out, c ? s.cls + "::" + m + "(self, __ftl_meta(\"" + s.cls + "\")" : "self->" + m + "(__ftl_class(\"" + s.cls + "\")", loc);
+        } else if (to_class) {
+            m = "c_" + as;
+            used.insert(m);
+            text(out, r + "::" + m + "(__ftl_class(\"" + r + "\")", loc);
+        } else {
+            m = "m_" + as;
+            used.insert(m);
+            if (one_word && r == "self" && s.cls_method) {
+                used.insert("c_" + as);
+                text(out, s.cls + "::c_" + as + "(self", loc);
+                to_class = true;
+            } else {
+                text(out, "(", loc);
+                code(i + 1, sel, out, s);
+                text(out, ")->" + m + "(", loc);
+            }
+        }
+        selectors[full] = as;
+        for (usize k = 0; k < args.size(); ++k) {
+            if (k || super || to_class) text(out, ",", loc);
+            code(args[k].first, args[k].second, out, s);
+        }
+        text(out, ")", loc);
+        return e + 1;
+    }
+
+    usize block(usize i, Toks& out, Scope& s) {
+        SrcLoc loc = t[i].loc();
+        usize k = i + 1, ret = 0, ret_end = 0, params = 0;
+        if (t[k].kind != Tok::LBrace) {
+            usize j = k;
+            while (t[j].kind != Tok::LBrace) {
+                if (t[j].kind == Tok::LParen) params = j, j = close(j) + 1;
+                else ++j;
+            }
+            if (params != k) ret = k, ret_end = params ? params : j;
+            k = j;
+        }
+        usize e = close(k);
+        text(out, "__ftl_block([=]", loc);
+        if (params && !(close(params) == params + 2 && t[params + 1].kind == Tok::KwVoid)) code(params, close(params) + 1, out, s);
+        else text(out, "()", loc);
+        if (ret) {
+            text(out, "->", loc);
+            code(ret, ret_end, out, s);
+        }
+        text(out, "{", loc);
+        for (const String& v : s.boxed)
+            for (usize j = k; j < e; ++j)
+                if (is(j, v)) {
+                    text(out, "auto&" + v + "=*" + v + "__b.p;", loc);
+                    break;
+                }
+        Scope in = s;
+        code(k + 1, e, out, in);
+        text(out, "})", loc);
+        return e + 1;
+    }
+    usize boxed(usize i, Toks& out, Scope& s) {
+        SrcLoc loc = t[i].loc();
+        usize e = i + 1, at = 0;
+        for (int d = 0; d || t[e].kind != Tok::Semi; ++e) d += nesting(t[e].kind);
+        for (usize k = i + 1; k < e && !at; ++k) {
+            if (t[k].kind == Tok::Caret) at = k + 1;
+            else if (t[k].kind == Tok::Ident && k > i + 1
+                     && (t[k + 1].kind == Tok::Semi || t[k + 1].kind == Tok::Assign || t[k + 1].kind == Tok::LBrace))
+                at = k;
+        }
+        if (!at) fatal(loc, "Objective-C: expected the name of the __block variable");
+        String n(name(t[at]));
+        code(i + 1, at, out, s);
+        text(out, n + "__i", loc);
+        if (t[at + 1].kind == Tok::Semi) text(out, "{}", loc);
+        else code(at + 1, e, out, s);
+        text(out, ";auto " + n + "__b=__ftl_boxed(" + n + "__i);auto&" + n + "=*" + n + "__b.p;", loc);
+        s.boxed.insert(n);
+        return e + 1;
+    }
+
+    usize at_expr(usize i, usize b, Toks& out, Scope& s) {
+        SrcLoc loc = t[i].loc();
+        const Token& k = t[i + 1];
+        StringView w = name(k);
+        if (k.kind == Tok::StrLit) {
+            String all;
+            usize j = i + 1;
+            for (;; ++j) {
+                if (is(j, "@") && t[j + 1].kind == Tok::StrLit) ++j;
+                if (j >= b || t[j].kind != Tok::StrLit) break;
+                all += lx.strings[t[j].str];
+            }
+            u32 v = u32(string_list.size());
+            string_list.push_back({v, all});
+            Token lit = t[i + 1];
+            lit.str = u32(lx.strings.size());
+            lx.strings.push_back(all);
+            text(out, "__ftl_string(__ftl_s" + std::to_string(v) + ",", loc);
+            out.push_back(lit);
+            text(out, "," + std::to_string(all.size()) + ")", loc);
+            return j;
+        }
+        if (w == "selector") {
+            usize e = close(i + 2);
+            String sel;
+            for (usize j = i + 3; j < e; ++j)
+                sel += word(t[j]) ? String(name(t[j])) : t[j].kind == Tok::ColonColon ? "::" : ":";
+            selectors[sel] = member(sel);
+            text(out, "__sel_" + member(sel) + "()", loc);
+            return e + 1;
+        }
+        if (w == "protocol") {
+            text(out, "objc_getProtocol(\"" + String(name(t[i + 3])) + "\")", loc);
+            return i + 5;
+        }
+        if (w == "autoreleasepool") {
+            out.push_back(t[i + 2]);
+            text(out, "__ftl_pool __ftl_p" + std::to_string(++unique) + ";", loc);
+            return i + 3;
+        }
+        if (w == "synchronized") {
+            usize e = close(i + 2);
+            out.push_back(t[e + 1]);
+            text(out, "__ftl_sync __ftl_p" + std::to_string(++unique) + "(", loc);
+            code(i + 3, e, out, s);
+            text(out, ");", loc);
+            return e + 2;
+        }
+        if (w == "available") {
+            text(out, "true", loc);
+            return close(i + 2) + 1;
+        }
+        if (w == "class" || w == "import") {
+            usize j = i + 2;
+            if (w == "class") text(out, "struct ", loc);
+            for (; t[j].kind != Tok::Semi; ++j) {
+                if (w != "class") continue;
+                if (t[j].kind == Tok::Lt) j = angle(j);
+                else if (t[j].kind == Tok::Comma) text(out, ";struct ", loc);
+                else out.push_back(t[j]);
+            }
+            out.push_back(t[j]);
+            return j + 1;
+        }
+        if (k.kind == Tok::LBrack || k.kind == Tok::LBrace) {
+            usize e = close(i + 1);
+            text(out, k.kind == Tok::LBrack ? "__ftl_array(" : "__ftl_dictionary(", loc);
+            for (usize j = i + 2, a = j; j <= e; ++j) {
+                if (j < e && opens(t[j].kind)) {
+                    j = close(j);
+                    continue;
+                }
+                bool ask = false;
+                if (j < e && t[j].kind == Tok::Colon && k.kind == Tok::LBrace) {
+                    int q = 0;
+                    for (usize x = a; x < j; ++x) q += t[x].kind == Tok::Question ? 1 : 0;
+                    ask = q > 0;
+                }
+                if (j < e && t[j].kind != Tok::Comma && (t[j].kind != Tok::Colon || k.kind == Tok::LBrack || ask)) continue;
+                if (a == j) break;
+                code(a, j, out, s);
+                if (j < e && j + 1 < e) text(out, ",", loc);
+                a = j + 1;
+            }
+            text(out, ")", loc);
+            return e + 1;
+        }
+        if (k.kind == Tok::LParen) {
+            usize e = close(i + 1);
+            text(out, "__ftl_number(", loc);
+            code(i + 2, e, out, s);
+            text(out, ")", loc);
+            return e + 1;
+        }
+        if (k.kind == Tok::Minus || k.kind == Tok::IntLit || k.kind == Tok::FloatLit || k.kind == Tok::CharLit
+            || k.kind == Tok::KwTrue || k.kind == Tok::KwFalse || w == "__objc_yes" || w == "__objc_no") {
+            usize e = i + 2 + (k.kind == Tok::Minus);
+            text(out, "__ftl_number(", loc);
+            code(i + 1, e, out, s);
+            text(out, ")", loc);
+            return e;
+        }
+        fatal(loc, "Objective-C: '@{}' is not supported yet", String(w));
+    }
+
+    // ---- definitions
+    void head_of(Toks& out, const Method& m, const String& cls, const String& fn, bool own) {
+        SrcLoc loc = m.ret[0].loc();
+        text(out, own ? "static __ftl_t<" : "__ftl_t<", loc);
+        if (m.related) text(out, cls + "*", loc);
+        else put(out, m.ret);
+        text(out, ">" + fn + "(" + (m.cls ? String("Class") : cls + "*") + " self, SEL _cmd", loc);
+        for (const Param& p : m.params) {
+            text(out, ",__ftl_t<", loc);
+            put(out, p.type);
+            text(out, ">", loc);
+            Token n = p.type[0];
+            n.kind = Tok::Ident, n.sym = p.name;
+            out.push_back(n);
+        }
+        text(out, ")", loc);
+    }
+    // { T _a; U* _b; } -> a structure, its offset in the object, and a function per variable.
+    void ivars(Toks& out, const String& cls, Toks fields, const Vec<String>& names_of, SrcLoc loc, bool defines) {
+        String n = cls + "__v" + std::to_string(++unique);
+        text(out, "struct " + n + "{", loc);
+        put(out, fields);
+        text(out, "};", loc);
+        String off = n + "_at";
+        text(out, (defines ? "static long " : "extern long ") + off + ";", loc);
+        for (const String& v : names_of) {
+            text(out, "inline auto& __iv_" + v + "(" + cls + "* o){return ((" + n + "*)((char*)o+" + off + "))->" + v + ";}", loc);
+        }
+        if (defines) blocks_[cls].push_back(n);
+    }
+    UnorderedMap<String, Vec<String>> blocks_;
+    Vec<String> field_names(usize a, usize b) const {
+        Vec<String> r;
+        int d = 0;
+        for (usize k = a; k < b; ++k) {
+            if (t[k].kind == Tok::Caret || (t[k].kind == Tok::Star && t[k - 1].kind == Tok::LParen)) {
+                if (t[k + 1].kind == Tok::Ident) r.push_back(String(name(t[k + 1])));
+                k = close(k - 1);
+                if (t[k + 1].kind == Tok::LParen) k = close(k + 1);
+                continue;
+            }
+            d += nesting(t[k].kind);
+            if (t[k].kind == Tok::Lt) {
+                usize e = angle(k);
+                bool ok = e < b;
+                for (usize j = k; ok && j < e; ++j) ok = t[j].kind != Tok::Semi;
+                if (ok) k = e;
+                continue;
+            }
+            if (d || t[k].kind != Tok::Ident) continue;
+            Tok n = t[k + 1].kind;
+            if ((n == Tok::Semi || n == Tok::Assign || n == Tok::LBrack || n == Tok::LBrace || n == Tok::Comma) && name(t[k]) != "@")
+                r.push_back(String(name(t[k])));
+            if (n == Tok::Assign || n == Tok::LBrace)
+                while (k + 1 < b && t[k + 1].kind != Tok::Semi) ++k;
+        }
+        return r;
+    }
+    Toks field_tokens(usize a, usize b, Scope& s) {
+        Toks r;
+        for (usize i = a; i < b;) {
+            if (is(i, "@") && word(t[i + 1])) i += 2;          // @public
+            else i = one(i, b, r, s);
+        }
+        return r;
+    }
+
+    void implementation(usize& i, Toks& out) {
+        SrcLoc loc = t[i].loc();
+        Head h = head(i + 2);
+        Class& c = classes[h.cls];
+        Scope s;
+        s.cls = h.cls;
+        if (h.ivars) {
+            Scope none;
+            ivars(out, h.cls, field_tokens(h.ivars + 1, close(h.ivars), none), field_names(h.ivars + 1, close(h.ivars)), loc, true);
+        }
+        StringSet written;
+        usize end = h.body;
+        Vec<Method> own;
+        for (; !at(end, "end"); ++end)
+            if (t[end].kind == Tok::LBrace) end = close(end);
+            else if (starts_method(end)) {
+                Method m;
+                end = method(end, m, nullptr) - 1;
+                written.insert((m.cls ? "+" : "-") + m.sel);
+            }
+        Vec<Pair<String, Method>> given;
+        if (!h.category) {      // the properties nothing defines
+            StringSet dynamic;
+            UnorderedMap<String, String> named;
+            for (usize k = h.body; k < end; ++k)
+                if (at(k, "dynamic") || at(k, "synthesize")) {
+                    bool dyn = at(k, "dynamic");
+                    for (k += 2; t[k].kind != Tok::Semi; ++k) {
+                        if (t[k].kind != Tok::Ident) continue;
+                        String p(name(t[k]));
+                        if (dyn) dynamic.insert(p);
+                        else if (t[k + 1].kind == Tok::Assign) named[p] = String(name(t[k + 2])), k += 2;
+                        else named[p] = p;
+                    }
+                }
+            Vec<const Property*> stored;
+            Toks fields;
+            Vec<String> fn;
+            StringSet seen;
+            for (const Property& p : c.props) {
+                if (p.cls || dynamic.contains(p.name) || !seen.insert(p.name).second) continue;
+                bool g = written.contains("-" + p.getter), st = p.readonly || written.contains("-" + p.setter);
+                bool rw = p.readonly && any_of(c.props, [&](const Property& q) { return q.name == p.name && !q.readonly; });
+                if (g && st && !rw && !named.contains(p.name)) continue;
+                stored.push_back(&p);
+                String v = named.contains(p.name) ? named[p.name] : "_" + p.name;
+                if (c.ivars.contains(v)) continue;
+                c.ivars.insert(v);
+                text(fields, "__ftl_t<", loc);
+                put(fields, p.type);
+                text(fields, "> " + v + ";", loc);
+                fn.push_back(v);
+            }
+            if (!fn.empty()) ivars(out, h.cls, fields, fn, loc, true);
+            for (const Property* q : stored) {
+                Property p = *q;
+                for (const Property& r : c.props)
+                    if (r.name == p.name && !r.readonly) p.readonly = false, p.setter = r.setter;
+                String v = named.contains(p.name) ? named[p.name] : "_" + p.name;
+                if (!written.contains("-" + p.getter)) {
+                    Method m;
+                    m.ret = p.type, m.sel = p.getter;
+                    String f = h.cls + "__g" + std::to_string(++unique);
+                    head_of(out, m, h.cls, f, true);
+                    text(out, "{return __iv_" + v + "(self);}", loc);
+                    given.push_back({f, m});
+                }
+                if (!p.readonly && !written.contains("-" + p.setter)) {
+                    Method m;
+                    text(m.ret, "void", loc);
+                    m.sel = p.setter;
+                    m.params.push_back({p.type, interner().intern("v__")});
+                    String f = h.cls + "__g" + std::to_string(++unique);
+                    head_of(out, m, h.cls, f, true);
+                    text(out, "{__iv_" + v + "(self)=" + (p.copy ? "__ftl_copy(v__)" : "v__") + ";}", loc);
+                    given.push_back({f, m});
+                }
+            }
+        }
+        for (usize k = h.body; k < end;) {
+            if (at(k, "dynamic") || at(k, "synthesize")) {
+                while (t[k].kind != Tok::Semi) ++k;
+                ++k;
+            } else if (starts_method(k)) {
+                Method m;
+                k = method(k, m, nullptr);
+                while (t[k].kind == Tok::Semi) ++k;
+                String f = h.cls + "__f" + std::to_string(++unique);
+                s.cls_method = m.cls;
+                s.boxed.clear();
+                head_of(out, m, h.cls, f, true);
+                usize e = close(k);
+                code(k, e + 1, out, s);
+                k = e + 1;
+                given.push_back({f, m});
+            } else {
+                Scope none;
+                none.cls = h.cls;
+                k = one(k, end, out, none);
+            }
+        }
+        // What the runtime is told when the program starts.
+        String id = h.cls + "__r" + std::to_string(++unique);
+        text(out, "static void " + id + "(Class c){", loc);
+        for (auto& [f, m] : given) {
+            text(out, "__ftl_method(c," + String(m.cls ? "true" : "false") + ",\"" + m.sel + "\"," + f + ");", loc);
+        }
+        if (!h.category)
+            for (const String& p : c.protocols) text(out, "__ftl_adopt(c,\"" + p + "\");", loc);
+        text(out, "}", loc);
+        if (!h.category) {
+            text(out, "static void " + id + "_v(Class c, bool made){", loc);
+            for (const String& v : blocks_[h.cls]) text(out, "__ftl_ivars<" + v + ">(c,made,\"" + v + "\"," + v + "_at);", loc);
+            text(out, "}", loc);
+            text(out, "static __ftl_definition " + id + "_d(\"" + h.cls + "\",\"" + c.super + "\"," + id + "," + id + "_v);", loc);
+        } else {
+            text(out, "static __ftl_definition " + id + "_d(\"" + h.cls + "\",nullptr," + id + ",nullptr);", loc);
+        }
+        i = end + 2;
+    }
+    bool starts_method(usize i) const {
+        return (t[i].kind == Tok::Minus || t[i].kind == Tok::Plus) && (t[i + 1].kind == Tok::LParen || word(t[i + 1]))
+            && (t[i - 1].kind == Tok::RBrace || t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::Ident
+                || t[i - 1].kind == Tok::RParen || t[i - 1].kind == Tok::Gt);
+    }
+
+    // ---- the structures
+    // A member that sends a message. kind: 'm', 'c' (class method), 's' and 'S' (to super).
+    void sender(Toks& out, const Method& m, const String& cls, char kind, bool on_class = false) {
+        if (m.ret.empty()) return;
+        SrcLoc loc = m.ret[0].loc();
+        auto type_of = [&](const Toks& ty) {
+            if (ty.size() == 1 && name(ty[0]) == "instancetype") text(out, cls + "*", loc);
+            else put(out, ty);
+        };
+        bool sup = kind == 's' || kind == 'S', stat = kind == 'c' || kind == 'S';
+        if (m.variadic) text(out, "template<class... V__>", loc);
+        text(out, stat ? "static __ftl_t<" : "__ftl_t<", loc);
+        type_of(m.ret);
+        text(out, ">" + String(kind == 'm' ? "m_" : kind == 'c' ? "c_" : kind == 's' ? "s_" : "cs_") + m.as + "(", loc);
+        if (stat) text(out, "Class c__", loc);
+        if (sup) text(out, stat ? ",Class u__" : "Class u__", loc);
+        for (usize k = 0; k < m.params.size(); ++k) {
+            text(out, k || stat || sup ? ",__ftl_t<" : "__ftl_t<", loc);
+            type_of(m.params[k].type);
+            text(out, "> a" + std::to_string(k), loc);
+        }
+        if (m.variadic) text(out, m.params.empty() ? "V__... v__" : ",V__... v__", loc);
+        text(out, "){", loc);
+        String recv = stat ? "(void*)c__" : "(void*)this";
+        if (sup) text(out, "__ftl_super u{" + recv + ",u__};", loc);
+        text(out, "return " + String(m.variadic ? sup ? "__ftl_msgsuperv" : "__ftl_msgsendv" : sup ? "__ftl_msgsuper" : "__ftl_msgsend") + "<__ftl_t<", loc);
+        type_of(m.ret);
+        text(out, ">", loc);
+        for (const Param& p : m.params) {
+            text(out, ",__ftl_p<", loc);
+            type_of(p.type);
+            text(out, ">", loc);
+        }
+        if (m.variadic) text(out, ",__ftl_va*,__ftl_promoted<V__>...", loc);
+        text(out, ">(" + (sup ? String("&u") : recv) + ",__sel_" + member(m.sel) + "()", loc);
+        selectors[m.sel] = member(m.sel);
+        for (usize k = 0; k < m.params.size(); ++k) text(out, ",a" + std::to_string(k), loc);
+        if (m.variadic) text(out, ",nullptr,v__...", loc);
+        text(out, ");}", loc);
+        (void)on_class;
+    }
+    const Method* find(const String& cls, const String& as, bool cls_m, int depth = 0) const {
+        for (String n = cls; depth < 40 && !n.empty(); ++depth) {
+            auto it = classes.find(n);
+            if (it == classes.end()) return nullptr;
+            for (const Method& m : it->second.methods)
+                if (m.cls == cls_m && m.as == as) return &m;
+            for (const String& p : it->second.protocols)
+                if (const Method* m = depth < 30 ? find("<" + p + ">", as, cls_m, depth + 5) : nullptr) return m;
+            if (it->second.super.empty()) break;
+            n = it->second.super;
+        }
+        return nullptr;
+    }
+    void structure(Toks& out, const String& cls, SrcLoc loc) {
+        Class& c = classes[cls];
+        if (c.emitted) return;
+        c.emitted = true;
+        bool protocol = c.protocol;
+        if (!protocol && !c.super.empty()) structure(out, c.super, loc);
+        String n = protocol ? "__P_" + cls.substr(1, cls.size() - 2) : cls;
+        text(out, "struct " + n + (protocol || c.super.empty() ? "" : ":" + c.super) + "{", loc);
+        bool mine = protocol || c.defined || names.contains(cls);
+        auto give = [&](const String& u, bool to_super) {
+            bool cm = u[0] == 'c';
+            String as = u.substr(2);
+            const Method* m = nullptr;
+            const Method* all = find(cls, as, cm);
+            if (!all && protocol) all = find("NSObject", as, cm);
+            if (!all) return;
+            for (const Method& o : c.methods)
+                if (o.cls == cm && o.as == as) m = &o;
+            if (!m)
+                for (const String& p : c.protocols)
+                    if (!m) m = find("<" + p + ">", as, cm, 5);
+            if (!m && (protocol || (mine && all->related) || to_super)) m = all;
+            if (!m && c.super.empty()) m = all;
+            if (m) sender(out, *m, n, to_super ? cm ? 'S' : 's' : cm ? 'c' : 'm');
+        };
+        for (const String& u : used) give(u, false);
+        if (c.defined)
+            for (const String& u : super_used) {
+                // Sent from this class to the superclass's method.
+                bool cm = u[0] == 'c';
+                if (const Method* m = find(c.super.empty() ? cls : c.super, u.substr(2), cm)) sender(out, *m, n, cm ? 'S' : 's');
+                else if (const Method* o = find(cls, u.substr(2), cm)) sender(out, *o, n, cm ? 'S' : 's');
+            }
+        for (const String& v : ivar_names)
+            if (has_ivar(cls, v)) text(out, "auto& __i_" + v + "(){return __iv_" + v + "(this);}", loc);
+        text(out, "};", loc);
+    }
+    bool has_ivar(const String& cls, const String& v) const {
+        auto it = classes.find(cls);
+        return it != classes.end() && it->second.ivars.contains(v);
+    }
+    // id and Class receive anything: the first method of each name.
+    void any_receiver(Toks& out, SrcLoc loc) {
+        for (bool is_class : {false, true}) {
+            text(out, is_class ? "struct objc_class{" : "struct objc_object{", loc);
+            for (const String& u : used) {
+                if (u[0] != 'm') continue;
+                String as = u.substr(2);
+                const Method* m = find("NSObject", as, is_class);
+                if (!m && is_class) m = find("NSObject", as, false);
+                for (int pass = is_class ? 0 : 1; pass < 2 && !m; ++pass)
+                    for (const String& n : order) {
+                        for (const Method& o : classes[n].methods)
+                            if (o.as == as && o.cls == !pass) m = &o;
+                        if (m) break;
+                    }
+                if (m) sender(out, *m, "objc_object", 'm');
+            }
+            text(out, "};", loc);
+        }
+    }
+
+    // ---- the program
+    void run() {
+        bool any = false;
+        for (usize i = from; i < t.size() && !any; ++i) any = is(i, "@");
+        if (!any) return;
+        collect();
+        for (const String& n : order) objc_types.insert(interner().intern(classes[n].protocol ? "__P_" + n.substr(1, n.size() - 2) : n));
+        for (const char* n : {"objc_object", "objc_class", "__ftl_blk"}) objc_types.insert(interner().intern(n));
+        // Where the first message is sent: every structure is defined before it.
+        usize first = t.size() - 1;
+        {
+            usize start = from;
+            int d = 0;
+            for (usize i = from; i + 1 < t.size(); ++i) {
+                if (!d && i > from && (t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::RBrace) && t[i].kind != Tok::Semi) start = i;
+                if (is(i, "@")) {
+                    StringView w = name(t[i + 1]);
+                    if (w == "interface" || (w == "protocol" && t[i + 2].kind == Tok::Ident && t[i + 3].kind != Tok::Semi && t[i + 3].kind != Tok::Comma)) {
+                        while (!at(i, "end")) ++i;
+                        ++i;
+                        start = i + 1;
+                        continue;
+                    }
+                    if (w == "class" || w == "protocol") {
+                        while (t[i].kind != Tok::Semi) ++i;
+                        start = i + 1;
+                        continue;
+                    }
+                    first = start;
+                    break;
+                }
+                if (t[i].kind == Tok::LBrack && d && message(i)) {
+                    // A header's inline function waits for the structures.
+                    bool wait = false;
+                    usize e = start;
+                    for (; e < i && t[e].kind != Tok::LBrace; ++e) wait |= t[e].kind == Tok::KwInline || is(e, "__inline") || is(e, "__inline__");
+                    if (wait && e < i) {
+                        i = close(e);
+                        waiting.push_back({start, i + 1});
+                        start = i + 1, d = 0;
+                        continue;
+                    }
+                    first = start;
+                    break;
+                }
+                if (is(i, "extern") || t[i].kind == Tok::KwExtern)
+                    if (t[i + 1].kind == Tok::StrLit && t[i + 2].kind == Tok::LBrace) {
+                        i += 2;
+                        start = i + 1;
+                        continue;
+                    }
+                d += nesting(t[i].kind);
+                if (d < 0) d = 0;
+            }
+        }
+        if (std::getenv("FTL_OBJC_FIRST")) error(t[first].loc(), "Objective-C: the structures go here");
+        for (usize i = first; i < t.size(); ++i)
+            if (t[i].kind == Tok::Ident) names.insert(String(name(t[i])));
+        // Properties read with a dot, and the instance variables of the classes the program defines or reaches into.
+        for (usize i = from; i + 1 < t.size(); ++i)
+            if ((t[i].kind == Tok::Dot || t[i].kind == Tok::Arrow) && word(t[i + 1]) && i >= first) {
+                String n(name(t[i + 1]));
+                used.insert("m_" + n);
+                n[0] = char(toupper(n[0]));
+                Tok a = t[i + 2].kind;
+                if (is_assign_or_incdec(a)) used.insert("m_set" + n + "_");
+            }
+        for (usize i = from; i + 1 < t.size(); ++i)
+            if (at(i, "interface") || at(i, "implementation")) {
+                Head h = head(i + 2);
+                if (h.ivars && (classes[h.cls].defined || i >= first))
+                    for (const String& v : field_names(h.ivars + 1, close(h.ivars))) classes[h.cls].ivars.insert(v), ivar_names.insert(v);
+                else if (h.ivars)
+                    for (const String& v : field_names(h.ivars + 1, close(h.ivars)))
+                        if (names.contains(v) && v.starts_with("_") && names.contains(h.cls)) classes[h.cls].ivars.insert(v), ivar_names.insert(v);
+                if (at(i, "implementation") && !h.category)
+                    for (const Property& p : classes[h.cls].props) {
+                        ivar_names.insert("_" + p.name);
+                    }
+            }
+        Toks rest;
+        std::erase_if(waiting, [&](auto& w) { return w.first >= first; });
+        struct Later {
+            usize at;
+            String cls;
+        };
+        Vec<Later> later;
+        auto section = [&](usize a, usize b, Toks& out) {
+            for (usize i = a; i < b;) {
+                SrcLoc loc = t[i].loc();
+                if (at(i, "interface")) {
+                    Head h = head(i + 2);
+                    text(out, "struct " + h.cls + ";", loc);
+                    Class& c = classes[h.cls];
+                    if (h.ivars && !c.ivars.empty()) {
+                        Scope none;
+                        ivars(out, h.cls, field_tokens(h.ivars + 1, close(h.ivars), none), field_names(h.ivars + 1, close(h.ivars)), loc, c.defined);
+                    }
+                    if (!h.category && i >= first) later.push_back({out.size(), h.cls});
+                    Class none;
+                    Toks others;
+                    i = members(h.body, none, nullptr, &others);
+                    put(out, others);
+                } else if (at(i, "protocol") && t[i + 2].kind == Tok::Ident) {
+                    if (t[i + 3].kind == Tok::Semi || t[i + 3].kind == Tok::Comma) {
+                        for (i += 2; t[i].kind != Tok::Semi; ++i)
+                            if (t[i].kind == Tok::Ident) text(out, "struct __P_" + String(name(t[i])) + ";", loc);
+                    } else {
+                        text(out, "struct __P_" + String(name(t[i + 2])) + ";", loc);
+                        if (i >= first) later.push_back({out.size(), "<" + String(name(t[i + 2])) + ">"});
+                        if (t[i + 3].kind == Tok::Lt) i = angle(i + 3) - 2;
+                        Class none;
+                        Toks others;
+                        i = members(i + 3, none, nullptr, &others) - 1;
+                        put(out, others);
+                    }
+                    ++i;
+                } else if (at(i, "implementation")) {
+                    implementation(i, out);
+                } else if (i + 2 < b && t[i].kind == Tok::KwStruct && (is(i + 1, "objc_object") || is(i + 1, "objc_class")) && t[i + 2].kind == Tok::LBrace) {
+                    out.push_back(t[i]), out.push_back(t[i + 1]);
+                    i = close(i + 2) + 1;
+                } else {
+                    static Scope top;
+                    if (t[i].kind == Tok::Semi) top.boxed.clear();
+                    i = one(i, b, out, top);
+                }
+            }
+        };
+        Toks before;
+        usize done = from;
+        for (auto [a, b] : waiting) section(done, a, before), done = b;
+        section(done, first, before);
+        for (auto [a, b] : waiting) section(a, b, rest);
+        section(first, t.size() - 1, rest);
+        // The structures, now that every message is known.
+        SrcLoc loc = t[first].loc();
+        Toks defs, late;
+        for (const Later& l : later) classes[l.cls].emitted = true;
+        Vec<Toks> late_defs;
+        any_receiver(defs, loc);
+        for (const String& n : order) structure(defs, n, loc);
+        for (const Later& l : later) {
+            classes[l.cls].emitted = false;
+            structure(late_defs.emplace_back(), l.cls, loc);
+        }
+        Toks pre;
+        for (auto& [sel, as] : selectors)
+            text(pre, "static SEL __sv_" + as + ";inline SEL __sel_" + as + "(){return __sv_" + as + "?__sv_" + as + ":__sv_" + as
+                     + "=sel_registerName(\"" + sel + "\");}", loc);
+        for (auto& [v, s] : string_list) text(pre, "static NSString* __ftl_s" + std::to_string(v) + ";", loc);
+        Toks all(t.begin(), t.begin() + isize(from));
+        for (const String& n : order) {
+            const Class& c = classes[n];
+            text(all, "struct " + (c.protocol ? "__P_" + n.substr(1, n.size() - 2) : n) + ";", loc);
+        }
+        put(all, before);
+        put(all, pre);
+        put(all, defs);
+        usize k = 0;
+        for (usize i = 0; i < later.size(); ++i) {
+            all.insert(all.end(), rest.begin() + isize(k), rest.begin() + isize(later[i].at));
+            put(all, late_defs[i]);
+            k = later[i].at;
+        }
+        all.insert(all.end(), rest.begin() + isize(k), rest.end());
+        all.push_back(t.back());
+        t = std::move(all);
+    }
+};
+
+}
+
+void objc_rewrite(LexResult& lx, usize from) {
+    ObjC(lx, from).run();
+    if (std::getenv("FTL_OBJC_DUMP")) {
+        String s;
+        for (usize i = from; i < lx.tokens.size(); ++i) {
+            const Token& k = lx.tokens[i];
+            s += spell_token(lx, k) + (k.kind == Tok::Semi || k.kind == Tok::LBrace || k.kind == Tok::RBrace ? "\n" : " ");
+        }
+        std::fwrite(s.data(), 1, s.size(), stderr);
+    }
+}
+
+}

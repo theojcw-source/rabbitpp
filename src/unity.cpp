@@ -19,6 +19,7 @@
 #include "front/sema_library.cpp"
 #include "front/parse_exprs.cpp"
 #include "front/parse_init.cpp"
+#include "front/objc.cpp"
 #include "front/parser.cpp"
 #include "front/parse_decls.cpp"
 #include "front/parse_stmts.cpp"

@@ -91,7 +91,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             Function* target = irf;
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
             if (ret_struct || f->ty->params.size() > 8
-                || std::ranges::any_of(f->ty->params, [&](const Type* t) { return by_value(t) || code(t); })) {
+                || std::ranges::any_of(f->ty->params, [&](const Type* t) { return by_value(t) || code(t) || (t->kind == TypeKind::Ptr && t->base->is_struct() && t->base->sd && interner().name(t->base->sd->name) == "__ftl_va"); })) {
                 target = arena().make<Function>();
                 target->name = "__ftl_import." + irf->name;
                 target->undefined = true;
@@ -101,6 +101,8 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                 for (usize k = ret_struct; k < f->ty->params.size(); ++k) {
                     Type* t = f->ty->params[k];
                     if (by_value(t)) abi.args.push_back(host_value(t->base));
+                    else if (t->kind == TypeKind::Ptr && t->base->is_struct() && t->base->sd && interner().name(t->base->sd->name) == "__ftl_va")
+                        abi.args.push_back({Module::HostAbi::Variadic, Ty::I64, 1, 8});
                     else abi.args.push_back({code(t) ? Module::HostAbi::Code : Module::HostAbi::Scalar, irf->params[k], 1, t->size});
                 }
             }

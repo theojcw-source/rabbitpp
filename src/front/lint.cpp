@@ -219,7 +219,7 @@ void Parser::warn_write_strings(const Expr* e, const Type* to) {
 
 [[gnu::noinline]] void Parser::implicit_conv_test(Expr* e, Type* to) {
     Type* f = e->ty;
-    if (f == to) return;
+    if (f == to || (objc_pointer(f) && objc_pointer(to))) return;
     if (to->kind == TypeKind::Ptr && !to->mem_of && to->base->kind == TypeKind::Func
         && (f->kind == TypeKind::Func || (f->kind == TypeKind::Ptr && !f->mem_of && f->base->kind == TypeKind::Func)))
         return fn_ptr_conv_check(e, to);

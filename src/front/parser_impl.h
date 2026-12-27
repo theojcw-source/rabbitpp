@@ -4120,6 +4120,13 @@ class Parser {
     static bool same_or_drops_nx(Type* from, Type* to);
     static bool same_but_pcv(Type* a, Type* b);
     static bool similar_ptr(Type* a, Type* b);
+    // A pointer to an Objective-C object: converts to and from any other.
+    static bool objc_pointer(const Type* t) {
+        return !objc_types.empty() && t->kind == TypeKind::Ptr && !t->mem_of && !t->nullp && t->base && t->base->is_struct() && t->base->sd
+            && (objc_types.contains(t->base->sd->name) || interner().name(t->base->sd->name).starts_with("__ftl_blk"));
+    }
+    Type* block_type(Type* fn, SrcLoc loc);
+    Expr* objc_property(Expr* e, SrcLoc loc);
     bool x87_ld() const { return x87_long_double; }
     static Type* c_wchar_type() { return arch_info.wchar_signed ? int_type : uint_type; }
     static bool is_sf(const Type* t) { return t->is_struct() && t->sd && t->sd->name - S___ftl_ld < 4u; }
