@@ -3040,6 +3040,12 @@ Expr* Parser::udl_suffix_slow(Expr* lit, SrcLoc loc, i64 wide_len) {
                        && !td->params[1].is_template && td->params[1].is_pack && fn_) {
                 // GNU: template <class C, C... s> operator""_x() takes the literal's characters.
                 Type* ct = Types::unqual(decay(lit)->ty->base);
+                bool ordinary = false;  // operator""_x(const C*, size_t) comes first
+                for (TemplateDef* o = static_cast<TemplateDef*>(e->p); o; o = o->next)
+                    for (Func* f = o->plain; f; f = f->next_overload)
+                        ordinary |= f->ty->params.size() == f->hidden + 2 && f->ty->params[f->hidden]->kind == TypeKind::Ptr
+                            && Types::unqual(f->ty->params[f->hidden]->base) == ct;
+                if (ordinary) break;
                 Vec<TArg> targs{{.ty = ct}};
                 i64 len = wide_len >= 0 ? wide_len : i64(lx_.strings[lit->ival].size());
                 for (i64 k = 0; k < len; ++k)
