@@ -167,6 +167,8 @@ template <class T> struct __ftl_promote<__ftl_weak<T>> { using type = T*; };
 template <int K> inline void __ftl_pre(void* o) { if constexpr (K == 2) objc_retain((id)o); }
 template <class R, class T> R __ftl_got(T* o) { return R::adopt__((void*)o); }
 template <class T> __ftl_strong<T> __ftl_given(T* o) { return __ftl_strong<T>::adopt__((void*)o); }
+template <class T> T* __ftl_plain(__ftl_strong<T>&& o) { return o.give__(); }
+template <class T> T* __ftl_plain(T* o) { return o; }
 template <class T> __ftl_strong<T> __ftl_hold(T* o) { return __ftl_strong<T>(o); }
 template <class T> __ftl_strong<T> __ftl_hold(const __ftl_strong<T>& o) { return o; }
 template <class T> struct __ftl_pointee;

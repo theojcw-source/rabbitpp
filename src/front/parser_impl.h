@@ -3298,6 +3298,7 @@ class Parser {
         bool wrapper;
         bool noproto = false;
         bool built_raw = false;
+        Func* host = nullptr;      // under -fobjc, calls the host's code at an address
         bool user_call = false;
         u8 null_arm_mode = 0;
     };

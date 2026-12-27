@@ -9,6 +9,20 @@
 #include "front/lexer.h"
 
 namespace Ftl {
+
+bool arc_at(u32 line) {
+    if (!lex_options.arc || lex_options.manual_files.empty()) return lex_options.arc;
+    static thread_local u32 last = ~0u;
+    static thread_local bool yes = false;
+    if (line == last) return yes;
+    const char* file = nullptr;
+    u32 at = 0;
+    yes = !diag_line_file(line, &file, &at) || !file
+        || std::ranges::none_of(lex_options.manual_files, [&](const String& f) { return f == file; });
+    last = line;
+    return yes;
+}
+
 namespace {
 
 struct ObjC {
@@ -130,7 +144,7 @@ struct ObjC {
     // ---- counted types (-fobjc-arc)
     UnorderedSet<u32> object_typedefs;       // names of pointers to objects: dispatch_queue_t
     usize typedef_end = 0;
-    bool counts(usize i) { return lex_options.arc && i > own_at && !in_system(t[i].loc().line); }
+    bool counts(usize i) { return i > own_at && arc_at(t[i].loc().line) && !in_system(t[i].loc().line); }
     static bool lower(char c) { return c >= 'a' && c <= 'z'; }
     // What a method gives by its name: 1 what it returns is the caller's, 2 and it takes its receiver.
     static int family(StringView sel, bool cls) {
@@ -642,7 +656,16 @@ struct ObjC {
             --s.depth;
             if (!s.boxed.empty()) std::erase_if(s.boxed, [&](auto& v) { return v.second > s.depth; });
         } else if (k.kind == Tok::LBrack) {
-            if (usize sel = message(i)) return send(i, sel, out, s);
+            if (usize sel = message(i)) {
+                // A file that counts for itself is given what the method made; what init takes, init counts.
+                usize outer = i && t[i - 1].kind == Tok::LBrack ? message(i - 1) : 0;
+                if (!lex_options.arc || arc_at(loc.line) || !family(name(t[sel]), false) || (outer && family(name(t[outer]), false) == 2))
+                    return send(i, sel, out, s);
+                text(out, "__ftl_plain(", loc);
+                usize e = send(i, sel, out, s);
+                text(out, ")", loc);
+                return e;
+            }
             if (!s.cls.empty() && !s.cls_method && counts(i) && i && !(operand_end(t[i - 1]))) {
                 usize e = close(i);
                 if (t[e + 1].kind == Tok::LParen || t[e + 1].kind == Tok::LBrace) return captures(i, e, out);

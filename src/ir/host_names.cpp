@@ -6,14 +6,18 @@
 
 namespace Ftl::IR {
 
+// A counted pointer to an object: the host sees the pointer.
+bool host_object(const Type* t) {
+    return t->is_struct() && t->sd && t->size == 8 && interner().name(t->sd->name).starts_with("__ftl_strong");
+}
+
 // Whether the host can call f through its address.
 bool host_callable(const Func* f) {
     auto fits = [](Type* t) {
         return (t->is_scalar() && t->size <= 8) || (t->kind == TypeKind::Ref && !t->copy_in)
             || (t->kind == TypeKind::Ref && t->base->is_struct() && trivially_copyable(t->base))
             // A counted pointer to an object arrives as the pointer, lent by the caller.
-            || (t->kind == TypeKind::Ref && t->base->is_struct() && t->base->sd && t->base->size == 8
-                && interner().name(t->base->sd->name).starts_with("__ftl_strong"));
+            || (t->kind == TypeKind::Ref && host_object(t->base));
     };
     Type* r = f->ty->base;
     return f->body && !f->runtime && !f->va && !f->ty->variadic && !f->dispatcher && (!f->hidden || (f->hidden == 1 && f->ty->base->is_struct()))
@@ -67,9 +71,9 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
         const bool import = !f->body && (names[0] || names[1]);
         auto by_value = [&](const Type* t) {
             return target_os_macos && import && t->kind == TypeKind::Ref && t->copy_in && t->base->is_struct()
-                && trivially_copyable(t->base);
+                && (trivially_copyable(t->base) || host_object(t->base));
         };
-        const bool ret_struct = target_os_macos && import && f->ty->base->is_struct() && trivially_copyable(f->ty->base);
+        const bool ret_struct = target_os_macos && import && f->ty->base->is_struct() && (trivially_copyable(f->ty->base) || host_object(f->ty->base));
         bool numbers = (f->ty->base->kind == TypeKind::Void || number(f->ty->base) || ret_struct)
             && std::ranges::all_of(f->ty->params, [&](const Type* t) { return number(t) || by_value(t); });
         if (f->va || !numbers)
@@ -93,13 +97,14 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
         if (import) {
             Function* target = irf;
             auto code = [](const Type* t) { return t->kind == TypeKind::Ptr && t->base->kind == TypeKind::Func; };
-            if (ret_struct || f->ty->params.size() > 8
+            const bool through = interner().name(f->name).starts_with("__ftl_msgcall<");
+            if (through || ret_struct || f->ty->params.size() > 8
                 || std::ranges::any_of(f->ty->params, [&](const Type* t) { return by_value(t) || code(t) || (t->kind == TypeKind::Ptr && t->base->is_struct() && t->base->sd && interner().name(t->base->sd->name) == "__ftl_va"); })) {
                 target = arena().make<Function>();
                 target->name = "__ftl_import." + irf->name;
                 target->undefined = true;
                 Module::HostAbi& abi = mod.host_abis[irf];
-                abi.target = target;
+                abi.target = target, abi.through = through;
                 if (ret_struct) abi.ret = host_value(f->ty->base);
                 for (usize k = ret_struct; k < f->ty->params.size(); ++k) {
                     Type* t = f->ty->params[k];

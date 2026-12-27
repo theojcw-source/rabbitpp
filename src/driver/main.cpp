@@ -963,6 +963,8 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-fobjc-arc") {
             Ftl::lex_options.arc = true;
             o.predefs += "#define __FTL_ARC 1\n#undef __unsafe_unretained\n#undef __autoreleasing\n";
+        } else if (a.starts_with("-fno-objc-arc=")) {
+            Ftl::lex_options.manual_files.push_back(a.substr(14));
         } else if (a == "-fobjc") {
             Ftl::lex_options.objc = true;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
@@ -2867,7 +2869,7 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
     for (usize k = 0; k < opt.frameworks.size(); ++k) prog.host_libraries.push_back(libraries[k].install_name);
     for (Ftl::Func* f : prog.funcs) {
         if (!f->body && interner().name(f->name) == "__ftl_host_address") prog.host_calls_back = true;
-        if (const StringView n = interner().name(f->name); !f->body && n.starts_with("__ftl_msgs")) {
+        if (const StringView n = interner().name(f->name); !f->body && (n.starts_with("__ftl_msgs") || n.starts_with("__ftl_msgcall<"))) {
             Array<u32, 3>& names = prog.host_names[f];
             names[0] = interner().intern("/usr/lib/libobjc.A.dylib") + 1;
             names[1] = interner().intern(n.starts_with("__ftl_msgsuper") ? "objc_msgSendSuper2" : "objc_msgSend") + 1;

@@ -31,5 +31,6 @@ struct LowerOptions {
 
 // Whether the host can call f through its address.
 bool host_callable(const Func* f);
+[[nodiscard]] bool host_object(const Type* t);
 
 }

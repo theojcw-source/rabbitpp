@@ -2520,8 +2520,13 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
         stack += bytes;
     };
     if (abi.ret.kind != Abi::Scalar) input(false);
+    u32 target = 0;
     for (const Abi::Value& v : abi.args) {
         u32 from = input(v.kind == Abi::Scalar && is_fp(v.ty));
+        if (abi.through && !target) {
+            target = from;
+            continue;
+        }
         if (v.kind == Abi::Variadic) {      // what follows goes to the stack, eight bytes each
             x = d = 8;
             stack = (stack + 7) & ~7u;
@@ -2573,7 +2578,8 @@ void emit_host_thunk(const Module::HostAbi& abi, FuncCode& out, Function* addres
             }
     }
     if (abi.ret.kind == Abi::Memory) a.ins(ldst_uimm(3, 1, false, X8, FP, saved_x));
-    emit_call(out, abi.target);
+    if (abi.through) a.ins(ldst_uimm(3, 1, false, T1, FP, target)), a.ins(0xD63F0000u | T1 << 5);      // blr
+    else emit_call(out, abi.target);
     if (abi.ret.kind == Abi::Floats || abi.ret.kind == Abi::Words) a.ins(ldst_uimm(3, 1, false, T0, FP, saved_x));
     if (abi.ret.kind == Abi::Floats)
         for (u32 k = 0, n = u32(ty_size(abi.ret.ty)); k < abi.ret.count; ++k)

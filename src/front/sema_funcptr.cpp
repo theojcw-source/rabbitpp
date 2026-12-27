@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "ir/lower.h"
 
 namespace Ftl {
 
@@ -1634,6 +1635,16 @@ void Parser::warn_fp_casts() {
     }
 }
 
+// Whether the host's code can be called with this signature.
+static bool host_can_take(const Type* fty) {
+    auto fits = [](const Type* t) {
+        if (t->kind == TypeKind::Ref) return !t->copy_in || (t->base->is_struct() && (trivially_copyable(t->base) || IR::host_object(t->base)));
+        return t->is_scalar() && t->size <= 8;
+    };
+    Type* r = fty->base;
+    return (r->kind == TypeKind::Void || (r->is_scalar() && r->size <= 8) || (r->is_struct() && (trivially_copyable(r) || IR::host_object(r))))
+        && std::ranges::all_of(fty->params, fits);
+}
 bool Parser::build_fn_dispatchers() {
     bool changed = build_callable_manager();
     auto bare = [&](Type* t) {
@@ -1856,6 +1867,14 @@ bool Parser::build_fn_dispatchers() {
             for (Func* f : *all) span = max(span, func_ids_[f]);
             table = raw && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
         }
+        if (lex_options.objc && !info.wrapper && !raw_fn && !info.fty->variadic && host_can_take(info.fty) && !info.host) {
+            Vec<Type*> ps;
+            if (sret) ps.push_back(ptr(info.fty->base));
+            ps.push_back(ptr(void_type));
+            for (Type* p : info.fty->params) ps.push_back(p);
+            info.host = internal_func(interner().intern("__ftl_msgcall<" + sig_key(info.fty) + ">"), info.fty->base, ps);
+            info.host->hidden = sret ? 1 : 0;
+        }
         d->fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
         auto other_type = [&](Func* f) {
@@ -1892,6 +1911,30 @@ bool Parser::build_fn_dispatchers() {
         bool wide = (open || (data_other && info.fty->variadic)) && !info.noproto && !info.wrapper && !(open ? fp_wide_fns_ : fp_data_fns_).empty()
             && fp_words(info.fty);
         auto no_function = [&](Stmt* to) {
+            if (info.host) {
+                Stmt* s = mk_stmt(StmtKind::If, loc);
+                Var* at = fn_->params[d->fp_id];
+                s->expr = bin(ExprKind::Ge, int_type, cast(var_node(at, long_type, loc), ulong_type), int_lit(0x10000, ulong_type, loc));
+                Expr* c = mk(ExprKind::Call, sret ? void_type : info.fty->base, loc);
+                c->fn = info.host;
+                use(info.host);
+                if (sret) c->args().push_back(var_node(fn_->params[0], fn_->params[0]->ty, loc));
+                c->args().push_back(cast(var_node(at, long_type, loc), ptr(void_type)));
+                for (usize i = first; i < args_end; ++i) c->args().push_back(var_node(fn_->params[i], fn_->params[i]->ty, loc));
+                Stmt* r = mk_stmt(StmtKind::Return, loc);
+                if (sret || info.fty->base->kind == TypeKind::Void) {
+                    s->body = block_of({expr_stmt(c, loc)}, loc);
+                    // An object comes back lent: the counted pointer it is written to retains it.
+                    if (const Entry* keep = IR::host_object(info.fty->base) ? lookup(interner().intern("objc_retain")) : nullptr; keep && keep->kind == EntryKind::Func) {
+                        Func* f = static_cast<Func*>(keep->p);
+                        Expr* v = var_node(fn_->params[0], fn_->params[0]->ty, loc);
+                        Vec<Expr*> a{un(ExprKind::Deref, f->ty->params[0], cast(v, ptr(f->ty->params[0])))};
+                        s->body->list().push_back(expr_stmt(cast(call_func(f, std::move(a), loc), void_type), loc));
+                    }
+                    s->body->list().push_back(r);
+                } else r->expr = c, s->body = r;
+                to->list().push_back(s);
+            }
             if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
             if (wide) {
                 if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));

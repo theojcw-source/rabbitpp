@@ -2181,7 +2181,7 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
         if (src && src->kind == ExprKind::InitList && src->args().size() == 1 && !init_last) src = src->args()[0];
         if (!src && args.empty() && trailing_ret_ && ty->kind == TypeKind::Ptr && ty->base->kind == TypeKind::Func) return;
         if (!src) fatal(dloc, "'auto' requires an initializer");
-        if (plain_auto && lex_options.arc && objc_pointer(src->ty) && !in_runtime()) src = explicit_cast(src, objc_strong(src->ty, dloc));
+        if (plain_auto && arc_at(dloc.line) && objc_pointer(src->ty) && !in_runtime()) src = explicit_cast(src, objc_strong(src->ty, dloc));
         const Entry* il = src->kind == ExprKind::InitList && !src->args().empty() && src->args()[0]->ty
             ? lookup_q(-2, interner().intern("initializer_list"))
             : nullptr;
@@ -3316,7 +3316,7 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
         && !(e->kind == ExprKind::Assign && e->ty->is_class()) && !(comma_last(e)->kind == ExprKind::Var && (comma_last(e)->var->prvalue || comma_last(e)->var->is_temp))
         && designates_lvalue(e) && !in_runtime())
         e = lvalue_node(e);
-    if (e && lex_options.arc && objc_pointer(e->ty) && (fn_->ty->base == auto_ret_ || (fn_->ret_by_auto && objc_counted(fn_->ty->base)))) {
+    if (e && arc_at(loc.line) && objc_pointer(e->ty) && (fn_->ty->base == auto_ret_ || (fn_->ret_by_auto && objc_counted(fn_->ty->base)))) {
         Vec<Expr*> one{e};
         e = finish_class_cast(objc_strong(e->ty, loc), one, nullptr, false, loc);
     }

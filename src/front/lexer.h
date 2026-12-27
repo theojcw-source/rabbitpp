@@ -331,6 +331,8 @@ void set_first_non_keyword_sym(u32 n);
 void init_keywords();
 void put_utf8(String& out, u32 cp);
 u32 decode_utf8(const char*& p, const char* end);
+// Whether -fobjc-arc counts what is written on this line.
+[[nodiscard]] bool arc_at(u32 line);
 struct LexOptions {
     bool cxx = false;
     bool strict_std = false;
@@ -339,6 +341,7 @@ struct LexOptions {
     bool cxx26 = false;
     bool objc = false;
     bool arc = false;
+    Vec<String> manual_files;      // under -fobjc-arc, the files that count for themselves (-fno-objc-arc=FILE)
     bool hardened = false;
     bool spellings = false;
     bool plugin_trace = false;

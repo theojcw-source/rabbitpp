@@ -804,6 +804,7 @@ struct Module {
         Vec<Value> args;
         Value ret;
         Function* target = nullptr;
+        bool through = false;      // calls what its first argument points to
     };
     UnorderedMap<Function*, HostAbi> host_abis;
     // Functions the host may call, by number: each gets an entry in a table of branches, so that the address of a
