@@ -2038,7 +2038,7 @@ struct Preprocessor {
                 "__builtin_is_cpp_trivially_relocatable", "__builtin_is_replaceable", "__builtin_is_within_lifetime",
                 "__builtin_is_virtual_base_of", "__builtin_trivially_relocate", "__builtin_structured_binding_size",
                 "__builtin_common_type", "__builtin_get_vtable_pointer", "__builtin_verbose_trap",
-                "__builtin_operator_new", "__builtin_operator_delete", "__builtin_char_memchr",
+                "__builtin_char_memchr",
                 "__builtin_assume_separate_storage", "__builtin_vectorelements", "__builtin_dump_struct",
                 "__builtin_invoke", "__builtin_flt_rounds", "__builtin_set_flt_rounds", "__builtin_function_start"};
             static const char* const lacks_prefix[] = {"__builtin_elementwise_", "__builtin_reduce_",

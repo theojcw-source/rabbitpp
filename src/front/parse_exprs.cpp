@@ -3034,6 +3034,17 @@ Expr* Parser::udl_suffix_slow(Expr* lit, SrcLoc loc, i64 wide_len) {
             if (Type* ct = td->params.size() == 1 ? nttp_class_type(td, 0) : nullptr) {
                 Vec<TArg> targs{{nullptr, 0, nttp_object(ct, lit, loc)}};
                 return call_overload_set(e, args, &targs, loc);
+            } else if (td->params.size() == 2 && td->params[0].is_type && !td->params[0].is_pack && !td->params[1].is_type
+                       && !td->params[1].is_template && td->params[1].is_pack && fn_) {
+                // GNU: template <class C, C... s> operator""_x() takes the literal's characters.
+                Type* ct = Types::unqual(decay(lit)->ty->base);
+                Vec<TArg> targs{{.ty = ct}};
+                i64 len = wide_len >= 0 ? wide_len : i64(lx_.strings[lit->ival].size());
+                for (i64 k = 0; k < len; ++k)
+                    targs.push_back({.value = wide_len >= 0 ? const_int(index(lit, int_lit(k, long_type), loc))
+                                                            : i64(lx_.strings[lit->ival][usize(k)]),
+                                     .vty = ct});
+                return call_overload_set(e, args, &targs, loc);
             }
     if (wide_len >= 0) args = {decay(lit), int_lit(wide_len, ulong_type, loc)};
     else if (lit->kind == ExprKind::Str)
@@ -5790,6 +5801,8 @@ Expr* Parser::gcc_builtin(StringView name, SrcLoc loc) {
         return cast(asm_expr(name.ends_with("frame_address") ? AsmOp::FrameAddr : AsmOp::ReturnAddr, 0, {}, loc),
                     ptr(void_type));
     }
+    if (cxx() && (name == "__builtin_operator_new" || name == "__builtin_operator_delete"))
+        return finish_alloc_call(call_args(), {loc, name.ends_with("new"), false, true});
     if (name == "__builtin_setjmp" || name == "__builtin_longjmp") fatal_unsupported(loc, Unsupported::builtin_setjmp);
     if (name == "__builtin_extract_return_addr" || name == "__builtin_frob_return_addr") {
         auto a = builtin_args(name, 1, loc);
