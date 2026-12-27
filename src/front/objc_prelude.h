@@ -73,15 +73,15 @@ template <class T> struct __ftl_strong {
     T* p = nullptr;
     __ftl_strong() {}
     __ftl_strong(decltype(nullptr)) {}
-    __ftl_strong(const __ftl_strong& o) : p(o.p) { objc_retain((id)p); }
-    __ftl_strong(__ftl_strong&& o) : p(o.p) { o.p = nullptr; }
+    __ftl_strong(const __ftl_strong& o) noexcept : p(o.p) { objc_retain((id)p); }
+    __ftl_strong(__ftl_strong&& o) noexcept : p(o.p) { o.p = nullptr; }
     template <class U> __ftl_strong(U* o) : p((T*)o) { objc_retain((id)p); }
     template <class U> __ftl_strong(const __ftl_strong<U>& o) : p((T*)o.p) { objc_retain((id)p); }
     template <class U> __ftl_strong(__ftl_strong<U>&& o) : p((T*)o.p) { o.p = nullptr; }
     __ftl_strong(const __ftl_any& o);
     ~__ftl_strong() { objc_release((id)p); }
-    __ftl_strong& operator=(const __ftl_strong& o) { set__(o.p); return *this; }
-    __ftl_strong& operator=(__ftl_strong&& o) {
+    __ftl_strong& operator=(const __ftl_strong& o) noexcept { set__(o.p); return *this; }
+    __ftl_strong& operator=(__ftl_strong&& o) noexcept {
         T* old = p;
         if (this != __builtin_addressof(o)) p = o.p, o.p = nullptr, objc_release((id)old);
         return *this;
@@ -124,7 +124,7 @@ template <class T> struct __ftl_weak {
     mutable id slot = nullptr;
     __ftl_weak() {}
     __ftl_weak(decltype(nullptr)) {}
-    __ftl_weak(const __ftl_weak& o) { objc_copyWeak(&slot, &o.slot); }
+    __ftl_weak(const __ftl_weak& o) noexcept { objc_copyWeak(&slot, &o.slot); }
     template <class U> __ftl_weak(U* o) { objc_initWeak(&slot, (id)o); }
     template <class U> __ftl_weak(const __ftl_strong<U>& o) { objc_initWeak(&slot, (id)o.p); }
     ~__ftl_weak() { objc_destroyWeak(&slot); }
