@@ -356,6 +356,62 @@ struct __ftl_pool {
     void* p = objc_autoreleasePoolPush();
     ~__ftl_pool() { objc_autoreleasePoolPop(p); }
 };
+
+// ---- @try: the host's exceptions are caught where a setjmp was made. __ftl_personality, which the executable names
+// in its __unwind_info, says that this frame takes them. The frames in between are left as longjmp leaves them.
+extern "C" {
+int setjmp(long*);
+[[noreturn]] void longjmp(long*, int);
+unsigned long _Unwind_GetGR(void*, int);
+void _Unwind_SetGR(void*, int, unsigned long);
+void _Unwind_SetIP(void*, unsigned long);
+id objc_begin_catch(void*);
+void objc_end_catch(void);
+[[noreturn]] void objc_exception_throw(id);
+}
+struct __ftl_tried {
+    long at[64];
+    __ftl_tried* up;
+    void* frame;
+    id got = nullptr;
+    static inline thread_local __ftl_tried* top = nullptr;
+    explicit __ftl_tried(void* f) : up(top), frame(f) { top = this; }
+    ~__ftl_tried() { if (top == this) top = up; }
+    __ftl_strong<objc_object> take() { return __ftl_strong<objc_object>::adopt__(got); }
+};
+[[noreturn]] inline void __ftl_landing(void* e) {
+    __ftl_tried* t = __ftl_tried::top;
+    __ftl_tried::top = t->up;
+    // The object lies after the unwinder's header; what objc_begin_catch gives is for the personality it knows.
+    t->got = objc_retain(*(id*)((char*)e + 32));
+    objc_begin_catch(e);
+    objc_end_catch();
+    longjmp(t->at, 1);
+}
+extern "C" [[gnu::used]] inline int __ftl_personality(int, int actions, unsigned long, void* e, void* context) {
+    __ftl_tried* t = __ftl_tried::top;
+    if (!t || (void*)_Unwind_GetGR(context, 29) != t->frame) return 8;      // go on
+    if (actions & 1) return 6;                                             // found
+    if (!(actions & 4)) return 8;
+    _Unwind_SetGR(context, 0, (unsigned long)e);
+    _Unwind_SetIP(context, (unsigned long)__ftl_host_address((void*)&__ftl_landing));
+    return 7;
+}
+[[noreturn]] inline void __ftl_rethrow(const __ftl_strong<objc_object>& e) { objc_exception_throw((id)e.raw__()); }
+extern "C" Class class_getSuperclass(Class);
+inline bool __ftl_is(id o, const char* name) {
+    Class want = objc_getClass(name);
+    for (Class c = o ? object_getClass(o) : nullptr; c; c = class_getSuperclass(c))
+        if (c == want) return true;
+    return false;
+}
+template <class F> struct __ftl_finally_of {
+    F f;
+    bool ran = false;
+    void run() { if (!ran) ran = true, f(); }
+    ~__ftl_finally_of() { run(); }
+};
+template <class F> __ftl_finally_of<F> __ftl_finally(F f) { return {f}; }
 struct __ftl_sync {
     id o;
     template <class T> explicit __ftl_sync(const T& x) : o((id)x) { objc_sync_enter(o); }

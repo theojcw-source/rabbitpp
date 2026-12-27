@@ -935,6 +935,51 @@ struct ObjC {
         return e + 1;
     }
 
+    // `@try {} @catch (T* e) {} @finally {}`: a setjmp, which __ftl_personality comes back to.
+    usize try_expr(usize i, Toks& out, Scope& s) {
+        SrcLoc loc = t[i].loc();
+        usize body = i + 2, end = close(body), last = 0;
+        Vec<Array<usize, 3>> catches;      // the parenthesis, the block and its end
+        for (;;) {
+            if (!is(end + 1, "@")) break;
+            if (is(end + 2, "catch") && t[end + 3].kind == Tok::LParen) {
+                usize p = end + 3, q = close(p) + 1;
+                catches.push_back({p, q, end = close(q)});
+            } else if (is(end + 2, "finally")) {
+                last = end + 3, end = close(last);
+            } else break;
+        }
+        String n = std::to_string(++unique);
+        auto part = [&](usize from) { code(from, close(from) + 1, out, s); };
+        text(out, "{", loc);
+        if (last) {
+            text(out, "auto __ftl_l" + n + "=__ftl_finally([&]", loc);
+            part(last);
+            text(out, ");__ftl_tried __ftl_o" + n + "(__builtin_frame_address(0));if(!setjmp(__ftl_o" + n + ".at)){", loc);
+        }
+        if (!catches.empty()) text(out, "__ftl_tried __ftl_t" + n + "(__builtin_frame_address(0));if(!setjmp(__ftl_t" + n + ".at))", loc);
+        part(body);
+        if (!catches.empty()) {
+            text(out, "else{__ftl_strong<objc_object> __ftl_caught=__ftl_t" + n + ".take();", loc);
+            for (auto& [p, q, e] : catches) {
+                usize z = close(p) - 1;
+                bool any = t[p + 1].kind == Tok::Ellipsis || is(p + 1, "id");
+                text(out, any ? String("if(true){") : "if(__ftl_is(__ftl_caught.p,\"" + String(name(t[p + 1])) + "\")){", loc);
+                if (z > p + 1) {
+                    code(p + 1, z + 1, out, s);
+                    text(out, "=(", loc);
+                    for (usize k = p + 1; k < z; ++k) out.push_back(t[k]);
+                    text(out, ")(void*)__ftl_caught.p;", loc);
+                }
+                part(q);
+                text(out, "}else ", loc);
+            }
+            text(out, "__ftl_rethrow(__ftl_caught);}", loc);
+        }
+        if (last) text(out, "}else{__ftl_strong<objc_object> __ftl_e" + n + "=__ftl_o" + n + ".take();__ftl_l" + n + ".run();__ftl_rethrow(__ftl_e" + n + ");}", loc);
+        text(out, "}", loc);
+        return end + 1;
+    }
     usize at_expr(usize i, usize b, Toks& out, Scope& s) {
         SrcLoc loc = t[i].loc();
         const Token& k = t[i + 1];
@@ -984,6 +1029,14 @@ struct ObjC {
             code(i + 3, e, out, s);
             text(out, ");", loc);
             return e + 2;
+        }
+        if (w == "try") return try_expr(i, out, s);
+        if (w == "throw") {
+            usize e = i + 2;
+            while (t[e].kind != Tok::Semi) e = opens(t[e].kind) ? close(e) + 1 : e + 1;
+            if (e == i + 2) text(out, "__ftl_rethrow(__ftl_caught)", loc);
+            else text(out, "objc_exception_throw((id)(", loc), code(i + 2, e, out, s), text(out, "))", loc);
+            return e;
         }
         if (w == "available") {
             text(out, "true", loc);

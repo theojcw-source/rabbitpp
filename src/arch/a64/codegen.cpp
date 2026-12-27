@@ -2621,7 +2621,8 @@ void emit_host_addresses(const Module& m, FuncCode& out, const Vec<Function*>& e
 void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& out) {
     using Abi = Module::HostAbi;
     A64Asm& a = out.a;
-    constexpr u32 saved_x = 16, saved_d = 80, saved = 144;
+    constexpr u32 saved_x = 16, saved_d = 80, saved = 144, kept = 160;
+    constexpr u32 at = 19;      // where what it received is
     struct Copy { u32 from; bool fp; u32 size, to; };        // a register's or the stack's bytes, to SP + to
     struct Give { bool address; Ty ty; u32 size, from; i32 reg; u32 stack; };
     Vec<Copy> copies;
@@ -2632,7 +2633,7 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
         if (n < 8) return (fp ? saved_d : saved_x) + 8 * n++;
         stack = (stack + bytes - 1) / bytes * bytes;
         stack += bytes;
-        return saved + stack - bytes;
+        return saved + kept + stack - bytes;
     };
     auto give = [&](bool address, Ty ty, u32 size, u32 from) {
         u32& n = is_fp(ty) ? out_d : out_x;
@@ -2660,12 +2661,16 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
         }
     }
     const u32 locals = (8 * out_stack + 15) & ~15u, area = locals + local;
-    a.ins(sub_imm(1, SP, SP, saved));
-    a.ins(ldstp(false, false, 2, FP, LR, SP, 0));
+    // The frame an unwinder reads (Module::callbacks_at): the record, then every register the host keeps.
+    a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
     a.ins(mov_sp(FP, SP));
+    for (u32 k = 0; k < 10; k += 2) a.ins(ldstp(false, false, 3, 20 + k, 19 + k, SP, -16));
+    for (u32 k = 0; k < 8; k += 2) a.ins(ldstp(false, true, 3, 9 + k, 8 + k, SP, -16));
+    a.ins(sub_imm(1, SP, SP, saved));
+    a.ins(mov_sp(at, SP));
     for (u32 k = 0; k < 8; k += 2) {
-        a.ins(ldstp(false, false, 2, k, k + 1, FP, i32(saved_x + 8 * k)));
-        a.ins(ldstp(false, true, 2, k, k + 1, FP, i32(saved_d + 8 * k)));
+        a.ins(ldstp(false, false, 2, k, k + 1, at, i32(saved_x + 8 * k)));
+        a.ins(ldstp(false, true, 2, k, k + 1, at, i32(saved_d + 8 * k)));
     }
     // A thread the host made has no thread-local storage of ours the first time it comes.
     if (Function* attach = find_function(m, "__ftl_host_attach"))
@@ -2686,7 +2691,7 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
     if (area) a.ins(sub_imm(1, SP, SP, area));
     for (const Copy& c : copies) {
         u32 size = c.size == 4 ? 2 : 3;
-        a.ins(ldst_uimm(size, 1, false, T0, FP, c.from));
+        a.ins(ldst_uimm(size, 1, false, T0, at, c.from));
         a.ins(ldst_uimm(size, 0, false, T0, SP, locals + c.to));
     }
     for (const Give& g : gives) {
@@ -2694,7 +2699,7 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
         u32 r = g.reg >= 0 ? u32(g.reg) : fp ? FS0 : T1;
         if (g.address && g.from == 0 && g.reg == 0 && abi.ret.kind == Abi::Memory) a.ins(mov_reg(1, r, X8));
         else if (g.address) a.ins(add_imm(1, r, SP, locals + g.from));
-        else a.ins(ldst_uimm(g.size == 8 ? 3 : g.size == 4 ? 2 : g.size == 2 ? 1 : 0, 1, fp, r, FP, g.from));
+        else a.ins(ldst_uimm(g.size == 8 ? 3 : g.size == 4 ? 2 : g.size == 2 ? 1 : 0, 1, fp, r, at, g.from));
         if (g.reg < 0) a.ins(ldst_uimm(3, 0, fp, r, SP, g.stack));
     }
     emit_call(out, abi.target);
@@ -2703,9 +2708,10 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
             a.ins(ldst_uimm(n == 4 ? 2 : 3, 1, true, k, SP, locals + result + k * n));
     if (abi.ret.kind == Abi::Words)
         for (u32 k = 0; k < abi.ret.count; ++k) a.ins(ldst_uimm(3, 1, false, k, SP, locals + result + 8 * k));
-    a.ins(mov_sp(SP, FP));
-    a.ins(ldstp(true, false, 2, FP, LR, SP, 0));
-    a.ins(add_imm(1, SP, SP, saved));
+    a.ins(add_imm(1, SP, at, saved));
+    for (u32 k = 8; k; k -= 2) a.ins(ldstp(true, true, 1, 7 + k, 6 + k, SP, 16));
+    for (u32 k = 10; k; k -= 2) a.ins(ldstp(true, false, 1, 18 + k, 17 + k, SP, 16));
+    a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
     a.ins(ret());
 }
 
@@ -2852,6 +2858,8 @@ void Executable::write(const char* path) {
                 FuncCode fc;
                 emit_host_callback(m, abi, fc);
                 f->text_pos = place(fc);
+                if (m.callbacks_at < 0) m.callbacks_at = f->text_pos;
+                m.callbacks_end = i64(text.size());
             }
             entries.push_back(f);
         }

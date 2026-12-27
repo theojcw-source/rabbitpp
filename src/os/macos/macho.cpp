@@ -198,9 +198,18 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         if (fresh) ro.put(m.strings[i].c_str(), m.strings[i].size() + 1);
     }
     put_globals(ro, Text);
+    // How to walk the stack through this code, for the host's exceptions: every function that calls keeps the
+    // record of its caller at the frame pointer. __ftl_personality says which frame takes an exception.
+    auto personality = find_if(m.funcs, [](const Function* f) { return f->name == "__ftl_personality" && f->text_pos >= 0; });
+    u64 unwind = 0;
+    if (personality != m.funcs.end()) {
+        ro.align(4);
+        unwind = ro.end();
+        ro.data.resize(ro.data.size() + 100, 0);
+    }
     Bytes con{round_page(ro.end())};
     u64 got = con.addr;
-    con.data.resize(imports.size() * 8, 0);
+    con.data.resize((imports.size() + (unwind != 0)) * 8, 0);
     put_globals(con, Const);
     Bytes data{round_page(con.end())};
     put_globals(data, Data);
@@ -243,6 +252,23 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     Vec<u64> pointers;
     auto pointer = [&](u64 at, u64 v) { (at < data.addr ? con : data).set(at, v), pointers.push_back(at); };
     pointer(tcb, tcb);
+    if (unwind) {
+        u64 slot = got + 8 * imports.size();
+        pointer(slot, text_addr + u64((*personality)->text_pos));
+        const u32 walk = 0x04000000, ours = walk | 1u << 28, text = u32(text_addr - image_base), end = text + u32(img.code_size);
+        u32 first = end;
+        for (const Function* f : m.funcs)
+            if (f->text_pos >= 0) first = min(first, text + u32(f->text_pos));
+        const bool called = m.callbacks_at >= 0;
+        const u32 from = called ? text + u32(m.callbacks_at) : end, to = called ? text + u32(m.callbacks_end) : end;
+        const u32 words[] = {1, 28, 0, 28, 1, 32, 2,                       // version; no common encodings; a personality; two indices
+                             u32(slot - image_base),
+                             text, 56, 56, end, 0, 56,                     // the page of what follows, then the end
+                             2, 8 | 4u << 16,                              // a page of four: what starts the program has no caller
+                             text, 0, first, ours, from, walk | 0xF1F, to, ours};
+        static_assert(sizeof words <= 100);
+        std::memcpy(ro.data.data() + (unwind - ro.addr), words, sizeof words);
+    }
     for (usize i = 0; i < m.globals.size(); ++i) {
         const auto& g = m.globals[i];
         if (g.zero || !glob_live[i]) continue;
@@ -325,8 +351,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     segs.back().sections = {
         {"__text", text_addr, img.code_size, text_off, u32(std::countr_zero(img.code_align)), 0x80000400},
         {"__stubs", stubs, ro.addr - stubs, off_of(stubs), 2, 0x80000400},
-        {"__const", ro.addr, ro.data.size(), off_of(ro.addr)}
+        {"__const", ro.addr, (unwind ? unwind : ro.end()) - ro.addr, off_of(ro.addr)}
     };
+    if (unwind) segs.back().sections.push_back({"__unwind_info", unwind, ro.end() - unwind, off_of(unwind), 2});
     segs.push_back(
         {"__DATA_CONST", con.addr, data.addr - con.addr, off_of(con.addr), data.addr - con.addr, 3, 0x10, {}}
     );

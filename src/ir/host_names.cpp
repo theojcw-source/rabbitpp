@@ -67,7 +67,9 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
     auto text = [](u32 sym) { return String(interner().name(sym - 1)); };
     for (auto [irf, f] : named) {
         const Array<u32, 3>& names = prog.host_names.at(f);
-        auto number = [](const Type* t) { return t->is_scalar() && t->size <= 8; };
+        auto number = [&](const Type* t) {
+            return (t->is_scalar() && t->size <= 8) || (target_os_macos && t->kind == TypeKind::Ref && !t->copy_in);
+        };
         const bool import = !f->body && (names[0] || names[1]);
         auto by_value = [&](const Type* t) {
             return target_os_macos && import && t->kind == TypeKind::Ref && t->copy_in && t->base->is_struct()
@@ -111,7 +113,7 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
                     if (by_value(t)) abi.args.push_back(host_value(t->base));
                     else if (t->kind == TypeKind::Ptr && t->base->is_struct() && t->base->sd && interner().name(t->base->sd->name) == "__ftl_va")
                         abi.args.push_back({Module::HostAbi::Variadic, Ty::I64, 1, 8});
-                    else abi.args.push_back({code(t) ? Module::HostAbi::Code : Module::HostAbi::Scalar, irf->params[k], 1, t->size});
+                    else abi.args.push_back({code(t) ? Module::HostAbi::Code : Module::HostAbi::Scalar, irf->params[k], 1, t->kind == TypeKind::Ref ? 8 : t->size});
                 }
             }
             mod.host_imports[target] = {names[0] ? text(names[0]) : String("env"),

@@ -94,6 +94,9 @@ Program Parser::run() {
             prog_.globals.erase(it), prog_.globals.push_back(g);
     if (diag_errors()) diag_finish();
     prog_.roots.push_back(rt(HookId::rt_exit));
+    if (lex_options.objc)
+        if (const Entry* e = lookup(interner().intern("__ftl_personality")); e && e->kind == EntryKind::Func)
+            use(static_cast<Func*>(e->p)), prog_.roots.push_back(static_cast<Func*>(e->p));
     if (!target_start_hook.empty() && runtime_func(target_start_hook))
         prog_.roots.push_back(rt(target_start_hook));
     if (profiling)

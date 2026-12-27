@@ -2728,7 +2728,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
     const FuncPositions& pos = known_pos ? *known_pos : own;
     Vec<Function*> work;
     for (Function* f : m.funcs) {
-        f->reachable = f == m.main || f->name == "__ftl_exit"
+        f->reachable = f == m.main || f->name == "__ftl_exit" || f->name == "__ftl_personality"
             || (!target_start_hook.empty() && f->name == target_start_hook)
             || (stack_protector && (f->name == "__stack_chk_fail" || f->name == "__ftl_ssp_init"))
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));

@@ -811,6 +811,7 @@ struct Module {
     // number is computed (__ftl_host_address and pointers to functions given to an imported function).
     Vec<HostAbi> host_callbacks;
     Function* host_address = nullptr;
+    i64 callbacks_at = -1, callbacks_end = -1;      // where what the host calls is, in the code
     Vec<String> host_libraries;  // loaded even if nothing is imported from them
     Vec<Pair<Function*, String>> host_exports;
     i64 fn_ids = 0;
