@@ -15,7 +15,7 @@ constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 constexpr usize headers_size = 4096;
 constexpr usize stub_size = 12, sign_page = 4096;
-constexpr u32 min_macos = 11 << 16, sdk_macos = 14 << 16;
+constexpr u32 min_macos = 11 << 16, sdk_macos = 26 << 16;
 
 struct Section {
     StringView name;
