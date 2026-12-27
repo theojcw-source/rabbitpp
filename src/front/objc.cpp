@@ -746,9 +746,8 @@ struct ObjC {
 
     const Method* called(const String& as) {
         for (bool system : {false, true})
-            for (const String& n : order)
-                for (const Method& m : classes[n].methods)
-                    if (m.as == as && in_system(t[m.at].loc().line) == system) return &m;
+            for (const Method* m : named(as))
+                if (in_system(t[m->at].loc().line) == system) return m;
         return nullptr;
     }
     usize send(usize i, usize sel, Toks& out, Scope& s) {
@@ -1234,6 +1233,27 @@ struct ObjC {
         for (const Token& k : r) stars += k.kind == Tok::Star;
         return name(r[i]) == "id" ? !stars : r.back().kind == Tok::Star && r[r.size() - 2].kind != Tok::Star;
     }
+    // The methods of a member name, in every class.
+    UnorderedMap<String, Vec<const Method*>> by_name;
+    const Vec<const Method*>& named(const String& as) {
+        static const Vec<const Method*> none;
+        if (by_name.empty())
+            for (const String& n : order)
+                for (const Method& m : classes[n].methods) by_name[m.as].push_back(&m);
+        auto it = by_name.find(as);
+        return it == by_name.end() ? none : it->second;
+    }
+    // The member names a class has: its own and its protocols', and with `all` those it inherits.
+    void members_of(const String& cls, bool all, StringSet& out, StringSet& seen) const {
+        for (String n = cls; !n.empty();) {
+            auto it = classes.find(n);
+            if (it == classes.end() || !seen.insert(n).second) return;
+            for (const Method& m : it->second.methods) out.insert((m.cls ? "c_" : "m_") + m.as);
+            for (const String& p : it->second.protocols) members_of("<" + p + ">", all, out, seen);
+            if (!all) return;
+            n = it->second.super;
+        }
+    }
     // The same method declared elsewhere, first: a file before this one may send it.
     UnorderedMap<String, Vec<const Method*>> by_selector;
     const Method& earliest(const Method& m) {
@@ -1391,7 +1411,11 @@ struct ObjC {
             if (!m && c.super.empty()) m = all;
             if (m) sender(out, *m, n, to_super ? cm ? 'S' : 's' : cm ? 'c' : 'm');
         };
-        for (const String& u : used) give(u, false);
+        StringSet has, seen;
+        members_of(cls, protocol || mine || c.super.empty(), has, seen);
+        if (protocol) members_of("NSObject", true, has, seen);
+        for (const String& u : has)
+            if (used.contains(u)) give(u, false);
         if (c.defined)
             for (const String& u : super_used) {
                 // Sent from this class to the superclass's method.
@@ -1414,14 +1438,12 @@ struct ObjC {
             for (const String& u : used) {
                 if (u[0] != 'm') continue;
                 String as = u.substr(2);
+                if (named(as).empty()) continue;
                 const Method* m = find("NSObject", as, is_class);
                 if (!m && is_class) m = find("NSObject", as, false);
                 for (int pass = is_class ? 0 : 2; pass < 4 && !m; ++pass)       // the program's own classes before the system's
-                    for (const String& n : order) {
-                        for (const Method& o : classes[n].methods)
-                            if (o.as == as && o.cls == (pass < 2) && in_system(t[o.at].loc().line) == bool(pass & 1)) m = &o;
-                        if (m) break;
-                    }
+                    for (const Method* o : named(as))
+                        if (!m && o->cls == (pass < 2) && in_system(t[o->at].loc().line) == bool(pass & 1)) m = o;
                 if (m) sender(out, *m, "objc_object", 'm');
             }
             text(out, "};", loc);
