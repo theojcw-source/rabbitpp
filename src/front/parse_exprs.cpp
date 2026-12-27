@@ -2234,7 +2234,11 @@ Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
     Expr* v;
     if (op == Tok::Assign) {
         v = is(Tok::LBrace) ? initializer() : assignment();
-        return comma(keep, send(var_ref(o, loc), set, {v}));
+        if (v->kind == ExprKind::InitList || v->ty->is_class() || v->ty->kind == TypeKind::Array || v->ty->kind == TypeKind::Func)
+            return comma(keep, send(var_ref(o, loc), set, {v}));
+        Var* kept = new_temp(Types::unqual(unref(v->ty)), loc);      // the value of the whole: a.x = b.y = v
+        Expr* give = assign(var_ref(kept, loc), v);
+        return comma(comma(keep, comma(give, send(var_ref(o, loc), set, {var_ref(kept, loc)}))), var_ref(kept, loc));
     }
     ExprKind k = ExprKind::Add;
     switch (op) {
@@ -5189,6 +5193,7 @@ Expr* Parser::limits_member(Type* t, StringView m, bool call, SrcLoc loc) {
 Expr* Parser::finish_named_cast(StringView name, Type* ty, Expr* v, SrcLoc loc) {
     if (cxx() && (ty->kind == TypeKind::Ref || ty->kind == TypeKind::Ptr) && ty->base->is_struct())
         complete_lazy(ty->base);
+    if (name == "static_cast" && objc_pointer(ty) && objc_pointer(v->ty)) name = "reinterpret_cast";
     if (name == "dynamic_cast") return dynamic_cast_to(v, ty, loc);
     if (cxx() && !in_runtime()) {
         bool ptrs = ty->kind == TypeKind::Ptr && v->ty->kind == TypeKind::Ptr && !ty->mem_of && !v->ty->mem_of;

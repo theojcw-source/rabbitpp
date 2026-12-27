@@ -228,6 +228,9 @@ Program Parser::run() {
         list = std::move(order);
     }
     drain_lazy();
+    if (lex_options.objc)       // the host calls these, not the program
+        for (usize k = 0; k < func_by_id_.size(); ++k)
+            if (Func* f = func_by_id_[k]; !f->body && f->lazy && !f->runtime) f->referenced = true, parse_lazy_body(f), drain_lazy();
     finish_gates();
     if (!fp_cast_sites_.empty()) [[unlikely]]
         warn_fp_casts();

@@ -4123,7 +4123,7 @@ class Parser {
     // A pointer to an Objective-C object: converts to and from any other.
     static bool objc_pointer(const Type* t) {
         return !objc_types.empty() && t->kind == TypeKind::Ptr && !t->mem_of && !t->nullp && t->base && t->base->is_struct() && t->base->sd
-            && (objc_types.contains(t->base->sd->name) || interner().name(t->base->sd->name).starts_with("__ftl_blk"));
+            && (objc_types.contains(t->base->sd->name) || interner().name(t->base->sd->name).starts_with("__ftl_blk") || interner().name(t->base->sd->name).starts_with("__ftl_of"));
     }
     Type* block_type(Type* fn, SrcLoc loc);
     Expr* objc_property(Expr* e, SrcLoc loc);

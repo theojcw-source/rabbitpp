@@ -984,7 +984,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "-fobjc") {
             Ftl::lex_options.objc = true;
             included_text_filter = objc_text;
-            o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
+            o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
                          "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
                          "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n";
         }

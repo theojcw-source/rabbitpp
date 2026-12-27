@@ -1805,7 +1805,7 @@ template <> class basic_filebuf<char, char_traits<char>> : public streambuf {
     if (__fd < 0) return nullptr;
     __m = m;
     if (!__buf) __buf = new char[__bs];
-    __fpos = lseek(__fd, 0, (m & ios_base::ate) || (m & (ios_base::in | ios_base::app)) == ios_base::app ? 2 : 1);
+    __fpos = lseek(__fd, 0L, (m & ios_base::ate) || (m & (ios_base::in | ios_base::app)) == ios_base::app ? 2 : 1);
     if ((m & ios_base::ate) && __fpos < 0) { close(); return nullptr; }
     return this;
   }
@@ -1922,7 +1922,7 @@ template <> class basic_filebuf<char, char_traits<char>> : public streambuf {
   }
   long showmanyc() override {
     if (__fd < 0 || !(__m & ios_base::in)) return -1;
-    long cur = lseek(__fd, 0, 1), end = lseek(__fd, 0, 2);
+    long cur = lseek(__fd, 0L, 1), end = lseek(__fd, 0L, 2);
     lseek(__fd, cur, 0);
     return end > cur ? end - cur : 0;
   }

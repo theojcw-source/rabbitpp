@@ -17,7 +17,7 @@ struct NSDictionary;
 struct NSNumber;
 
 template <class T> using __ftl_t = T;
-template <class T> using __ftl_p = std::decay_t<T>;
+template <class T> using __ftl_p = std::conditional_t<std::is_reference_v<T>, T, std::decay_t<T>>;
 
 extern "C" {
 void* __ftl_host_address(void*);
@@ -55,6 +55,61 @@ template <class T> struct __ftl_promote {
                                     std::conditional_t<std::is_pointer_v<T>, T, std::conditional_t<std::is_signed_v<T>, long, unsigned long>>>;
 };
 template <class T> using __ftl_promoted = typename __ftl_promote<std::decay_t<T>>::type;
+
+// How a C++ value travels in a message: a reference as a pointer, a class that is not plain bytes by its address.
+template <class> inline constexpr bool __ftl_templated = false;       // std::optional<T>, std::pair<A, B>…: FTLC's own
+template <template <class...> class C, class... A> inline constexpr bool __ftl_templated<C<A...>> = true;
+template <class T> struct __ftl_wire {
+    static constexpr bool own = std::is_class_v<T> && (!std::is_trivially_copyable_v<T> || __ftl_templated<T>), plain = !own;
+    using type = std::conditional_t<own, T*, T>;
+    static type out(T& v) { if constexpr (own) return std::addressof(v); else return v; }
+    static decltype(auto) in(type v) { if constexpr (own) return std::move(*v); else return T(v); }
+    static T take(type v) {
+        if constexpr (own) {
+            if (!v) {
+                if constexpr (std::is_default_constructible_v<T>) return T();
+                else __builtin_trap();
+            }
+            struct Free { T* p; ~Free() { delete p; } } f{v};
+            return T(std::move(*v));
+        } else return v;
+    }
+};
+template <> struct __ftl_wire<void> {
+    static constexpr bool own = false, plain = true;
+    using type = void;
+};
+template <class T> struct __ftl_wire<T&> {
+    static constexpr bool own = false, plain = false;
+    using type = T*;
+    static T* out(T& v) { return std::addressof(v); }
+    static T& in(T* v) { return *v; }
+    static T& take(T* v) { return *v; }
+};
+template <class T> struct __ftl_wire<T&&> {
+    static constexpr bool own = false, plain = false;
+    using type = T*;
+    static T* out(T& v) { return std::addressof(v); }
+    static T&& in(T* v) { return std::move(*v); }
+};
+template <class T> using __ftl_w = typename __ftl_wire<T>::type;
+template <class R, class... P> R __ftl_send(void* o, SEL s, std::remove_reference_t<P>&... a) {
+    if constexpr (std::is_void_v<R>) __ftl_msgsend<void, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...);
+    else return __ftl_wire<R>::take(__ftl_msgsend<__ftl_w<R>, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...));
+}
+template <class R, class... P> R __ftl_sendsuper(__ftl_super* o, SEL s, std::remove_reference_t<P>&... a) {
+    if constexpr (std::is_void_v<R>) __ftl_msgsuper<void, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...);
+    else return __ftl_wire<R>::take(__ftl_msgsuper<__ftl_w<R>, __ftl_w<P>...>(o, s, __ftl_wire<P>::out(a)...));
+}
+template <auto F> struct __ftl_entry;
+template <class R, class... A, R (*F)(A...)> struct __ftl_entry<F> {
+    static __ftl_w<R> call(__ftl_w<A>... a) {
+        if constexpr (std::is_void_v<R>) F(__ftl_wire<A>::in(a)...);
+        else if constexpr (std::is_reference_v<R>) return std::addressof(F(__ftl_wire<A>::in(a)...));
+        else if constexpr (__ftl_wire<R>::own) return new R(F(__ftl_wire<A>::in(a)...));
+        else return F(__ftl_wire<A>::in(a)...);
+    }
+};
 
 // ---- classes
 struct __ftl_definition {
@@ -112,18 +167,23 @@ template <class T> const char* __ftl_encode() {
         else return __ftl_encoded<T>::v;
     } else return __ftl_encoded<T>::v;
 }
-template <class R, class... A> void __ftl_method(Class c, bool on_class, const char* sel, R (*f)(A...)) {
+template <auto F, class R, class... A> void __ftl_method_of(Class c, bool on_class, const char* sel, R (*f)(A...)) {
     char types[512];
     char* to = types;
-    for (const char* s : {__ftl_encode<R>(), __ftl_encode<A>()...})
+    for (const char* s : {__ftl_encode<__ftl_w<R>>(), __ftl_encode<__ftl_w<A>>()...})
         while (*s && to < types + 500) *to++ = *s++;
     *to = 0;
     if (on_class) c = object_getClass((id)c);
-    class_addMethod(c, sel_registerName(sel), (IMP)__ftl_host_address((void*)f), types);
+    class_addMethod(c, sel_registerName(sel), (IMP)[&] {
+        if constexpr ((__ftl_wire<A>::plain && ...) && __ftl_wire<R>::plain) return __ftl_host_address((void*)f);
+        else return __ftl_host_address((void*)&__ftl_entry<F>::call);
+    }(), types);
 }
-extern "C" struct objc_object* objc_getProtocol(const char*);
+template <auto F> void __ftl_method(Class c, bool on_class, const char* sel) { __ftl_method_of<F>(c, on_class, sel, F); }
+struct Protocol;
+extern "C" Protocol* objc_getProtocol(const char*);
 inline void __ftl_adopt(Class c, const char* name) {
-    if (auto* p = objc_getProtocol(name)) class_addProtocol(c, p);
+    if (auto* p = objc_getProtocol(name)) class_addProtocol(c, (struct objc_object*)p);
 }
 extern "C" struct objc_ivar* class_getInstanceVariable(Class, const char*);
 extern "C" long ivar_getOffset(struct objc_ivar*);
@@ -229,7 +289,11 @@ inline void* __ftl_block_copy(void*);
 template <class R, class... A> struct __ftl_blk<R(A...)> : __ftl_block_layout {
     __ftl_blk* m_copy() const { return (__ftl_blk*)__ftl_block_copy((void*)this); }
     using result = R;
-    R operator()(A... a) const { return ((R (*)(const void*, A...))this->invoke)(this, a...); }
+    R operator()(A... a) const {
+        auto* go = (__ftl_w<R> (*)(const void*, __ftl_w<A>...))this->invoke;
+        if constexpr (std::is_void_v<R>) go(this, __ftl_wire<A>::out(a)...);
+        else return __ftl_wire<R>::take(go(this, __ftl_wire<A>::out(a)...));
+    }
 };
 extern "C" void* malloc(unsigned long);
 extern "C" void* __ftl_dlsym(void*, const char*);
@@ -239,7 +303,12 @@ inline void* __ftl_block_class() {
 }
 template <class F> struct __ftl_block_of : __ftl_block_layout {
     F f;
-    template <class R, class... A> static R call(__ftl_block_of* b, A... a) { return b->f(a...); }
+    template <class R, class... A> static __ftl_w<R> call(__ftl_block_of* b, __ftl_w<A>... a) {
+        if constexpr (std::is_void_v<R>) b->f(__ftl_wire<A>::in(a)...);
+        else if constexpr (std::is_reference_v<R>) return std::addressof(b->f(__ftl_wire<A>::in(a)...));
+        else if constexpr (__ftl_wire<R>::own) return new R(b->f(__ftl_wire<A>::in(a)...));
+        else return b->f(__ftl_wire<A>::in(a)...);
+    }
     static void copy(void*, const void*) {}
     static void dispose(__ftl_block_of* b) { b->f.~F(); }
     static inline descriptor about{0, 0, nullptr, nullptr};
@@ -262,4 +331,18 @@ template <class T> struct __ftl_shared {
     }
 };
 template <class T> __ftl_shared<T> __ftl_boxed(T& v) { return {std::move(v)}; }
+template <class T> using __ftl_bare = std::remove_cv_t<std::remove_reference_t<T>>;
+template <class A, class... B> struct __ftl_last { using type = typename __ftl_last<B...>::type; };
+template <class A> struct __ftl_last<A> { using type = A; };
+// NSArray<T>, NSDictionary<K, V>: what they give is a T, a V.
+template <class C, class... E> struct __ftl_of : C {
+    using last__ = typename __ftl_last<E...>::type;
+    last__ m_objectAtIndexedSubscript_(unsigned long i) const { return (last__)C::m_objectAtIndexedSubscript_(i); }
+    last__ m_objectAtIndex_(unsigned long i) const { return (last__)C::m_objectAtIndex_(i); }
+    last__ m_objectForKeyedSubscript_(id k) const { return (last__)C::m_objectForKeyedSubscript_(k); }
+    last__ m_objectForKey_(id k) const { return (last__)C::m_objectForKey_(k); }
+    last__ m_firstObject() const { return (last__)C::m_firstObject(); }
+    last__ m_lastObject() const { return (last__)C::m_lastObject(); }
+    last__ m_anyObject() const { return (last__)C::m_anyObject(); }
+};
 struct __ftl_prelude_end;
