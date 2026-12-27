@@ -2844,7 +2844,7 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
         return true;
     };
     for (const String& f : opt.frameworks)
-        if (!add(root + "/System/Library/Frameworks/" + f + ".framework/" + f + ".tbd"))
+        if (!(f.ends_with(".tbd") && add(f)) && !add(root + "/System/Library/Frameworks/" + f + ".framework/" + f + ".tbd"))
             fatal("-framework {}: no such framework in {}", f, root);
     add(root + "/usr/lib/libobjc.A.tbd");
     add(root + "/usr/lib/libSystem.B.tbd");
