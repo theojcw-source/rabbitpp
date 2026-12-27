@@ -4173,7 +4173,9 @@ struct Preprocessor {
             String v = d.sym == builtin_syms[BCounter] ? std::to_string(next_counter) : value_of(d.sym);
             StringView want = StringView(d.value).substr(cond);
             if (want == "\x03") return v == "\x01" || v == first_value(n, d.sym);
-            return v == want || (want == "\x02" && v != "\x01");
+            bool ok = v == want || (want == "\x02" && v != "\x01");
+            if (!ok && std::getenv("FTL_READS")) std::fprintf(stderr, "relu read %u : %s vaut [%s], etait [%s]\n", n, String(interner().name(d.sym)).c_str(), v.c_str(), String(want).c_str());
+            return ok;
         });
     }
     bool has_pragma_once(u32 file) {
@@ -4196,6 +4198,8 @@ struct Preprocessor {
         if (file_state.size() <= id) file_state.resize(program_files->id_file.size(), 0);
         if (file_state[id]) return file_state[id];
         file_state[id] = 1;
+        // Apple's headers are the same for every file: a static of theirs needs no copy per file.
+        if (lex_options.objc && diag_line_in_system_header(program_files->first_line[program_files->id_file[id]] + 1)) return 1;
         TokenSpan s = file_span(file);
         Vec<u8> braces;
         usize inside = 0, parens = 0;
@@ -4366,6 +4370,10 @@ struct Preprocessor {
                         same = r.n;
                         break;
                     }
+        if (std::getenv("FTL_READS") && !skip && !same)
+            if (auto it = file_reads.find(id); it != file_reads.end())
+                for (const FileRead& r : it->second)
+                    std::fprintf(stderr, "pas partage read %u fichier %u garde %d once %d ctx %d deps %d nested %d plain %d\n", r.n, id, int(g), int(po), r.ctx == include_ctx, deps_hold(r.deps, r.n), nested_hold(r.n), plain_hold(r.n));
         u32 hit = g || po ? same : 0;
         u32 n = hit;
         if (auto u = unit_read_of.find(id); !n && u != unit_read_of.end() && !reread) n = u->second;

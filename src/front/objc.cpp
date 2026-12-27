@@ -1231,8 +1231,29 @@ struct ObjC {
         for (const Token& k : r) stars += k.kind == Tok::Star;
         return name(r[i]) == "id" ? !stars : r.back().kind == Tok::Star && r[r.size() - 2].kind != Tok::Star;
     }
-    void sender(Toks& out, const Method& m, const String& cls, char kind, bool on_class = false) {
-        if (m.ret.empty()) return;
+    // The same method declared elsewhere, first: a file before this one may send it.
+    UnorderedMap<String, Vec<const Method*>> by_selector;
+    const Method& earliest(const Method& m) {
+        if (by_selector.empty())
+            for (const String& n : order)
+                for (const Method& x : classes[n].methods) by_selector[x.sel].push_back(&x);
+        auto same = [](const Toks& a, const Toks& b) {
+            if (a.size() != b.size()) return false;
+            for (usize k = 0; k < a.size(); ++k)
+                if (a[k].kind != b[k].kind || (a[k].kind == Tok::Ident && a[k].sym != b[k].sym)) return false;
+            return true;
+        };
+        const Method* best = &m;
+        for (const Method* x : by_selector[m.sel]) {
+            bool ok = x->at < best->at && x->cls == m.cls && x->variadic == m.variadic && x->related == m.related && x->params.size() == m.params.size() && same(x->ret, m.ret);
+            for (usize k = 0; ok && k < m.params.size(); ++k) ok = same(x->params[k].type, m.params[k].type);
+            if (ok) best = x;
+        }
+        return *best;
+    }
+    void sender(Toks& out, const Method& given, const String& cls, char kind, bool on_class = false) {
+        if (given.ret.empty()) return;
+        const Method& m = !given.variadic && later_types(given) ? earliest(given) : given;
         SrcLoc loc = m.ret[0].loc();
         auto type_of = [&](Toks& to, const Toks& ty) {
             if (ty.size() == 1 && name(ty[0]) == "instancetype") text(to, cls + "*", loc);
@@ -1254,17 +1275,17 @@ struct ObjC {
                           + (stat ? "Class c__," : "") + (sup ? "Class u__," : "") + "A__&&... a__)" + (stat ? "" : "const") + "{return " + n + "<__ftl_first<A__...>>::go(" + given
                           + (sup ? ",u__" : "") + ",static_cast<A__&&>(a__)...);}", loc);
             Toks to;
-            text(to, "template<class> struct " + n + "{static __ftl_t<", loc);
+            text(to, "template<class> struct " + n + "{static __ftl_t<", common);
             result(to);
-            text(to, "> go(void* t__" + String(sup ? ",Class u__" : ""), loc);
+            text(to, "> go(void* t__" + String(sup ? ",Class u__" : ""), common);
             for (usize k = 0; k < m.params.size(); ++k) {
-                text(to, ",__ftl_t<", loc);
+                text(to, ",__ftl_t<", common);
                 type_of(to, m.params[k].type);
-                text(to, "> a" + std::to_string(k), loc);
+                text(to, "> a" + std::to_string(k), common);
             }
-            text(to, "){", loc);
-            body(to, m, type_of, sup, "t__", loc, gives, result);
-            text(to, "};", loc);
+            text(to, "){", common);
+            body(to, m, type_of, sup, "t__", common, gives, result);
+            text(to, "};", common);
             late_defs.push_back({m.at, std::move(to)});
             return;
         }
@@ -1461,7 +1482,8 @@ struct ObjC {
         usize system_end = own;
         for (usize i = own; i < t.size() && system_end == own; ++i)
             if (is(i, "__ftl_system_end")) system_end = i;
-        if (system_end != own) common = t[system_end].loc();
+        bool marked = system_end != own;
+        if (marked) common = t[system_end].loc();
         else for (usize i = t.size() - 1; i > own; --i)
             if (in_system(t[i].loc().line)) {
                 system_end = i;
@@ -1471,6 +1493,10 @@ struct ObjC {
             usize start = from;
             int d = 0;
             for (usize i = from; i + 1 < t.size(); ++i) {
+                if (marked && i > system_end) {
+                    first = i + 1;       // after its `;`
+                    break;
+                }
                 if (!d && i > from && (t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::RBrace) && t[i].kind != Tok::Semi) start = i;
                 if (is(i, "@")) {
                     StringView w = name(t[i + 1]);
