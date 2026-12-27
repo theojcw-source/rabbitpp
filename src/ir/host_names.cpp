@@ -13,7 +13,7 @@ bool host_callable(const Func* f) {
             || (t->kind == TypeKind::Ref && t->base->is_struct() && trivially_copyable(t->base));
     };
     Type* r = f->ty->base;
-    return f->body && !f->runtime && !f->va && !f->ty->variadic && !f->dispatcher && !f->hidden
+    return f->body && !f->runtime && !f->va && !f->ty->variadic && !f->dispatcher && (!f->hidden || (f->hidden == 1 && f->ty->base->is_struct()))
         && (r->kind == TypeKind::Void || (r->is_scalar() && r->size <= 8) || (r->is_struct() && trivially_copyable(r)))
         && std::ranges::all_of(f->ty->params, fits);
 }
