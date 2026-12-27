@@ -140,7 +140,11 @@ class ExtFolder {
                 return 0;
             case Op::Copy: return c(0);
             case Op::VOp: {
-                if (!target_has_x86_vector_ops) return F;
+                if (!target_has_x86_vector_ops) {
+                    u32 e = u32(i->imm);  // umov of a byte or of two; nothing is known of the others
+                    if (!target_has_neon_ops || (e & 0xffe0fc00) != 0x0e003c00) return 0;
+                    return e >> 16 & 1 ? F & ~0xffull : e >> 17 & 1 ? F & ~0xffffull : 0;
+                }
                 int lanes = x86_vop_mask_lanes(i->imm);
                 return lanes && lanes < 64 ? F & ~((1ull << lanes) - 1) : 0;
             }
