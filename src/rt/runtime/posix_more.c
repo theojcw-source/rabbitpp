@@ -681,11 +681,14 @@ sem_t* sem_open(const char* name, int flags, ...) {
     va_end(ap);
     if (v > 0x7fffffffu) return errno = 22, (sem_t*)0;
     char tmp[] = "/dev/shm/sem.XXXXXX";
-    if ((fd = __ftl_mktemp(tmp, 0, 0x80000)) < 0) return 0;
+    int se = errno;
+    if (__ftl_mktemp(tmp, 2, 0) < 0) return 0;
+    errno = se;
+    if ((fd = open(tmp, 02000302, mode & 0777)) < 0) return 0;
     sem_t init;
     memset(&init, 0, sizeof init);
     init.__val = (int)v;
-    int ok = write(fd, &init, sizeof init) == (long)sizeof init && fchmod(fd, mode & 0777) == 0;
+    int ok = write(fd, &init, sizeof init) == (long)sizeof init;
     ok = ok && linkat(-100, tmp, -100, path, 0) == 0;
     int e = errno;
     unlink(tmp);

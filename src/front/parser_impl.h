@@ -5856,6 +5856,10 @@ class Parser : TokenCursor, ParseState, SoftState {
     Vec<OuterBody> outer_bodies_;
     u32 member_fn_depth_ = 0;
     Type* member_fn_class_ = nullptr;
+    bool block_type_in_method(const Entry* e) const {
+        return cur_class_ && cur_class_ == member_fn_class_ && e && e->depth > member_fn_depth_
+            && e->kind == EntryKind::Type;
+    }
     bool outside_member_fn(const Entry* e, u32 sym) const {
         if (e->depth == 0) return true;
         if (!cur_class_ || (cur_class_ == member_fn_class_ && e->depth > member_fn_depth_)) return false;

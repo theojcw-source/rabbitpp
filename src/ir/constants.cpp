@@ -1601,7 +1601,9 @@ bool image_before(Addressed& ad, const Inst* x, const Inst* at, const Inst* cons
         return u->block == b && ad.pos[u->id] < ad.pos[end->id] ? ad.pos[u->id] : b->insts.size();
     };
     Vec<Pair<usize, Pair<Inst*, i64>>> events;
+    bool consumed = false;
     for (auto [u, off] : it->second) {
+        if (u == consumer && exchange(consumed, true)) return false;
         if (u == consumer || (u->op == Op::Load && ad.of(u->ops[0]))) continue;
         usize p = before(u, at);
         if (p >= b->insts.size()) return false;

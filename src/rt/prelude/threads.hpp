@@ -1462,9 +1462,11 @@ template <class T> class shared_future : public __ftl_fbase<T> {
     return *this;
   }
   shared_future& operator=(const shared_future& o) noexcept {
-    if (o.__s) __builtin_ftl_asm(14 | 8 << 8, 0, &o.__s->refs, 1 __FTL_ORDER(0));
-    __ftl_fstate_drop(this->__s);
-    this->__s = o.__s;
+    if (this != &o) {
+      if (o.__s) __builtin_ftl_asm(14 | 8 << 8, 0, &o.__s->refs, 1 __FTL_ORDER(0));
+      __ftl_fstate_drop(this->__s);
+      this->__s = o.__s;
+    }
     return *this;
   }
   ~shared_future() { __ftl_fstate_drop(this->__s); }

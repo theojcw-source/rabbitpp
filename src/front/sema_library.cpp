@@ -1957,7 +1957,8 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         return comma(comma(set, push), last_elem(pv));
     }
     if (name == "push_back") {
-        Expr* x = as_const_source(arg_at(args, 0));
+        Expr* x = arg_at(args, 0);
+        if (same_type(Types::unqual(et), Types::unqual(unref(x->ty)))) x = as_const_source(x);
         if (Expr* e = cxx() && x->kind == ExprKind::InitList ? list_ref_elem(ref(et), x) : nullptr)
             x = e;
         if (cxx() && et->is_class() && has_user_ctor(et)

@@ -256,14 +256,30 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
                             if (x->op >= Op::SExt8 && x->op <= Op::ZExt16)
                                 return leaves(x->op <= Op::ZExt8, x->op == Op::SExt8 || x->op == Op::SExt16);
                             bool narrow_mem = x->mem == Ty::I8 || x->mem == Ty::I16;
-                            if (x->op == Op::Arg || x->op == Op::Call)
+                            if (x->op == Op::Arg || x->op == Op::Call || x->op == Op::Load)
                                 return !narrow_mem || leaves(x->mem == Ty::I8, x->mem_signed);
-                            if (x->op == Op::Load) return narrow_mem && leaves(x->mem == Ty::I8, x->mem_signed);
-                            if (x->op == Op::Mul) return true;
-                            if (x->op != Op::Phi && x->op != Op::Select) return false;
+                            if (x->ty != Ty::I32 && x->ty != Ty::I64) return true;
+                            if (is_compare(x->op)) return false;
+                            auto at = [&](usize j) { return rep.resolve(x->ops[j]); };
+                            bool two = x->ops.size() == 2 && x->ops[0] && x->ops[1];
+                            i64 w = x->ty == Ty::I32 ? 32 : 64, k = two && at(1)->is_const() ? at(1)->imm : -1;
+                            if (x->op == Op::Shr && k > 0 && k < w) return i64((u64{1} << (w - k)) - 1) > hi;
+                            if (x->op == Op::Sar && k > 0 && k < w)
+                                return -i64(u64{1} << (w - 1 - k)) < lo || i64((u64{1} << (w - 1 - k)) - 1) > hi;
+                            if (x->op == Op::URem && k > 0) return k - 1 > hi;
+                            if (x->op == Op::And && k >= 0 && k <= hi) return false;
                             if (depth == 0) return true;
-                            for (usize k = x->op == Op::Select ? 1 : 0; k < x->ops.size(); ++k)
-                                if (x->ops[k] && self(self, rep.resolve(x->ops[k]), depth - 1)) return true;
+                            if (two && x->op == Op::And && lo == 0)
+                                return self(self, at(0), depth - 1) && self(self, at(1), depth - 1);
+                            if (two && (x->op == Op::And || x->op == Op::Or || x->op == Op::Xor))
+                                return self(self, at(0), depth - 1) || self(self, at(1), depth - 1);
+                            if (!x->ops.empty() && x->ops[0]
+                                && (x->op == Op::Trunc || x->op == Op::SExt || (x->op == Op::ZExt && lo == 0)
+                                    || (x->op == Op::Not && lo < 0)))
+                                return self(self, at(0), depth - 1);
+                            if (x->op != Op::Phi && x->op != Op::Select) return true;
+                            for (usize j = x->op == Op::Select ? 1 : 0; j < x->ops.size(); ++j)
+                                if (x->ops[j] && self(self, rep.resolve(x->ops[j]), depth - 1)) return true;
                             return false;
                         };
                         if (other_way(other_way, v, 3)) v = convert(i, same, v->ty, v);

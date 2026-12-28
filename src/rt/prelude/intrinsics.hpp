@@ -775,23 +775,27 @@ __FTLG_V2(_mm_movelh_ps, __m128, 0x14)
 #define __ftl_shufps256(__ftl_N, __ftl_a_arg, __ftl_b_arg) ({ __m256 __ftl_a_ = (__ftl_a_arg); __m256 __ftl_b_ = (__ftl_b_arg); __m256 r; __builtin_ftl_vop(0xC6 | __FTL_NP | __FTL_Y | __FTL_EIMM((__ftl_N)), &r, &__ftl_a_, &__ftl_b_); r; })
 #define __ftl_shufpd256(__ftl_N, __ftl_a_arg, __ftl_b_arg) ({ __m256d __ftl_a_ = (__ftl_a_arg); __m256d __ftl_b_ = (__ftl_b_arg); __m256d r; __builtin_ftl_vop(0xC6 | __FTL_Y | __FTL_EIMM((__ftl_N) & 15), &r, &__ftl_a_, &__ftl_b_); r; })
 inline double _mm_cvtsd_f64(__m128d a) { return __builtin_ftl_vtof(8, &a); }
+inline float __ftl_loadf(const void* p) { float x; __builtin_memcpy(&x, p, 4); return x; }
+inline double __ftl_loadd(const void* p) { double x; __builtin_memcpy(&x, p, 8); return x; }
+inline void __ftl_storef(void* p, float x) { __builtin_memcpy(p, &x, 4); }
+inline void __ftl_stored(void* p, double x) { __builtin_memcpy(p, &x, 8); }
 inline __m128 _mm_load_ps(const float* p) { return _mm_loadu_ps(p); }
 inline __m128d _mm_load_pd(const double* p) { return _mm_loadu_pd(p); }
-inline __m128 _mm_load1_ps(const float* p) { return _mm_set1_ps(*p); }
-inline __m128 _mm_load_ps1(const float* p) { return _mm_set1_ps(*p); }
-inline __m128d _mm_load1_pd(const double* p) { return _mm_set1_pd(*p); }
-inline __m128 _mm_load_ss(const float* p) { return _mm_set_ss(*p); }
-inline __m128d _mm_load_sd(const double* p) { return _mm_set_sd(*p); }
+inline __m128 _mm_load1_ps(const float* p) { return _mm_set1_ps(__ftl_loadf(p)); }
+inline __m128 _mm_load_ps1(const float* p) { return _mm_set1_ps(__ftl_loadf(p)); }
+inline __m128d _mm_load1_pd(const double* p) { return _mm_set1_pd(__ftl_loadd(p)); }
+inline __m128 _mm_load_ss(const float* p) { return _mm_set_ss(__ftl_loadf(p)); }
+inline __m128d _mm_load_sd(const double* p) { return _mm_set_sd(__ftl_loadd(p)); }
 inline void _mm_store_ps(float* p, __m128 a) { _mm_storeu_ps(p, a); }
 inline void _mm_store_pd(double* p, __m128d a) { _mm_storeu_pd(p, a); }
-inline void _mm_store_ss(float* p, __m128 a) { *p = _mm_cvtss_f32(a); }
-inline void _mm_store_sd(double* p, __m128d a) { *p = _mm_cvtsd_f64(a); }
+inline void _mm_store_ss(float* p, __m128 a) { __ftl_storef(p, _mm_cvtss_f32(a)); }
+inline void _mm_store_sd(double* p, __m128d a) { __ftl_stored(p, _mm_cvtsd_f64(a)); }
 inline __m256 _mm256_load_ps(const float* p) { return _mm256_loadu_ps(p); }
 inline __m256d _mm256_load_pd(const double* p) { return _mm256_loadu_pd(p); }
 inline void _mm256_store_ps(float* p, __m256 a) { _mm256_storeu_ps(p, a); }
 inline void _mm256_store_pd(double* p, __m256d a) { _mm256_storeu_pd(p, a); }
-inline __m256 _mm256_broadcast_ss(const float* p) { return _mm256_set1_ps(*p); }
-inline __m256d _mm256_broadcast_sd(const double* p) { return _mm256_set1_pd(*p); }
+inline __m256 _mm256_broadcast_ss(const float* p) { return _mm256_set1_ps(__ftl_loadf(p)); }
+inline __m256d _mm256_broadcast_sd(const double* p) { return _mm256_set1_pd(__ftl_loadd(p)); }
 __FTLG_FY1(cvtepi32_ps, __m128, __m128i, __m256, __m256i, 0x5B | __FTL_NP | __FTL_EUN)
 __FTLG_FY1(cvtps_epi32, __m128i, __m128, __m256i, __m256, 0x5B | __FTL_EUN) __FTLG_FY1(cvttps_epi32, __m128i, __m128, __m256i, __m256, 0x5B | 2048 | __FTL_EUN)
 inline __m128 _mm256_castps256_ps128(__m256 a) { return _mm_castsi128_ps(_mm256_castsi256_si128(_mm256_castps_si256(a))); }
@@ -823,20 +827,20 @@ inline __m128 _mm_undefined_ps() { return _mm_setzero_ps(); }
 inline __m128d _mm_undefined_pd() { return _mm_setzero_pd(); }
 inline __m256 _mm256_undefined_ps() { return _mm256_setzero_ps(); }
 inline __m256d _mm256_undefined_pd() { return _mm256_setzero_pd(); }
-inline __m128 _mm_loadr_ps(const float* p) { return _mm_setr_ps(p[3], p[2], p[1], p[0]); }
-inline void _mm_storer_ps(float* p, __m128 a) { for (int i = 0; i < 4; i++) p[i] = a.__ftl_v[3 - i]; }
-inline void _mm_store1_ps(float* p, __m128 a) { for (int i = 0; i < 4; i++) p[i] = a.__ftl_v[0]; }
+inline __m128 _mm_loadr_ps(const float* p) { return _mm_setr_ps(__ftl_loadf(p + 3), __ftl_loadf(p + 2), __ftl_loadf(p + 1), __ftl_loadf(p)); }
+inline void _mm_storer_ps(float* p, __m128 a) { for (int i = 0; i < 4; i++) __ftl_storef(p + i, a.__ftl_v[3 - i]); }
+inline void _mm_store1_ps(float* p, __m128 a) { for (int i = 0; i < 4; i++) __ftl_storef(p + i, a.__ftl_v[0]); }
 inline void _mm_store_ps1(float* p, __m128 a) { _mm_store1_ps(p, a); }
-inline __m128d _mm_loadr_pd(const double* p) { return _mm_setr_pd(p[1], p[0]); }
-inline void _mm_storer_pd(double* p, __m128d a) { p[0] = a.__ftl_v[1], p[1] = a.__ftl_v[0]; }
-inline void _mm_store1_pd(double* p, __m128d a) { p[0] = p[1] = a.__ftl_v[0]; }
+inline __m128d _mm_loadr_pd(const double* p) { return _mm_setr_pd(__ftl_loadd(p + 1), __ftl_loadd(p)); }
+inline void _mm_storer_pd(double* p, __m128d a) { __ftl_stored(p, a.__ftl_v[1]), __ftl_stored(p + 1, a.__ftl_v[0]); }
+inline void _mm_store1_pd(double* p, __m128d a) { __ftl_stored(p, a.__ftl_v[0]), __ftl_stored(p + 1, a.__ftl_v[0]); }
 inline void _mm_store_pd1(double* p, __m128d a) { _mm_store1_pd(p, a); }
 inline __m128 _mm_move_ss(__m128 a, __m128 b) { __m128 t, r; __builtin_ftl_vop(0xC6 | 3072 | __FTL_EIMM(0x50), &t, &b, &a); __builtin_ftl_vop(0xC6 | 3072 | __FTL_EIMM(0xE8), &r, &t, &a); return r; }
 inline __m128d _mm_move_sd(__m128d a, __m128d b) { __m128d r; __builtin_ftl_vop(0xC6 | __FTL_EIMM(2), &r, &b, &a); return r; }
-inline __m128d _mm_loadh_pd(__m128d a, const double* p) { __m128d h = __ftl_sd(*p), r; __builtin_ftl_vop(0x14, &r, &a, &h); return r; }
-inline __m128d _mm_loadl_pd(__m128d a, const double* p) { return _mm_move_sd(a, __ftl_sd(*p)); }
-inline void _mm_storeh_pd(double* p, __m128d a) { __m128d h; __builtin_ftl_vop(0x15, &h, &a, &a); *p = _mm_cvtsd_f64(h); }
-inline void _mm_storel_pd(double* p, __m128d a) { *p = _mm_cvtsd_f64(a); }
+inline __m128d _mm_loadh_pd(__m128d a, const double* p) { __m128d h = __ftl_sd(__ftl_loadd(p)), r; __builtin_ftl_vop(0x14, &r, &a, &h); return r; }
+inline __m128d _mm_loadl_pd(__m128d a, const double* p) { return _mm_move_sd(a, __ftl_sd(__ftl_loadd(p))); }
+inline void _mm_storeh_pd(double* p, __m128d a) { __m128d h; __builtin_ftl_vop(0x15, &h, &a, &a); __ftl_stored(p, _mm_cvtsd_f64(h)); }
+inline void _mm_storel_pd(double* p, __m128d a) { __ftl_stored(p, _mm_cvtsd_f64(a)); }
 __FTLG_FY1(rcp_ps, __m128, __m128, __m256, __m256, 0x53 | 3072 | __FTL_EUN) __FTLG_V1(_mm_rcp_ss, __m128, __m128, 0x53 | 2048)
 __FTLG_V1(_mm_rsqrt_ss, __m128, __m128, 0x52 | 2048)
 #define __FTL_CMPS(n, e)                                                                                          \
@@ -882,8 +886,8 @@ inline void _mm_stream_ps(float* p, __m128 a) { __builtin_memcpy(p, &a, 16); }
 inline void _mm_stream_pd(double* p, __m128d a) { __builtin_memcpy(p, &a, 16); }
 inline void _mm256_stream_ps(float* p, __m256 a) { __builtin_memcpy(p, &a, 32); }
 inline void _mm256_stream_pd(double* p, __m256d a) { __builtin_memcpy(p, &a, 32); }
-inline void _mm_stream_si32(int* p, int a) { *p = a; }
-inline void _mm_stream_si64(long long* p, long long a) { *p = a; }
+inline void _mm_stream_si32(int* p, int a) { __builtin_memcpy(p, &a, 4); }
+inline void _mm_stream_si64(long long* p, long long a) { __builtin_memcpy(p, &a, 8); }
 inline __m128i _mm_stream_load_si128(void* p) { __m128i r; __builtin_memcpy(&r, p, 16); return r; }
 inline void _mm_storeu_si32(void* p, __m128i a) { __builtin_memcpy(p, &a, 4); }
 inline void _mm_storeu_si16(void* p, __m128i a) { __builtin_memcpy(p, &a, 2); }
@@ -899,7 +903,7 @@ __FTLG_V2(_mm_addsub_ps, __m128, 0xD0 | 1024) __FTLG_V2(_mm_addsub_pd, __m128d, 
 __FTLG_V2(_mm_hsub_pd, __m128d, 0x7D) __FTLG_FY1(movehdup_ps, __m128, __m128, __m256, __m256, 0x16 | 2048 | __FTL_EUN)
 __FTLG_FY1(moveldup_ps, __m128, __m128, __m256, __m256, 0x12 | 2048 | __FTL_EUN)
 __FTLG_FY1(movedup_pd, __m128d, __m128d, __m256d, __m256d, 0x12 | 1024 | __FTL_EUN)
-inline __m128d _mm_loaddup_pd(const double* p) { return _mm_setr_pd(*p, *p); }
+inline __m128d _mm_loaddup_pd(const double* p) { double x = __ftl_loadd(p); return _mm_setr_pd(x, x); }
 #define __ftl_blendps(__ftl_N, __ftl_a_arg, __ftl_b_arg) ({ __m128 __ftl_a_ = (__ftl_a_arg); __m128 __ftl_b_ = (__ftl_b_arg); __m128 r; __builtin_ftl_vop(__FTL_E3A(0x0C) | __FTL_EIMM((__ftl_N)), &r, &__ftl_a_, &__ftl_b_); r; })
 #define __ftl_blendpd(__ftl_N, __ftl_a_arg, __ftl_b_arg) ({ __m128d __ftl_a_ = (__ftl_a_arg); __m128d __ftl_b_ = (__ftl_b_arg); __m128d r; __builtin_ftl_vop(__FTL_E3A(0x0D) | __FTL_EIMM((__ftl_N)), &r, &__ftl_a_, &__ftl_b_); r; })
 #define __ftl_blendps256(__ftl_N, __ftl_a_arg, __ftl_b_arg) ({ __m256 __ftl_a_ = (__ftl_a_arg); __m256 __ftl_b_ = (__ftl_b_arg); __m256 r; __builtin_ftl_vop(__FTL_E3A(0x0C) | __FTL_Y | __FTL_EIMM((__ftl_N)), &r, &__ftl_a_, &__ftl_b_); r; })
@@ -976,7 +980,7 @@ inline __m256 _mm256_permute2f128_ps(__m256 a, __m256 b, int m) { __m256 r; for 
 inline __m256d _mm256_permute2f128_pd(__m256d a, __m256d b, int m) { __m256d r; for (int h = 0; h < 2; h++) { int s = m >> (4 * h); for (int i = 0; i < 2; i++) r.__ftl_vy[2 * h + i] = s & 8 ? 0.0 : (s & 2 ? b : a).__ftl_vy[2 * (s & 1) + i]; } return r; }
 inline __m256 _mm256_insertf128_ps(__m256 a, __m128 b, int i) { __builtin_memcpy((char*)&a + 16 * (i & 1), &b, 16); return a; }
 inline __m256d _mm256_insertf128_pd(__m256d a, __m128d b, int i) { __builtin_memcpy((char*)&a + 16 * (i & 1), &b, 16); return a; }
-inline __m128 _mm_broadcast_ss(const float* p) { return _mm_set1_ps(*p); }
+inline __m128 _mm_broadcast_ss(const float* p) { return _mm_set1_ps(__ftl_loadf(p)); }
 inline __m256 _mm256_broadcast_ps(const __m128* p) { __m128 x; __builtin_memcpy(&x, p, 16); return _mm256_set_m128(x, x); }
 inline __m256d _mm256_broadcast_pd(const __m128d* p) { __m128d x; __builtin_memcpy(&x, p, 16); return _mm256_set_m128d(x, x); }
 __FTLG_V1(_mm256_broadcastss_ps, __m256, __m128, __FTL_E38(0x18) | __FTL_EUN | __FTL_L | __FTL_D256)
@@ -1294,8 +1298,8 @@ inline unsigned __builtin_ia32_crc32hi(unsigned c, unsigned short v) { return _m
 inline unsigned __builtin_ia32_crc32si(unsigned c, unsigned v) { return _mm_crc32_u32(c, v); }
 inline unsigned long long __builtin_ia32_crc32di(unsigned long long c, unsigned long long v) { return _mm_crc32_u64(c, v); }
 typedef struct __m64 { long long __ftl_m; } __m64;
-inline __m128 _mm_loadh_pi(__m128 a, const __m64* p) { __m128d h = __ftl_sd(*(const double*)p), r; __builtin_ftl_vop(0x14, &r, &a, &h); return _mm_castpd_ps(r); }
-inline __m128 _mm_loadl_pi(__m128 a, const __m64* p) { __m128d l = __ftl_sd(*(const double*)p), r; __builtin_ftl_vop(0xC6 | __FTL_EIMM(2), &r, &l, &a); return _mm_castpd_ps(r); }
+inline __m128 _mm_loadh_pi(__m128 a, const __m64* p) { __m128d h = __ftl_sd(__ftl_loadd(p)), r; __builtin_ftl_vop(0x14, &r, &a, &h); return _mm_castpd_ps(r); }
+inline __m128 _mm_loadl_pi(__m128 a, const __m64* p) { __m128d l = __ftl_sd(__ftl_loadd(p)), r; __builtin_ftl_vop(0xC6 | __FTL_EIMM(2), &r, &l, &a); return _mm_castpd_ps(r); }
 inline void _mm_storeh_pi(__m64* p, __m128 a) { __m128 h; __builtin_ftl_vop(0x15, &h, &a, &a); __builtin_memcpy(p, &h, 8); }
 inline void _mm_storel_pi(__m64* p, __m128 a) { __builtin_memcpy(p, &a, 8); }
 int __builtin_ftl_avx2(void);

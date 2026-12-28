@@ -1181,6 +1181,7 @@ void Parser::member_template(Type* cls, TemplateDef* pre) {
             const Token& o = toks_[k + 1];
             StringView on = o.kind == Tok::Ident ? interner().name(o.sym) : "";
             bool conversion = (o.kind == Tok::Ident && on != "new" && on != "delete" && on != "co_await")
+                || o.kind == Tok::ColonColon
                 || (o.kind != Tok::Ident && o.kind != Tok::StrLit && !(o.kind >= Tok::LParen && o.kind <= Tok::Ellipsis));
             td->name = conversion ? interner().intern("operator ") : operator_name_at(k);
             if (friend_decl) add_friend(cls->sd, td->name);
@@ -3920,8 +3921,9 @@ Type* Parser::nttp_int_type_of(TemplateDef* td, const TParamDef* tp) {
         if (toks_[k].kind != Tok::Ident && toks_[k].kind != Tok::ColonColon) return nullptr;
         if (toks_[k].kind == Tok::Ident && tparam_index(td, toks_[k].sym) != SIZE_MAX) return nullptr;
         if (td->owner && td->owner->is_struct()) return nttp_type_parsed(td, tp);
-        usize sv_pos = pos_;
-        u32 sv_ns = cur_ns_;
+        SavedState st = save();
+        push_floor_scope();
+        cur_class_ = body_class_ = nullptr;
         pos_ = k;
         cur_ns_ = td->ns;
         usize qe;
@@ -3938,8 +3940,8 @@ Type* Parser::nttp_int_type_of(TemplateDef* td, const TParamDef* tp) {
             pos_ = s;
             softly([&] { return (t = type_name()) != nullptr; });
         }
-        pos_ = sv_pos;
-        cur_ns_ = sv_ns;
+        pop_scope();
+        restore(st);
         if (!e && q == -1 && toks_[k].kind == Tok::Ident && toks_[k + 1].kind != Tok::ColonColon
             && toks_[k + 1].kind != Tok::Lt)
             e = lookup(toks_[k].sym);

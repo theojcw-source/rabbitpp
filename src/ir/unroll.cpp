@@ -902,6 +902,7 @@ class FullUnroller {
             if (!walk_begin) return false;
         } else if (cmp->op == Op::Slt && allow_side_exits && cmp->ops[1]->op == Op::Add
                    && cmp->ops[1]->ops[1]->is_const() && cmp->ops[0]->op == Op::Add
+                   && cmp->ops[0]->nsw && cmp->ops[1]->nsw
                    && cmp->ops[0]->ops[1]->is_const() && cmp->ops[0]->ops[1]->imm > 0
                    && cmp->ops[0]->ops[0]->op == Op::Phi && cmp->ops[0]->ops[0]->block == h
                    && cmp->ops[0]->ops[0]->ops[h->preds[0] == c.pre ? 0 : 1] == cmp->ops[1]->ops[0]) {

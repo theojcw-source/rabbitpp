@@ -1078,9 +1078,10 @@ struct ConstEval {
                 globals[v] = b;
                 return ptr_of(b, 0);
             }
-            u32 b = new_lasting_block(v->ty->size);
+            usize size = max<usize>(v->cdata().size(), v->ty->size);
+            u32 b = new_lasting_block(size);
             if (!ok) return 0;
-            if (v->ty->size) std::memcpy(data(b), v->cdata().data(), v->ty->size);
+            if (size) std::memcpy(data(b), v->cdata().data(), size);
             mem[b].written = true;
             mem[b].named = true;
             mem[b].frozen = true;
@@ -1246,6 +1247,11 @@ struct ConstEval {
                 return true;
         return false;
     }
+    bool touch_empty(i64 dst, Type* t) {
+        if (!t->is_struct() || !t->size || !p->empty_class(t)) return false;
+        at(dst, t->size, true);
+        return true;
+    }
     i64 eval(Expr* e) {
         cur = e;
         if (++steps > max_steps) return step_limit(), 0;
@@ -1330,7 +1336,11 @@ struct ConstEval {
                     eval(e->a);
                     return 0;
                 }
-                if (ptr_to_int(e)) return fail(), 0;
+                if (ptr_to_int(e)) {
+                    i64 v = eval(e->a);
+                    if (!ok || blk_of(v) < mem.size() || (v && e->a->ty->base->kind == TypeKind::Func)) return fail(), 0;
+                    return convert(e, v);
+                }
                 return convert(e, eval(e->a));
             }
             case ExprKind::Neg: {
@@ -1362,14 +1372,15 @@ struct ConstEval {
                 if (e->b->kind == ExprKind::InitList) {
                     i64 dst = addr(e->a);
                     if (e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->a->ty)) return dst;
-                    zero(dst, e->a->ty->size);
+                    if (!touch_empty(dst, e->a->ty)) zero(dst, e->a->ty->size);
                     init_list(dst, e->a->ty, e->b);
                     return dst;
                 }
                 if (e->ty->is_aggregate()) {
                     i64 src = eval(e->b);
                     i64 dst = addr(e->a);
-                    if (!(e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->ty)))
+                    if (!(e->a->kind == ExprKind::Member && overlapped_empty(e->a->a->ty, e->a->ival, e->ty))
+                        && !touch_empty(dst, e->ty))
                         copy(dst, src, e->ty->size);
                     return dst;
                 }
