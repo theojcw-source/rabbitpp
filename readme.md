@@ -27,6 +27,7 @@ You need an installed `ftlc` and Apple's command line tools.
 ./build-mac.sh                  # gives build/rabbitpp
 ./rabbit++ -O2 hello.mm -o hello
 tests/run-mac.sh                # compares with clang
+tests/bench/run-mac.sh          # times loops against clang and FTLC
 ```
 
 ## Test results
@@ -70,7 +71,8 @@ channels, sums of floats added in order, short loops over the channels of a pixe
 floats grouped into NEON vectors (SLP), likewise; doubles that stay in floating-point registers when they are copied as
 eight bytes; roundings and conversions to integers in one instruction; loops in place of more tail recursions.
 
-FTLC 0.5.1 has its own NEON vectorizer. Both are kept: Rabbit++'s runs first, FTLC's takes the loops it leaves.
+FTLC 0.5.1 has its own NEON vectorizer. Both are kept: FTLC's runs first, as its simple loops were
+up to 3.5 times as fast on the Mac it was timed on, and Rabbit++'s takes the loops it leaves, such as pixels and ordered sums.
 
 The vectorizer is new. The test suites above pass with it, and `tests/loops` compares each of its cases with clang, but
 the application's own tests have not been run again with it.

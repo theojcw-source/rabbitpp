@@ -48,7 +48,7 @@ NI void f_two(u8*d,u8*e,const u8*a,long n){ for(long i=0;i<n;i++){ d[i]=a[i]+1; 
 NI void f_uni(s32*d,const s32*a,const s32*k,long n){ for(long i=0;i<n;i++) d[i]=a[i]*k[0]+k[1]; }
 NI void f_ptr(u8*d,const u8*a,long n){ const u8*p=a; u8*q=d; for(long i=0;i<n;i++){ *q++=*p++ + 3; } }
 NI void f_int(s32*d,const s32*a,int n){ for(int i=0;i<n;i++) d[i]=a[i]+i; }
-NI long f_last(s32*d,const s32*a,long n){ long t=0; for(long i=0;i<n;i++){ t=a[i]*2; d[i]=(s32)t; } return t; }
+NI long f_last(s32*d,const s32*a,long n){ long t=0; for(long i=0;i<n;i++){ t=(s32)((u32)a[i]*2); d[i]=(s32)t; } return t; }
 static u8 B[4][600]; static u64 seed=88172645463325252ull;
 static void fill(void){ for(int k=0;k<4;k++) for(int i=0;i<600;i++){ seed^=seed<<13; seed^=seed>>7; seed^=seed<<17; B[k][i]=(u8)(seed>>32); } }
 static void fillf(void){ for(int k=0;k<4;k++){ float*f=(float*)B[k]; for(int i=0;i<150;i++){ seed^=seed<<13; seed^=seed>>7; seed^=seed<<17; f[i]=(float)((int)(seed>>40)%4001-2000)/1000.0f; } } }

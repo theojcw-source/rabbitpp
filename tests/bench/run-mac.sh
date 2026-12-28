@@ -2,7 +2,7 @@
 # Times the loops of loops.c, built at -O2 by clang, Rabbit++ before the merge of FTLC 0.5.1, FTLC 0.5.1, and this Rabbit++.
 # Needs an installed ftlc (or FTLC=path) to build the last three; they are kept in build/bench.
 # COMPILERS="name=path ..." compares those instead, and RUN is put before each program.
-set -e
+set -e; export LC_ALL=C  # numbers with a point, whatever the language
 cd "$(dirname "$0")/../.."; out=$PWD/build/bench; mkdir -p "$out"; C=${FTLC:-ftlc}
 build() {  # name commit: builds that commit's compiler, as build-mac.sh does
   [ -x "$out/$1" ] && return; echo "building $1 ..." >&2

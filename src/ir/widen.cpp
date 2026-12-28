@@ -268,6 +268,7 @@ class Widener {
     static bool widenable(const Inst* v) {
         return v->ty == Ty::I32
             && (v->op == Op::Phi || ((v->op == Op::Add || v->op == Op::Sub || v->op == Op::Mul) && v->nsw)
+                || (target_has_neon_ops && v->op == Op::Shl && v->nsw && v->ops[1]->is_const())  // a product by 2^k
                 || (v->op == Op::Sar && v->ops[1]->is_const()));
     }
     static bool reads_low_half(const Inst* u, const Inst* v) {

@@ -5885,10 +5885,11 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
         e->erase_at(0);
     return changed;
 }
-// NEON: NeonLoops first, as it takes more loops whole; FTLC's own vectorizers then have what it left.
+// NEON: FTLC's own vectorizers first, whose loops do more turns at once; NeonLoops then has what they left.
 bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size, const Module* m) {
-    bool neon = target_has_neon_ops && neon_vectorize_loops(f);
-    return vectorize_loops_of_ftl(f, avx2, zmm, fma, size, m) || neon;
+    bool changed = vectorize_loops_of_ftl(f, avx2, zmm, fma, size, m);
+    if (target_has_neon_ops) changed |= neon_vectorize_loops(f);
+    return changed;
 }
 
 }
