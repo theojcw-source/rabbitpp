@@ -21,7 +21,7 @@ NI void guarded(int*d,const int*a,const int*ix,int n){ for(int i=0;i<n;i++) d[i]
 NI void maybe(int*d,const int*p,int n){ for(int i=0;i<n;i++){ int v=0; if(p) v=p[i]*2; d[i]=v+i; } }
 NI void some(float*d,const float*a,int n){ for(int i=0;i<n;i++) if(a[i]>0) d[i]=a[i]*2; }
 NI void twice(float*d,const float*a,int n){ for(int i=0;i<n;i++){ d[i]=a[i]*2; float v=d[i]>1?a[i]+1:d[i]*0.5f; d[i]=v; } }
-NI void chans(u8*d,const u8*s,const float*g,int n){ for(int i=0;i<n;i++) for(int c=0;c<3;c++){ float v=s[4*i+c]*g[c]; d[4*i+c]=v>255?255:(u8)v; } }
+NI void chans(u8*d,const u8*s,const float*g,int n){ for(int i=0;i<n;i++) for(int c=0;c<3;c++){ float v=s[4*i+c]*g[c]; d[4*i+c]=v<0?0:v>255?255:(u8)v; } }
 NI void mix16(u16*d,const u16*a,const u16*b,int n){ for(int i=0;i<n;i++){ int v=a[i]-b[i]; if(v<0) v=-v*2; else if(v>1000) v=1000+(v>>3); d[i]=v; } }
 static u8 A[1200],B[1200],D[1200]; static float F[300],G[300],O[300]; static double X[300],Y[300],Z[300]; static int I[300],J[300]; static u16 S[300],T[300]; static u32 h;
 static void hash(const char*name,void*p,int n){ const u8*c=p; h=2166136261u; for(int i=0;i<n;i++) h=(h^c[i])*16777619u; printf("%s %08x\n",name,h); memset(p,0,n); }

@@ -481,7 +481,9 @@ class NeonLoops {
         why_ = "memory may overlap from turn to turn";
         if (!independent()) return false;
         why_ = "left to the loop around it";
-        return !inner_ || (follows_data() && leaves_only_sums());
+        if (inner_ && !(follows_data() && leaves_only_sums())) return false;
+        find_whole_pixels();
+        return true;
     }
     // An address made of a value that the loop around this one computes, other than a counter: that loop cannot
     // be done several turns at once, so this one is, before it is unrolled into it.
@@ -504,6 +506,82 @@ class NeonLoops {
     Vec<Group> groups_;
     Vec<i32> group_of_;  // by access
     Vec<i32> access_of_;  // by instruction
+    // Every channel of a pixel is computed as the first one is: the channels need not be taken apart. Each value then
+    // holds the elements as memory does, `whole_` of them a turn, and only the first channel's instructions are kept.
+    u32 whole_ = 0;
+    Vec<u8> lead_, quad_;  // by instruction: of the first channel; a load that does not change, 2 if each channel has its own
+    u32 turns() const { return whole_ ? vf_ / whole_ : vf_; }
+    Inst* lead_of(const Group& g) const {
+        for (usize m : g.members)
+            if (accesses_[m].off == g.first) return accesses_[m].i;
+        return nullptr;
+    }
+    void find_whole_pixels() {
+        whole_ = 0;
+        if (inner_ || !reds_.empty() || !ords_.empty() || groups_.empty()) return;
+        u32 k = groups_[0].k, bits = 8;
+        if (k != 2 && k != 4) return;
+        for (const Group& g : groups_)
+            if (g.k != k || g.members.size() != k) return;
+        for (usize p = 0; p < accesses_.size(); ++p)
+            if (accesses_[p].coef && group_of_[p] < 0) return;
+        lead_.assign(usize(f_.next_id), 0), quad_.assign(usize(f_.next_id), 0);
+        int budget = 512;
+        for (const Group& g : groups_) {
+            if (!g.store) continue;
+            Inst* first = lead_of(g);
+            for (usize m : g.members) {
+                const Access& a = accesses_[m];
+                if (a.i != first && (a.i->mem != first->mem || !alike(first->ops[1], a.i->ops[1], u32((a.off - g.first) / a.size), k, budget))) return;
+            }
+        }
+        bool quads = false, wide = false;
+        for (const Inst* i : b_->insts) {
+            if (!lead_[i->id]) continue;
+            quads |= quad_[i->id] == 2;
+            const Val& v = vals_[i->id];
+            wide |= v.kind != Kind::Int && v.bits != 32;
+            bits = max<u32>(bits, v.bits);
+        }
+        for (const Access& a : accesses_) bits = max<u32>(bits, a.size * 8);
+        u32 turns = std::min(vf_, 512 / bits / k);
+        if ((quads && (wide || k != 4)) || turns < 2 || turns * k < 16 / (bits / 8)) return;
+        for (const Group& g : groups_)
+            if (turns * k * accesses_[g.members[0]].size < 4) return;
+        whole_ = k, vf_ = turns * k;
+    }
+    // y is to channel c what x is to the first one.
+    bool alike(Inst* x, Inst* y, u32 c, u32 k, int& budget) {
+        if (--budget < 0 || x == c_.iv || y == c_.iv) return false;
+        if (!in_loop(x) || !in_loop(y))
+            return x == y || (x->op == y->op && x->ty == y->ty && (x->op == Op::Const || x->op == Op::FConst) && x->imm == y->imm);
+        if (x->op != y->op || x->ty != y->ty || x->mem != y->mem || x->mem_signed != y->mem_signed) return false;
+        if (rounded_[x->id] != rounded_[y->id] || vals_[x->id].bits != vals_[y->id].bits || vals_[x->id].kind != vals_[y->id].kind) return false;
+        lead_[x->id] = 1;
+        if (x->op == Op::Load) {
+            const Access &a = accesses_[access_of_[x->id]], &b = accesses_[access_of_[y->id]];
+            i32 g = group_of_[access_of_[x->id]];
+            if (g != group_of_[access_of_[y->id]]) return false;
+            if (g >= 0) return a.off == groups_[g].first && b.off == a.off + i64(c) * a.size;
+            if (a.coef || b.coef || !same_terms(a.terms, b.terms)) return false;
+            u8 is = b.off == a.off ? 1 : 2;  // one for all channels, or one each
+            if (quad_[x->id] && quad_[x->id] != is) return false;
+            quad_[x->id] = is;
+            return is == 1 || (k == 4 && x->mem == Ty::F32 && b.off == a.off + i64(c) * 4);
+        }
+        if (x->imm != y->imm || x->ops.size() != y->ops.size()) return false;
+        auto all = [&](bool swap) {
+            for (usize o = 0; o < x->ops.size(); ++o)
+                if (!alike(x->ops[o], y->ops[swap ? 1 - o : o], c, k, budget)) return false;
+            return true;
+        };
+        if (x->op != Op::Add && x->op != Op::Mul && x->op != Op::FAdd && x->op != Op::FMul) return all(false);
+        Vec<u8> quad = quad_;
+        if (all(false)) return true;
+        quad_ = std::move(quad);
+        return all(true);
+    }
+
     // Accesses to the channels of one pixel are read together, where the first is read, and written together, where
     // the last is written.
     bool form_groups() {
@@ -964,6 +1042,7 @@ class NeonLoops {
         u64 key = u64(x->id) << 8 | lane;
         if (auto it = splats_.find(key); it != splats_.end()) return it->second;
         bool here = in_loop(x);
+        if (whole_ && here && quad_[x->id] == 2) return splats_[key] = vb().load(Ty::V128, Ty::V128, scalar(x->ops[0]));
         Inst* s = here ? scalar(x) : x;
         IRBuilder ib = here ? vb() : gb();
         Inst* r;
@@ -1055,11 +1134,17 @@ class NeonLoops {
 
     void group_load(const Group& g) {
         const Access& first = accesses_[g.members[0]];
-        u32 size = first.size, lanes_bytes = vf_ * size, bytes = lanes_bytes * g.k, k = g.k;
+        u32 size = first.size, lanes_bytes = vf_ * size, k = whole_ ? 1 : g.k, bytes = lanes_bytes * k;
         Inst* a = at(scalar(first.i->ops[0]), g.first - first.off);
         Vec<Chunk> cs = chunks(bytes);
         Vec<Inst*> src;
         for (Chunk c : cs) src.push_back(vb().load(chunk_ty(c.len), chunk_ty(c.len), at(a, c.off)));
+        if (whole_) {
+            const Val& v = vals_[lead_of(g)->id];
+            if (v.kind == Kind::Int) src = resize(src, u8(size * 8), v.bits, v.sgn);
+            nat_[lead_of(g)->id] = src;
+            return;
+        }
         u32 out_total = total(u8(size * 8));
         Vec<Vec<Inst*>> member(k);
         if (k == 2 || k == 4) {
@@ -1113,16 +1198,19 @@ class NeonLoops {
     }
     void group_store(const Group& g) {
         const Access& first = accesses_[g.members[0]];
-        u32 size = first.size, lanes_bytes = vf_ * size, bytes = lanes_bytes * g.k, k = g.k;
+        u32 size = first.size, lanes_bytes = vf_ * size, k = whole_ ? 1 : g.k, bytes = lanes_bytes * k;
         Inst* a = at(scalar(first.i->ops[0]), g.first - first.off);
         Vec<Vec<Inst*>> member(k);
         for (usize m : g.members) {
+            if (whole_) break;
             const Access& x = accesses_[m];
             member[usize((x.off - g.first) / size)] = get(x.i->ops[1], u8(size * 8));
         }
         Vec<Chunk> cs = chunks(bytes);
         Vec<Inst*> out;
-        if (k == 2 || k == 4) {
+        if (whole_) {
+            out = get(lead_of(g)->ops[1], u8(size * 8));
+        } else if (k == 2 || k == 4) {
             // a0 b0 a1 b1 ..., once or twice. Lanes of less than 16 bytes fill one register, not two.
             auto zip = [&](const Vec<Inst*>& x, const Vec<Inst*>& y, u32 width, u32 valid) {
                 Vec<Inst*> r;
@@ -1168,7 +1256,7 @@ class NeonLoops {
 
     void load(Inst* i) {
         if (i32 g = group_of_[access_of_[i->id]]; g >= 0) {
-            if (nat_[i->id].empty()) group_load(groups_[g]);
+            if (nat_[whole_ ? lead_of(groups_[g])->id : i->id].empty()) group_load(groups_[g]);
             return;
         }
         u32 bits = ty_size(i->mem) * 8, bytes = vf_ * bits / 8;
@@ -1405,7 +1493,7 @@ class NeonLoops {
         conv_.clear(), splats_.clear();
         scalar_ = ValueMap();
         Inst* trip = gb().make(Op::Sub, Ty::I64, {c_.bound, c_.start});
-        Inst* ok = guard_trip_wrap(f_, g_, gb().make(Op::Sgt, Ty::I32, {trip, ib_.entry_const(Ty::I64, vf_ - exact)}), c_.bound, c_.start);
+        Inst* ok = guard_trip_wrap(f_, g_, gb().make(Op::Sgt, Ty::I32, {trip, ib_.entry_const(Ty::I64, turns() - exact)}), c_.bound, c_.start);
         for (auto [ps, px] : checks_) {
             Inst *sl, *sh, *xl, *xh;
             span(accesses_[ps], sl, sh);
@@ -1430,7 +1518,7 @@ class NeonLoops {
             if (i->op == Op::Store) {
                 store(i);
             } else if (needed_[i->id]) {
-                if (!uniform_[i->id]) emit(i);
+                if (!uniform_[i->id] && (!whole_ || lead_[i->id] || i->op == Op::Load)) emit(i);
             } else if (link_[i->id]) {
                 for (usize k = 0; k < ords_.size(); ++k)
                     if (ords_[k].phi->ops[c_.back_idx] == i) fold_ordered(ords_[k], sums[k]);
@@ -1447,8 +1535,8 @@ class NeonLoops {
         for (usize k = 0; k < reds_.size(); ++k)
             for (usize p = 0; p < acc[k].size(); ++p) add_operand(acc[k][p], cur[k][p]);
         for (usize k = 0; k < ords_.size(); ++k) add_operand(sum[k], sums[k]);
-        Inst* jv2 = vector_latch(f_, c_, g_, v_, m_, jv_, vf_, c_.bound, vf_ - exact);
-        if (exact && trip_ == i64(vf_)) set_operand(v_->insts.back(), 0, ib_.entry_const(Ty::I32, 0));  // one turn
+        Inst* jv2 = vector_latch(f_, c_, g_, v_, m_, jv_, turns(), c_.bound, turns() - exact);
+        if (exact && trip_ == i64(turns())) set_operand(v_->insts.back(), 0, ib_.entry_const(Ty::I32, 0));  // one turn
         IRBuilder mb(f_, m_);
         Vec<Pair<Inst*, Inst*>> entering;
         for (usize k = 0; k < reds_.size(); ++k) {
