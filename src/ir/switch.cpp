@@ -20,6 +20,15 @@ struct SwitchLowering {
     const SwitchCase* cases = nullptr;
     Vec<u8> like_dflt;
     Vec<SwitchCase> kept;
+    Vec<f64> hits;
+    f64 left = 0;
+    void share(f64 taken) {
+        if (hits.empty() || left <= 0) return;
+        taken = min(taken, left);
+        set_taken_share(cur->insts.back(), f32(taken / left));
+        left -= taken;
+    }
+    f64 hit(usize k) const { return hits.empty() ? 0 : hits[cases[k].succ]; }
 
     u32* count = nullptr;
     Inst* counted = nullptr;
@@ -133,6 +142,30 @@ struct SwitchLowering {
             cur = rest;
             return dispatch(v, m, hi, dflt, vlo, vhi);
         }
+        if (!hits.empty() && hi - lo > 1) {
+            f64 sum = 0;
+            usize top = lo;
+            for (usize k = lo; k < hi; ++k) {
+                sum += hit(k);
+                if (hit(k) > hit(top)) top = k;
+            }
+            const SwitchCase c = cases[top];
+            if (hit(top) * 2 > sum && (hi - lo > 4 || top != lo) && c.lo == c.hi) {
+                Block* rest = new_block();
+                cond_br(emit(Op::Eq, Ty::I32, {v, iconst(key_const(v, c.lo), v->ty)}), target(top), rest);
+                f64 all = left;
+                share(hit(top));
+                cur = rest;
+                cur->count = u64(left);
+                Vec<SwitchCase> others;
+                for (usize k = lo; k < hi; ++k)
+                    if (k != top) others.push_back(cases[k]);
+                const SwitchCase* outer = exchange(cases, others.data());
+                dispatch(v, 0, others.size(), dflt, vlo, vhi);
+                cases = outer, left = all;
+                return;
+            }
+        }
         if (hi - lo <= 4) {
             for (usize k = lo; k < hi; ++k) {
                 const SwitchCase& c = cases[k];
@@ -154,8 +187,10 @@ struct SwitchLowering {
                     t = emit(Op::Ult, Ty::I32, {d, iconst(key_const(v, c.hi - c.lo + 1), v->ty)});
                 }
                 cond_br(t, target(k), next_test);
+                share(hit(k));
                 if (last) return;
                 cur = next_test;
+                if (!hits.empty()) cur->count = u64(left);
                 vlo = c.lo <= vlo ? c.hi + 1 : vlo;
                 if (c.hi >= vhi) vhi = c.lo - 1;
             }
@@ -163,13 +198,22 @@ struct SwitchLowering {
             return;
         }
         usize mid = lo + (hi - lo) / 2;
-        Block* left = new_block();
-        Block* right = new_block();
-        cond_br(emit(Op::Ult, Ty::I32, {v, iconst(key_const(v, cases[mid].lo), v->ty)}), left, right);
-        cur = left;
+        Block* below = new_block();
+        Block* above = new_block();
+        cond_br(emit(Op::Ult, Ty::I32, {v, iconst(key_const(v, cases[mid].lo), v->ty)}), below, above);
+        f64 low = 0, high = 0;
+        if (!hits.empty()) {
+            for (usize k = lo; k < hi; ++k) (k < mid ? low : high) += hit(k);
+            f64 rest = max(left - low - high, 0.0) / 2;
+            low += rest, high += rest, left = low + high;
+            share(low);
+            below->count = u64(low), above->count = u64(high), left = low;
+        }
+        cur = below;
         dispatch(v, lo, mid, dflt, vlo, cases[mid].lo - 1);
-        cur = right;
+        cur = above, left = high;
         dispatch(v, mid, hi, dflt, cases[mid].lo, vhi);
+        left = low + high;
     }
 };
 
@@ -200,6 +244,157 @@ bool same_successor(const Block* b, const Block* x, const Block* d) {
            });
 }
 
+static Vec<f64> case_hits(const Function& f, const Block* b, const Inst* t) {
+    const SwitchTable& sw = f.switches[t->imm];
+    Vec<f64> hits(b->succs.size(), 0);
+    Vec<u32> ranges(b->succs.size(), 0);
+    for (u32 k = sw.begin; k < sw.end; ++k) ++ranges[f.switch_cases[k].succ];
+    for (usize k = 0; k < hits.size(); ++k)
+        if (sw.weights != ~0u) hits[k] = f64(f.switch_weights[sw.weights + k]) * f64(b->count);
+        else if (b->succs[k]->preds.size() == 1) hits[k] = f64(b->succs[k]->count);
+    for (usize k = 0; k < hits.size(); ++k)
+        if (ranges[k]) hits[k] /= ranges[k];
+    return hits;
+}
+
+[[maybe_unused]] static isize hinted_case(const Function& f, const Block* b, const Inst* t, u64& lo, u64& hi) {
+    isize s = -1;
+    for (usize k = 1; k < b->succs.size(); ++k)
+        if (b->succs[k]->likely_case) {
+            if (s >= 0) return -1;
+            s = isize(k);
+        }
+    if (s < 0) return -1;
+    bool any = false;
+    for (auto [c, end] = switch_cases(f, t); c != end; ++c) {
+        if (c->succ != usize(s)) continue;
+        if (any && c->lo != hi + 1) return -1;
+        if (!any) lo = c->lo;
+        hi = c->hi, any = true;
+    }
+    return any ? s : -1;
+}
+
+bool peel_hot_cases(Function& f) {
+    bool changed = false;
+    for (usize bi = 0, nb = f.blocks.size(); bi < nb; ++bi) {
+        Block* b = f.blocks[bi];
+        Inst* t = b->terminator();
+        if (!t || t->op != Op::Switch) continue;
+        usize s = 0;
+        u64 lo = 0, hi = 0;
+        Vec<f64> hits;
+        if (b->count) {
+            hits = case_hits(f, b, t);
+            const SwitchCase* top = nullptr;
+            for (auto [c, end] = switch_cases(f, t); c != end; ++c)
+                if (c->succ && c->lo == c->hi && (!top || hits[c->succ] > hits[top->succ])) top = c;
+            if (!top || hits[top->succ] < 0.6 * f64(b->count)) continue;
+            s = top->succ, lo = hi = top->lo;
+        } else if (isize k = f.profiled ? -1 : hinted_case(f, b, t, lo, hi); k > 0) {
+            s = usize(k);
+        } else {
+            continue;
+        }
+        Block* to = b->succs[s];
+        Block* rest = f.new_block();
+        f.blocks.pop_back();
+        rest->loop_depth = b->loop_depth;
+        if (b->count) rest->count = b->count - min(b->count, u64(hits[s]));
+        else rest->cold = true;
+        IRBuilder ib = IRBuilder(f).before(t);
+        Inst* v = t->ops[0];
+        auto key = [&](u64 k) { return ib.entry_const(v->ty, SwitchLowering::key_const(v, k)); };
+        Inst* c = lo == hi ? ib.make(Op::Eq, Ty::I32, {v, key(lo)})
+                           : ib.make(Op::Ule, Ty::I32, {lo ? ib.make(Op::Sub, v->ty, {v, key(lo)}) : v, key(hi - lo)});
+        b->take_last(), rest->append(t);
+        rest->succs = b->succs, rest->preds = {b};
+        for (Block* x : rest->succs) x->preds.replace(b, rest);
+        usize from = pred_index(to, rest);
+        for (Inst* phi : to->insts) {
+            if (phi->op != Op::Phi) break;
+            add_operand(phi, phi->ops[from]);
+        }
+        to->preds.push_back(b);
+        b->succs = {to, rest};
+        Inst* br = IRBuilder(f, b).make(Op::CondBr, Ty::None, {c});
+        if (b->count) set_taken_share(br, min(f32(hits[s] / f64(b->count)), 1.0f));
+        f.blocks.insert(f.blocks.begin() + bi + 1, rest);
+        ++bi, ++nb, changed = true;
+    }
+    if (changed) number_blocks(f), f.cfg_changed();
+    return changed;
+}
+
+[[maybe_unused]] static Inst* unwritten_table_index(const Module& m, const Inst* v, const Global*& table) {
+    if (v->op != Op::Load || v->mem_signed || v->ops[0]->op != Op::Add) return nullptr;
+    const Inst* a = v->ops[0];
+    const Inst* g = a->ops[0]->op == Op::GlobalAddr ? a->ops[0] : a->ops[1];
+    Inst* x = a->ops[0] == g ? a->ops[1] : a->ops[0];
+    u32 w = ty_size(v->mem);
+    if (g->op != Op::GlobalAddr || g->imm < 0 || usize(g->imm) >= m.written_globals.size() || m.written_globals[g->imm]
+        || (w != 1 && w != 2 && w != 4 && w != 8))
+        return nullptr;
+    table = &m.globals[g->imm];
+    if (!table->relocs.empty() || table->tls) return nullptr;
+    if (w > 1) {
+        if (x->op != Op::Shl || !x->ops[1]->is_const() || x->ops[1]->imm != std::countr_zero(w)) return nullptr;
+        x = x->ops[0];
+    }
+    return x->is_const() ? nullptr : x;
+}
+
+bool tighten_switches(const Module& m, Function& f) {
+    bool changed = false;
+    for (Block* b : f.blocks) {
+        Inst* t = b->terminator();
+        if (!t || t->op != Op::Switch || !b->count || f.switches[t->imm].in_range) continue;
+        Inst* v = t->ops[0];
+        const Global* table = nullptr;
+        Inst* x = unwritten_table_index(m, v, table);
+        u64 bound = known_umax(x ? x : v);
+        Vec<Inst*> index;
+        if (v->op == Op::Phi) {
+            const Global* one = nullptr;
+            for (const Inst* o : v->ops) {
+                Inst* i = unwritten_table_index(m, o, one);
+                if (!i || (table && one != table) || o->mem != v->ops[0]->mem || (!index.empty() && i->ty != index[0]->ty)) {
+                    index.clear();
+                    break;
+                }
+                bound = index.empty() ? known_umax(i) : max(bound, known_umax(i));
+                table = one, index.push_back(i);
+            }
+            if (index.empty()) table = nullptr, bound = known_umax(v);
+        }
+        if (bound >= 512) continue;
+        u32 w = !table ? 0 : ty_size(index.empty() ? v->mem : v->ops[0]->mem);
+        auto [first, last] = switch_cases(f, t);
+        if (!table && (first == last || bound > 2 * last[-1].hi + 64)) continue;
+        Vec<SwitchCase> cases;
+        for (u64 k = 0; k <= bound; ++k) {
+            u64 y = table ? 0 : k;
+            if (table && (k + 1) * w <= table->data.size()) std::memcpy(&y, table->data.data() + k * w, w);
+            u32 s = switch_succ(f, t, i64(y));
+            if (!cases.empty() && cases.back().succ == s) cases.back().hi = k;
+            else cases.push_back({k, k, s});
+        }
+        SwitchTable sw = f.switches[t->imm];
+        sw.begin = u32(f.switch_cases.size()), sw.end = u32(sw.begin + cases.size()), sw.in_range = true;
+        f.switch_cases.insert(f.switch_cases.end(), cases.begin(), cases.end());
+        set_imm(t, i64(f.switches.size()));
+        f.switches.push_back(sw);
+        if (!index.empty()) {
+            x = f.new_inst(Op::Phi, index[0]->ty);
+            v->block->insert_at(0, x);
+            set_operands(x, index.begin(), index.end());
+        }
+        if (x) set_operand(t, 0, x);
+        changed = true;
+    }
+    return changed;
+}
+
 static void lower_switch(Function& f, Block* b, Inst* t, usize min_bits = 5) {
     const SwitchTable& sw = f.switches[t->imm];
     SwitchLowering s{f};
@@ -209,6 +404,7 @@ static void lower_switch(Function& f, Block* b, Inst* t, usize min_bits = 5) {
     for (usize k = 0; k < b->succs.size(); ++k) s.like_dflt[k] = same_successor(b, b->succs[k], b->succs[0]);
     if (usize(t->id) < f.lines.size()) s.line = f.lines[t->id];
     s.targets = b->succs;
+    if (f.profiled && b->count) s.hits = case_hits(f, b, t), s.left = f64(b->count);
     for (Block* x : s.targets) {
         if (x->preds.size() == 1 && (x->insts.empty() || x->insts[0]->op != Op::Phi)) {
             x->preds.clear();
@@ -287,12 +483,18 @@ bool switches_to_branches(Function& f) {
     for (Block* b : f.blocks) {
         Inst* t = b->terminator();
         if (!t || t->op != Op::Switch || b->succs.size() != 2) continue;
-        const SwitchCase* one = nullptr;
+        SwitchCase runs[2]{};
         usize spans = 0;
-        for (auto [c, end] = switch_cases(f, t); c != end; ++c)
-            if (c->succ == 1) one = c, ++spans;
+        for (auto [c, end] = switch_cases(f, t); c != end && spans <= 2; ++c) {
+            if (c->succ != 1) continue;
+            if (spans && runs[spans - 1].hi + 1 == c->lo) runs[spans - 1].hi = c->hi;
+            else if (++spans <= 2) runs[spans - 1] = *c;
+        }
         Inst* v = t->ops[0];
-        if (spans != 1 || one->hi - one->lo == (v->ty == Ty::I64 ? ~0ull : 0xffffffffull)) continue;
+        u64 mask = v->ty == Ty::I64 ? ~0ull : 0xffffffffull;
+        if (spans == 2 && !runs[0].lo && runs[1].hi == mask) runs[0].lo = runs[1].lo, spans = 1;
+        const SwitchCase* one = runs;
+        if (spans != 1 || ((one->hi - one->lo) & mask) == mask) continue;
         IRBuilder ib = IRBuilder(f).before(t);
         auto k = [&](u64 x) { return ib.entry_const(v->ty, i64(x)); };
         Inst* d = one->lo && one->lo != one->hi ? ib.make(Op::Sub, v->ty, {v, k(one->lo)}) : v;
@@ -598,6 +800,14 @@ bool SwitchFormer::form(Block* root) {
             uhi = max(uhi, k);
         }
     }
+    if (!signed_order && eqs >= 8 && uhi - ulo >= 4096 && spans.empty()) {
+        i64 past = INT64_MIN, below = INT64_MAX;
+        for (u64 k : keys) {
+            i64 x = w ? i64(k) : i32(k);
+            below = std::min(below, x), past = max(past, x);
+        }
+        if (below < 0 && past >= 0) signed_order = true, lo = below, hi = past;
+    }
     u64 range = signed_order ? u64(hi) - u64(lo) + 1 : uhi - ulo + 1;
     i64 min = signed_order ? lo : i64(ulo);
     if (!std::all_of(spans.begin(), spans.end(), [&](const Pair<u64, u64>& sp) {
@@ -710,7 +920,7 @@ void SwitchFormer::rewrite(Block* root, Inst* v, i64 min, u64 range, Block* dflt
         return u32(edges.size() - 1);
     };
     succ_of(dflt, dflt_from);
-    Vec<SwitchCase>& cases = f.switch_cases;
+    ThinVec<SwitchCase>& cases = f.switch_cases;
     auto begin = u32(cases.size());
     u64 wmask = v->ty == Ty::I64 ? ~0ULL : 0xffffffffULL;
     for (u64 k = 0; k < range; ++k) {
@@ -726,7 +936,8 @@ void SwitchFormer::rewrite(Block* root, Inst* v, i64 min, u64 range, Block* dflt
     reach[root->id] = 1.0f;
     for (Block* b : seen) {
         for (Block* x : b->succs) {
-            f32 q = reach[b->id] / f32(b->succs.size());
+            f32 mq = measured_share(f, b, x);
+            f32 q = mq >= 0 ? reach[b->id] * mq : reach[b->id] / f32(b->succs.size());
             if (x != root && in_tree[x->id] == stamp) {
                 reach[x->id] += q;
                 continue;

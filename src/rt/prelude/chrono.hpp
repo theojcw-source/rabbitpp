@@ -305,7 +305,7 @@ template <class R, class P> string __ftl_dur_text(const chrono::duration<R, P>& 
   string t(64, 0);
   int n;
   if constexpr (is_floating_point_v<R>) {
-    auto put = [&] { return __ftl_fmt_float(&t[0], (int)t.size(), d.__r, d.__r, sizeof(R) > 8, fl, prec); };
+    auto put = [&] { return __ftl_od_fmt_float(&t[0], (int)t.size(), d.__r, d.__r, sizeof(R) > 8, fl, prec); };
     if ((n = put()) >= 64) t.resize(n + 1), put();
   } else {
     bool dec10 = (fl & ios_base::basefield) != ios_base::oct && (fl & ios_base::basefield) != ios_base::hex;
@@ -1437,7 +1437,7 @@ inline void __ftl_chrono_format(const __ftl_chrono_t& c, const char* p, const ch
 }
 //@section chrono
 template <class S>
-bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, bool frac, long& off, string* abbrev) {
+bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, int frac, long& off, string* abbrev) {
   const char* const *days = __ftl_wday_name, *const *months = __ftl_mon_name;
   auto num = [&](int maxd, long& out) {
     long v = 0;
@@ -1491,7 +1491,7 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
         if (ok && frac && is.peek() == '.') {
           is.get();
           long scale = 100000000;
-          for (c.sub = 0; is.peek() >= '0' && is.peek() <= '9'; scale /= 10) c.sub += (is.get() - '0') * scale;
+          for (c.sub = 0; frac-- && is.peek() >= '0' && is.peek() <= '9'; scale /= 10) c.sub += (is.get() - '0') * scale;
         }
         break;
       case 'p': {
@@ -1596,8 +1596,11 @@ template <class S, class T> bool __ftl_chrono_read(S& is, const char* f, T& x, s
   __ftl_chrono_t c;
   long off = 0;
   string ab;
-  bool frac = false;
-  if constexpr (requires { typename T::period; }) frac = T::period::den > 1;
+  int frac = 0;
+  if constexpr (requires { typename T::period; }) {
+    frac = (int)hh_mm_ss<duration<typename T::rep, typename T::period>>::fractional_width;
+    if (!frac && treat_as_floating_point_v<typename T::rep>) frac = -1;
+  }
   if (!__ftl_chrono_parse(is, f, f + strlen(f), c, frac, off, &ab)
       || (c.cent >= 0 && (c.y = c.cent * 100 + (c.yy < 0 ? 0 : c.yy), false))
       || !__ftl_parse_store(c, off, x))

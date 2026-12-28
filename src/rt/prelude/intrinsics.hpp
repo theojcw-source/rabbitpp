@@ -985,12 +985,18 @@ __FTLG_V1(_mm256_broadcastsd_pd, __m256d, __m128d, __FTL_E38(0x19) | __FTL_EUN |
 __FTLG_V1(_mm_broadcastsd_pd, __m128d, __m128d, 0x12 | 1024 | __FTL_EUN)
 __FTL_MASKLS(_mm_, __m128, float, __m128i, ps, 0x2C) __FTL_MASKLS(_mm_, __m128d, double, __m128i, pd, 0x2D)
 __FTL_MASKLS(_mm256_, __m256, float, __m256i, ps, 0x2C | __FTL_L) __FTL_MASKLS(_mm256_, __m256d, double, __m256i, pd, 0x2D | __FTL_L)
-#define __FTL_VTEST(sfx, V, n, MT, f)                                                                           \
-  inline int sfx##testz_##f(V a, V b) { MT x[n], y[n]; __builtin_memcpy(x, &a, sizeof x); __builtin_memcpy(y, &b, sizeof y); for (int i = 0; i < n; i++) if ((x[i] & y[i]) < 0) return 0; return 1; } \
-  inline int sfx##testc_##f(V a, V b) { MT x[n], y[n]; __builtin_memcpy(x, &a, sizeof x); __builtin_memcpy(y, &b, sizeof y); for (int i = 0; i < n; i++) if ((~x[i] & y[i]) < 0) return 0; return 1; } \
-  inline int sfx##testnzc_##f(V a, V b) { return !sfx##testz_##f(a, b) && !sfx##testc_##f(a, b); }
-__FTL_VTEST(_mm_, __m128, 4, int, ps) __FTL_VTEST(_mm_, __m128d, 2, long long, pd) __FTL_VTEST(_mm256_, __m256, 8, int, ps)
-__FTL_VTEST(_mm256_, __m256d, 4, long long, pd)
+#define __FTL_VTEST(sfx, V, n, MT, f, kind)                                                                     \
+  inline int sfx##testz_##f(V a, V b) { \
+    if (__builtin_ftl_isa() & 128) return (int)__builtin_ftl_vtest(12 | (kind), &a, &b); \
+    MT x[n], y[n]; __builtin_memcpy(x, &a, sizeof x); __builtin_memcpy(y, &b, sizeof y); for (int i = 0; i < n; i++) if ((x[i] & y[i]) < 0) return 0; return 1; } \
+  inline int sfx##testc_##f(V a, V b) { \
+    if (__builtin_ftl_isa() & 128) return (int)__builtin_ftl_vtest(13 | (kind), &a, &b); \
+    MT x[n], y[n]; __builtin_memcpy(x, &a, sizeof x); __builtin_memcpy(y, &b, sizeof y); for (int i = 0; i < n; i++) if ((~x[i] & y[i]) < 0) return 0; return 1; } \
+  inline int sfx##testnzc_##f(V a, V b) { \
+    if (__builtin_ftl_isa() & 128) return (int)__builtin_ftl_vtest(14 | (kind), &a, &b); \
+    return !sfx##testz_##f(a, b) && !sfx##testc_##f(a, b); }
+__FTL_VTEST(_mm_, __m128, 4, int, ps, 32) __FTL_VTEST(_mm_, __m128d, 2, long long, pd, 64)
+__FTL_VTEST(_mm256_, __m256, 8, int, ps, 32 | 16) __FTL_VTEST(_mm256_, __m256d, 4, long long, pd, 64 | 16)
 inline __m256i _mm256_insert_epi32(__m256i a, int x, int i) { __builtin_memcpy((char*)&a + 4 * (i & 7), &x, 4); return a; }
 inline __m256i _mm256_insert_epi64(__m256i a, long long x, int i) { __builtin_memcpy((char*)&a + 8 * (i & 3), &x, 8); return a; }
 inline __m256i _mm256_insert_epi16(__m256i a, int x, int i) { short s = (short)x; __builtin_memcpy((char*)&a + 2 * (i & 15), &s, 2); return a; }

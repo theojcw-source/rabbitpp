@@ -398,7 +398,7 @@ Vec<Plugin::Value> ViewMaker::attr_args(const LexResult::PluginAttr& pa, bool& o
                 return out;
             }
             usize start = p.toks_.size(), resume = p.pos_;
-            p.toks_.insert(p.toks_.end(), a.begin() + k, a.begin() + e);
+            p.toks_.append(a.begin() + k, a.begin() + e);
             Token end = a[e - 1];
             end.kind = Tok::Eof;
             p.toks_.push_back(end);

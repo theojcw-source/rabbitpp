@@ -67,8 +67,8 @@ static void report_literal(LexResult& out, const Token& t) {
 
 static constexpr Array<bool, 256> finish_kinds = [] {
     Array<bool, 256> a{};
-    for (Tok k : {Tok::PPNumber, Tok::Ident, Tok::StrLit, Tok::CharLit, Tok::KwTemplate, Tok::PluginLit})
-        a[u8(k)] = true;
+    a[u8(Tok::Ident)] = true;
+    for (Tok k : finish_checked) a[u8(k)] = true;
     return a;
 }();
 
@@ -106,8 +106,10 @@ static bool plain_int_literal(StringView sp, Token& t) {
     return true;
 }
 
-static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool check_bad) {
-    static const u32 sym_pragma = interner().intern("_Pragma");
+static void finish_tokens(
+    Vec<Token>& toks, LexResult& out, usize base, bool check_bad, const Pair<const u32*, usize>* marks = nullptr
+) {
+    static const u32 sym_pragma = static_name("_Pragma");
     usize w = base, r = base;
     bool spill = false;
     Vec<Token> res;
@@ -119,7 +121,7 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
     u8 pack = 0;
     Vec<Pair<u8, String>> pack_stack;
     bool pack_unit_ended = false;
-    static const u32 sym_tu_end = interner().intern("__ftl_tu_end");
+    static const u32 sym_tu_end = static_name("__ftl_tu_end");
     auto read_rank = [&](usize at) {
         const ProgramFiles* pf = lex_options.files;
         if (!pf || pf->out_at.empty()) return ~u32{0};
@@ -142,7 +144,9 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
         for (usize q = args.find('"'); word == "target" && q != StringView::npos; q = args.find('"', q + 1)) {
             usize e = args.find('"', q + 1);
             if (e == StringView::npos) break;
-            target_now += (target_now.empty() ? "" : ",") + String(args.substr(q + 1, e - q - 1));
+            String item(args.substr(q + 1, e - q - 1));
+            if (target_now != item && !target_now.ends_with("," + item))
+                target_now += (target_now.empty() ? "" : ",") + item;
             q = e;
         }
         if (target_now == was) return;
@@ -215,14 +219,29 @@ static void finish_tokens(Vec<Token>& toks, LexResult& out, usize base, bool che
     auto passes = [](const Token& t) {
         return !finish_kinds[u8(t.kind)] || (t.kind == Tok::Ident && t.sym != sym_pragma);
     };
+#ifdef FTL_CHECKED
+    for (usize k = r, m = 0; marks && k < toks.size(); ++k) {
+        bool marked = m < marks->second && marks->first[m] == k;
+        m += marked;
+        if (!marked && !passes(toks[k])) fatal(toks[k].loc(), "internal: finish_tokens is not told of a token");
+    }
+#endif
+    usize next_mark = 0;
+    auto next_check = [&](usize e, usize n) {
+        if (marks) {
+            while (next_mark < marks->second && marks->first[next_mark] < e) ++next_mark;
+            return next_mark < marks->second ? usize(marks->first[next_mark]) : n;
+        }
+        while (e < n && passes(toks[e])) ++e;
+        return e;
+    };
     for (; r < toks.size(); ++r) {
         Tok k = toks[r].kind;
         if (passes(toks[r])) {
             if (spill) {
                 res.push_back(toks[r]);
             } else {
-                usize e = r + 1, n = toks.size();
-                while (e < n && passes(toks[e])) ++e;
+                usize e = next_check(r + 1, toks.size());
                 if (w != r) std::memmove(&toks[w], &toks[r], (e - r) * sizeof(Token));
                 w += e - r;
                 r = e - 1;
@@ -410,10 +429,11 @@ static Vec<const char*> chunk_starts(const char* b, const char* e, usize size, V
 
 struct TokenBytes {
     alignas(Token) unsigned char b[sizeof(Token)];
+    TokenBytes() {}
 };
 static bool lex_chunked(
     const char* b, const char* e, LexResult& out, Vec<Token>& raw, Vec<TokenBytes>& store,
-    bool* needs, u32 line0
+    bool* needs, bool quit_at_splice, u32 line0
 ) {
     u64 min_work = min_parallel_work();
     usize size = usize(e - b), chunk_size = 2048;
@@ -437,13 +457,31 @@ static bool lex_chunked(
         u32 line_base = 1;
         bool needs = false;
     };
-    Vec<Chunk> ch(n);
     Vec<u32> first_lines(n, 1);
     first_lines[0] = line0;
-    for (usize i = 1; lex_options.files && i < n; ++i)
-        first_lines[i] = first_lines[i - 1] + u32(std::count(lines[i - 1], lines[i], '\n'));
-    parallel_for(iota_order(n), size / 16 * work_ns, [&](u32 i) {
-        Chunk& c = ch[i];
+    if (lex_options.files) {
+        Vec<u32> breaks(n, 0);
+        parallel_for(iota_order(n - 1), size / 64 * work_ns,
+                     [&](u32 i) { breaks[i + 1] = u32(std::count(lines[i], lines[i + 1], '\n')); });
+        for (usize i = 1; i < n; ++i) first_lines[i] = first_lines[i - 1] + breaks[i];
+    }
+    Vec<Unique<Chunk>> made;
+    Vec<Chunk*> at(n, nullptr);
+    Vec<Vec<String>> strs(n);
+    Vec<usize> str_at(n, 0);
+    Vec<u8> done(n, 0);
+    Vec<Chunk*> free, ready, late;
+    Mutex mu;
+    bool committing = false, finished = false, ended = false;
+    usize next_chunk = 0, frontier = 0;
+    Vec<u32> used;
+    usize ntok = 0, nstr = out.strings.size(), redo = ~usize{0};
+    const usize syms_base = out.unit_syms.size();
+    u32 line = line0;
+    const usize room = size / 3 + 64;
+    store.resize(room);
+    Token* dst = reinterpret_cast<Token*>(store.data());
+    auto lex_one = [&](Chunk& c, usize i) {
         c.cx.stops = &stops;
         c.cx.stop_lines = &stop_lines;
         c.cx.next = i;
@@ -451,6 +489,7 @@ static bool lex_chunked(
             min<usize>(usize(stops[i] - starts[i]) / 3 + 16, (usize{1} << 20) / sizeof(Token)));
         RawLexer rl(starts[i], e, c.lr, c.toks);
         rl.line_begin = lines[i];
+        rl.quit_at_splice = quit_at_splice;
         c.cx.line0 = first_lines[i] - 1;
         rl.use_chunk(&c.cx);
         rl.stop = stops[i];
@@ -459,58 +498,21 @@ static bool lex_chunked(
         c.syms.resize(c.cx.names.size());
         for (usize k = 0; k < c.cx.names.size(); ++k) {
             const ChunkLex::Name& m = c.cx.names[k];
-            i64 id = interner().find_hashed(StringView(m.s, m.len), m.h);
+            i64 id = interner().find_in_base(StringView(m.s, m.len), m.h);
             c.syms[k] = id < 0 ? ~u32{0} : u32(id);
         }
-    });
+    };
     auto take_names = [&](Chunk& c) {
-        for (usize k = 0; k < c.cx.names.size(); ++k) {
-            const ChunkLex::Name& m = c.cx.names[k];
-            if (c.syms[k] == ~u32{0}) c.syms[k] = interner().intern_hashed(StringView(m.s, m.len), m.h);
+        constexpr usize ahead = 12;
+        usize m = c.cx.names.size();
+        for (usize k = 0; k < m; ++k) {
+            if (k + ahead < m && c.syms[k + ahead] == ~u32{0}) interner().prefetch_slot(c.cx.names[k + ahead].h);
+            const ChunkLex::Name& x = c.cx.names[k];
+            if (c.syms[k] == ~u32{0}) c.syms[k] = interner().intern_above_base(StringView(x.s, x.len), x.h);
         }
         for (String& inc : c.lr.includes) out.includes.push_back(std::move(inc));
+        c.lr.includes.clear();
     };
-    Vec<u32> used;
-    usize ntok = 0, nstr = out.strings.size(), redo = ~usize{0};
-    u32 line = line0;
-    for (usize i = 0;;) {
-        Chunk& c = ch[i];
-        if (c.cx.failed) {
-            redo = i;
-            break;
-        }
-        used.push_back(u32(i));
-        *needs |= c.needs;
-        c.tok_at = ntok, c.str_at = nstr, c.line_base = line;
-        ntok += c.toks.size();
-        nstr += c.lr.strings.size();
-        take_names(c);
-        if (c.cx.stopped == ~usize{0}) break;
-        line += c.cx.end_line - 1;
-        i = c.cx.stopped + 1;
-    }
-    if (redo == ~usize{0}) {
-        u32 words[exc_unit_word_count];
-        u64 bits[16] = {};
-        usize nw = 0, k = 0, lead = 0;
-        each_exc_unit_word(lex_options.cxx ? exc_unit_word_count : exc_c_words, [&](StringView w) {
-            if (i64 id = interner().find(w); id >= 0) words[nw++] = u32(id), bits[id >> 6 & 15] |= u64(1) << (id & 63);
-            if (k++ < exc_cxx_words) lead = nw;
-        });
-        for (u32 i : used) out.unit_syms.insert(out.unit_syms.end(), ch[i].syms.begin(), ch[i].syms.end());
-        u8 r = 1;
-        for (u32 s : out.unit_syms) {
-            if (!(bits[s >> 6 & 15] >> (s & 63) & 1)) continue;
-            const u32* at = std::find(words, words + nw, s);
-            if (at == words + nw) continue;
-            r = 3;
-            if (usize(at - words) >= lead) {
-                r = 2;
-                break;
-            }
-        }
-        out.exc_coro_words = r;
-    }
     auto placed = [](const Chunk& c, Token t, u32 dl, u32 ds) {
         t.line += dl;
         if (t.kind == Tok::Ident) {
@@ -524,27 +526,120 @@ static bool lex_chunked(
         if (t.spelling) t.spelling += ds;
         return t;
     };
-    store.resize(ntok);
-    Token* dst = reinterpret_cast<Token*>(store.data());
-    out.strings.resize(nstr);
-    parallel_for(used, ntok / 4 * work_ns, [&](u32 i) {
-        Chunk& c = ch[i];
+    auto place = [&](Chunk& c) {
         u32 dl = c.line_base - 1, ds = u32(c.str_at);
         Token* d = dst + c.tok_at;
         for (const Token& t0 : c.toks) {
             Token t = placed(c, t0, dl, ds);
             std::memcpy(static_cast<void*>(d++), &t, sizeof(Token));
         }
-        for (usize k = 0; k < c.lr.strings.size(); ++k) out.strings[c.str_at + k] = std::move(c.lr.strings[k]);
-    });
+    };
+    auto commit = [&](usize i) {
+        Chunk& c = *at[i];
+        if (c.cx.failed) {
+            redo = i, ended = true;
+            return false;
+        }
+        used.push_back(u32(i));
+        *needs |= c.needs;
+        c.tok_at = ntok, c.str_at = nstr, c.line_base = line;
+        ntok += c.toks.size();
+        nstr += c.lr.strings.size();
+        take_names(c);
+        out.unit_syms.insert(out.unit_syms.end(), c.syms.begin(), c.syms.end());
+        str_at[i] = c.str_at;
+        strs[i].swap(c.lr.strings);
+        if (c.cx.stopped == ~usize{0}) ended = true;
+        else line += c.cx.end_line - 1, frontier = c.cx.stopped + 1;
+        return true;
+    };
+    usize gone = 0;
+    auto team = [&] {
+        std::unique_lock<Mutex> lock(mu);
+        for (u32 idle = 0;;) {
+            if (next_chunk >= n && gone && ready.size() > 2) return;
+            if (!ready.empty()) {
+                Chunk* c = ready.back();
+                ready.pop_back();
+                lock.unlock();
+                place(*c);
+                c->cx.reset(), c->toks.clear(), c->lr.strings.clear();
+                lock.lock();
+                free.push_back(c);
+                continue;
+            }
+            if (next_chunk < n && !(finished && redo == ~usize{0})) {
+                usize i = next_chunk++;
+                Chunk* c = nullptr;
+                if (!free.empty()) c = free.back(), free.pop_back();
+                lock.unlock();
+                Unique<Chunk> fresh;
+                if (!c) fresh = std::make_unique<Chunk>(), c = fresh.get();
+                lex_one(*c, i);
+                lock.lock();
+                if (fresh) made.push_back(std::move(fresh));
+                at[i] = c, done[i] = 1;
+                if (committing) continue;
+                committing = true;
+                while (!finished && done[frontier]) {
+                    lock.unlock();
+                    c = at[frontier];
+                    bool ok = commit(frontier);
+                    lock.lock();
+                    finished = ended;
+                    if (ok) (c->tok_at + c->toks.size() <= room ? ready : late).push_back(c);
+                }
+                committing = false;
+                continue;
+            }
+            if (finished || ++idle > 64) {
+                ++gone;
+                return;
+            }
+            lock.unlock();
+            for (int k = 0; k < 40; ++k) __builtin_ia32_pause();
+            lock.lock();
+        }
+    };
+    parallel_team(thread_count(n, size / 16 * work_ns), size / 16 * work_ns, team);
+    if (!ready.empty())
+        parallel_for(iota_order(ready.size()), ready.size() * (chunk_size / 16) * work_ns, [&](u32 k) { place(*ready[k]); });
+    if (redo == ~usize{0}) {
+        u32 words[exc_unit_word_count];
+        u64 bits[16] = {};
+        usize nw = 0, k = 0, lead = 0;
+        each_exc_unit_word(lex_options.cxx ? exc_unit_word_count : exc_c_words, [&](StringView w) {
+            if (i64 id = interner().find(w); id >= 0) words[nw++] = u32(id), bits[id >> 6 & 15] |= u64(1) << (id & 63);
+            if (k++ < exc_cxx_words) lead = nw;
+        });
+        u8 r = 1;
+        for (u32 s : out.unit_syms) {
+            if (!(bits[s >> 6 & 15] >> (s & 63) & 1)) continue;
+            const u32* w = std::find(words, words + nw, s);
+            if (w == words + nw) continue;
+            r = 3;
+            if (usize(w - words) >= lead) {
+                r = 2;
+                break;
+            }
+        }
+        out.exc_coro_words = r;
+    } else out.unit_syms.resize(syms_base);
+    store.resize(ntok);
+    dst = reinterpret_cast<Token*>(store.data());
+    if (!late.empty())
+        parallel_for(iota_order(late.size()), late.size() * (chunk_size / 16) * work_ns, [&](u32 k) { place(*late[k]); });
+    out.strings.resize(nstr);
+    for (u32 i : used) std::move(strs[i].begin(), strs[i].end(), out.strings.begin() + isize(str_at[i]));
     if (redo == ~usize{0}) return true;
-    usize total = 0;
-    for (const Chunk& c : ch) total += c.toks.size();
+    for (u32 i : used) at[i] = nullptr;
+    usize total = ntok;
+    for (const Chunk* c : at) total += c ? c->toks.size() : 0;
     raw.reserve(total + total / 8 + 16);
     raw.assign(dst, dst + ntok);
     store.clear();
     Vec<u8> usable(n, 0);
-    for (usize j = 0; j + 1 < n; ++j) usable[j] = !ch[j + 1].cx.failed;
+    for (usize j = 0; j + 1 < n; ++j) usable[j] = at[j + 1] && !at[j + 1]->cx.failed;
     for (usize i = redo;;) {
         ChunkLex rs;
         rs.stops = &stops;
@@ -556,13 +651,14 @@ static bool lex_chunked(
         rl.line = line;
         rl.resume = &rs;
         rl.needs_splice = *needs;
+        rl.quit_at_splice = quit_at_splice;
         rl.stop = stops[i];
         rl.run();
         *needs |= rl.needs_splice;
         if (rs.stopped == ~usize{0}) return true;
         line = rs.end_line;
-        for (i = rs.stopped + 1; !ch[i].cx.failed;) {
-            Chunk& c = ch[i];
+        for (i = rs.stopped + 1; at[i] && !at[i]->cx.failed;) {
+            Chunk& c = *at[i];
             *needs |= c.needs;
             take_names(c);
             u32 ds = u32(out.strings.size());
@@ -625,7 +721,7 @@ String macro_definitions(LexResult& lx) {
         if (n != "keyword macros") ms.push_back({n, &m});
     }
     sort(ms, [](const auto& a, const auto& b) { return a.first < b.first; });
-    static const u32 sym_va = interner().intern("__VA_ARGS__");
+    static const u32 sym_va = static_name("__VA_ARGS__");
     String out;
     for (const auto& [name, m] : ms) {
         out += "#define ";
@@ -735,6 +831,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
          void (*before_output)(void*, const Token*, usize, LexResult&), void* hook_arg) {
     bool keep_raw = src.data() == diag_source_all().data()
         && (warn_on(Warn::UnusedField) || warn_on(Warn::UnusedPrivateField));
+    RawLexer::first_uses = nullptr;
     out.exc_coro_words = 0;
     out.unit_syms.clear();
     out.pasted_name = false;
@@ -748,7 +845,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     usize n_strings = out.strings.size(), n_includes = out.includes.size(), n_lits = out.lits.size(),
           n_lazy = out.lazy.size(), lazy_bytes = out.lazy_bytes;
     bool needs = false;
-    auto lex_text = [&] {
+    auto lex_text = [&](bool quit_at_splice) {
         StringView dm = lex_options.defer_macros, text = src;
         u32 line0 = 1;
         if (!dm.empty() && !lazy_bodies && src.starts_with(dm)) {
@@ -757,20 +854,24 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
         } else if (!dm.empty() && !lazy_bodies && lex_options.defer_line && src.ends_with(dm)) {
             out.deferred_macros = dm, out.deferred_line = lex_options.defer_line, text.remove_suffix(dm.size());
         }
-        if (!lazy_bodies && lex_chunked(text.data(), text.data() + text.size(), out, raw, store, &needs, line0)) return;
+        if (!lazy_bodies && lex_chunked(text.data(), text.data() + text.size(), out, raw, store, &needs, quit_at_splice, line0)) return;
         raw.reserve(text.size() / 4 + 16);
         RawLexer rl(text, out, raw);
         rl.line = line0;
         rl.lazy_bodies = lazy_bodies;
+        rl.quit_at_splice = quit_at_splice;
         if (lazy_bodies) out.lazy_src = rl.p;
-        rl.run();
+        if (!lazy_bodies && before_output && text.size() >= (usize{64} << 10)) rl.run_noting(out.unit_syms);
+        else rl.run();
         needs = rl.needs_splice;
     };
-    lex_text();
-    if (needs && !lazy_bodies && splice_text(src, out.spliced)) [[unlikely]] {
-        for (auto& [cb, ce] : lex_options.c_ranges)
-            cb = out.spliced.data() + (cb - src.data()), ce = out.spliced.data() + (ce - src.data());
-        src = StringView(out.spliced);
+    lex_text(!lazy_bodies);
+    if (needs && !lazy_bodies) [[unlikely]] {
+        if (splice_text(src, out.spliced)) {
+            for (auto& [cb, ce] : lex_options.c_ranges)
+                cb = out.spliced.data() + (cb - src.data()), ce = out.spliced.data() + (ce - src.data());
+            src = StringView(out.spliced);
+        }
         raw.clear();
         store.clear();
         out.strings.resize(n_strings);
@@ -781,7 +882,8 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
         out.plugin_uses.clear();
         out.unit_syms.clear();
         out.exc_coro_words = 0;
-        lex_text();
+        needs = false;
+        lex_text(false);
     }
     out.collect_uses.clear();
     out.collect_errors.clear();
@@ -790,7 +892,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
     TokenSpan in =
         store.empty() ? TokenSpan(raw) : TokenSpan(reinterpret_cast<const Token*>(store.data()), store.size());
     bool has_directives = !out.includes.empty() || lex_options.unit_langs;
-    static const u32 sym_line = interner().intern("__LINE__");
+    static const u32 sym_line = static_name("__LINE__");
     for (usize k = 0; k < in.size() && !has_directives; ++k) {
         const Token& t = in[k];
         has_directives =
@@ -831,13 +933,28 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
             pf->tok_begin.push_back(u32(k - t + 1));
         }
     }
+    struct FreeMarks {
+        void operator()(u32* p) const { std::free(p); }
+    };
+    std::unique_ptr<u32, FreeMarks> marks;
+    Pair<const u32*, usize> marked{};
+    bool have_marks = false;
     if (has_directives) {
         auto lexed_strings = u32(out.strings.size());
         Preprocessor pp(in, out.tokens, out);
+        if (in.size() >= 8192) {
+            usize room = in.size() + in.size() / 2;
+            marks.reset(static_cast<u32*>(std::malloc(room * sizeof(u32))));
+            pp.marks = pp.mark_end = marks.get(), pp.noted = base;
+            pp.mark_cap = marks ? marks.get() + room : nullptr;
+        }
         if (lex_options.unit_langs && !lazy_bodies) pp.start_units(lex_options.unit_langs);
         pp.strict_directives = !lazy_bodies;
+        pp.strings_own = u32(n_strings), pp.strings_from = lexed_strings;
         if (lex_options.files && !lazy_bodies) pp.start_program_files(lex_options.files);
         pp.run();
+        if (pp.apart) marks.reset(pp.marks);
+        if (pp.marks) marked = {pp.marks, usize(pp.mark_end - pp.marks)}, have_marks = true;
         if (ProgramFiles* pf = pp.program_files) {
             stable_sort(out.line_marks,
                              [](const LexResult::LineMark& a, const LexResult::LineMark& b) { return a.from < b.from; });
@@ -846,7 +963,7 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
             pf->order.erase(std::unique(pf->order.begin(), pf->order.end(),
                                         [](const Pair<u32, u32>& a, const Pair<u32, u32>& b) { return a.first == b.first; }),
                             pf->order.end());
-            pp.order_unit_strings(base, lexed_strings);
+            if (!pp.apart) pp.order_unit_strings(base, lexed_strings);
             for (auto& [table, at] : out.collect_uses) {
                 u32 from = *std::prev(std::ranges::upper_bound(pf->first_line, at.line));
                 auto reading = find(pf->line_alias, from, &Pair<u32, u32>::second);
@@ -861,9 +978,9 @@ void lex(StringView src, LexResult& out, bool lazy_bodies,
         out.tokens.insert(out.tokens.end(), in.p, in.p + in.size());
     }
     if (out.providers && lex_options.cxx && (interner().find("__import") >= 0 || interner().find("__import_type") >= 0))
-        out.providers(out.providers_arg, out, base);
+        out.providers(out.providers_arg, out, base), have_marks = false;
     if (out.preprocessed && out.preprocessed(out.preprocessed_arg, out, base)) return;
-    finish_tokens(out.tokens, out, base, true);
+    finish_tokens(out.tokens, out, base, true, have_marks ? &marked : nullptr);
     if (keep_raw) {
         out.user_raw = in.p, out.user_raw_n = in.size();
         if (store.empty()) out.user_raw_owner = std::make_shared<Vec<Token>>(std::move(raw));

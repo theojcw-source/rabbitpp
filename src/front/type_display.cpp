@@ -12,8 +12,8 @@ String Parser::frame_desc(const Func* f, String* with) {
     if (!td->pattern || td->params.empty() || td->params.size() > 16) return frame_name(f);
     for (const TParamDef& p : td->params)
         if (!p.is_type || p.is_pack || p.is_template) return frame_name(f);
-    const Vec<Type*>& pp = td->pattern->params;
-    const Vec<Type*>& fp = f->ty->params;
+    const auto& pp = td->pattern->params;
+    const auto& fp = f->ty->params;
     bool ok = td->pattern->kind == TypeKind::Func && f->ty->kind == TypeKind::Func && fp.size() >= pp.size();
     Vec<TArg> out;
     if (ok) ok = deduce_instance_args(td, f->ty, out);
@@ -52,9 +52,9 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
     bool is_auto = tp && toks_[tp].kind == Tok::KwAuto;
     String ty = is_auto ? "auto" : vt ? Types::gxx_display(vt) : "int", val = std::to_string(a.value);
     auto subobject_text = [&]() -> String {
-        if (a.ref || !a.obj || a.obj->relocs.size() != 1 || !a.obj->relocs[0].target) return {};
-        const Var::Reloc& rl = a.obj->relocs[0];
-        Type* pt = vt && vt->is_ptr() ? vt : a.obj->ty && a.obj->ty->is_ptr() ? a.obj->ty : nullptr;
+        if (a.ref || !a.obj() || a.obj()->crelocs().size() != 1 || !a.obj()->crelocs()[0].target) return {};
+        const Var::Reloc& rl = a.obj()->crelocs()[0];
+        Type* pt = vt && vt->is_ptr() ? vt : a.obj()->ty && a.obj()->ty->is_ptr() ? a.obj()->ty : nullptr;
         if (!pt || rl.addend < 0) return {};
         Type *want = Types::unqual(pt->base), *t = Types::unqual(rl.target->ty);
         if (same_type(t, want)) return {};
@@ -74,7 +74,7 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
         }
         return {};
     };
-    if (vt && vt->is_enum && !a.vph && !a.obj && !a.fn) {
+    if (vt && vt->is_enum && !a.vph && !a.obj() && !a.fn()) {
         if (tp && toks_[tp].kind == Tok::Ident && toks_[tp + 1].kind != Tok::ColonColon)
             ty = interner().name(toks_[tp].sym);
         String en = enum_name(vt);
@@ -89,20 +89,20 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
                 }
         if (val.empty()) val = "(" + (en.empty() ? Types::gxx_display(vt) : en) + ")" + std::to_string(a.value);
         Types::gxx_anon(val, "<unnamed>");
-    } else if (Type* ft = a.obj && a.obj->relocs.empty() ? Types::unqual(a.obj->ty) : nullptr;
+    } else if (Type* ft = a.obj() && a.obj()->crelocs().empty() ? Types::unqual(a.obj()->ty) : nullptr;
                ft && (ft->kind == TypeKind::Float || (ft->kind == TypeKind::Double && !ft->alt))
-               && a.obj->data.size() >= ft->size) {
+               && a.obj()->cdata().size() >= ft->size) {
         double d;
         bool fl = ft->kind == TypeKind::Float;
         if (fl) {
             float f;
-            std::memcpy(&f, a.obj->data.data(), 4);
+            std::memcpy(&f, a.obj()->cdata().data(), 4);
             d = f;
         } else {
-            std::memcpy(&d, a.obj->data.data(), 8);
+            std::memcpy(&d, a.obj()->cdata().data(), 8);
         }
         u64 bits = 0;
-        std::memcpy(&bits, a.obj->data.data(), fl ? 4 : 8);
+        std::memcpy(&bits, a.obj()->cdata().data(), fl ? 4 : 8);
         val = std::signbit(d) ? "-" : d != d || std::isinf(d) ? "+" : "";
         if (d != d) val += bits >> (fl ? 22 : 51) & 1 ? "QNaN" : "SNaN";
         else if (std::isinf(d)) val += "Inf";
@@ -116,12 +116,12 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
         }
         val += fl ? "f" : "";
         if (!is_auto) ty = Types::gxx_display(ft);
-    } else if (a.fn) {
-        val = interner().name(a.fn->name);
+    } else if (a.fn()) {
+        val = interner().name(a.fn()->name);
     } else if (String sub = subobject_text(); !sub.empty()) {
         val = sub;
-    } else if (!a.ref && a.obj && a.obj->relocs.size() == 1 && a.obj->relocs[0].target && !a.obj->relocs[0].addend) {
-        val = "(& " + String(interner().name(a.obj->relocs[0].target->name)) + ")";
+    } else if (!a.ref && a.obj() && a.obj()->crelocs().size() == 1 && a.obj()->crelocs()[0].target && !a.obj()->crelocs()[0].addend) {
+        val = "(& " + String(interner().name(a.obj()->crelocs()[0].target->name)) + ")";
     } else if (vt && vt->nullp) {
         val = "nullptr";
     } else if (String m = member_ptr_text(a); !m.empty()) {
@@ -147,7 +147,7 @@ String Parser::pretty_name(const Func* f) const {
     String plain = Types::pretty_function(f, f && f->cls && f->cls->sd->is_closure ? f->cls->sd->closure_of : nullptr, {}, auto_ret);
     if (!f || !f->lazy || (f->cls && f->cls->sd->is_closure)) return plain;
     const StructDef* csd = f->cls && f->cls->sd->tmpl ? f->cls->sd : nullptr;
-    Vec<Pair<u32, TArg>> binds;
+    ThinVec<PlainPair<u32, TArg>> binds;
     for (auto& b : f->lazy->bindings)
         if (!csd || none_of(csd->bindings, [&](auto& c) { return c.first == b.first; }))
             binds.push_back(b);
@@ -216,8 +216,34 @@ String Parser::pretty_name(const Func* f) const {
         ok = ok && !(odd && dependent);
         return s;
     };
+    Vec<String> named;
+    auto typedefs = [&](usize from, usize to) {
+        for (usize k = from; k < to; ++k) {
+            if (toks_[k].kind != Tok::Ident && toks_[k].kind != Tok::ColonColon) continue;
+            Override at(const_cast<Parser*>(this)->pos_, k);
+            usize e = 0;
+            int ns = qual_chain(0, &e);
+            const Token& t = toks_[k += e];
+            if (k >= to || t.kind != Tok::Ident || toks_[k + 1].kind == Tok::ColonColon) continue;
+            if (toks_[k + 1].kind == Tok::Lt) {
+                if (usize close = angle_end(k + 1)) k = close - 1;
+                continue;
+            }
+            const Entry* n = ns == qual_none ? lookup(t.sym) : lookup_q(ns, t.sym);
+            if (!n || n->kind != EntryKind::Type || n->depth != 0 ) continue;
+            Type* ty = static_cast<Type*>(n->p);
+            if (class_head_name(ty, t.sym) && !(ty->is_struct() && ty->sd->str_view)) continue;
+            String to_type = Types::gxx_display(ty), scope = e ? ns_prefix(n->ns) : String();
+            if (n->rt && scope.empty() && e) scope = "std::";
+            if (to_type == "std::string") to_type = "std::__cxx11::basic_string<char>";
+            else if (to_type == "std::string_view") to_type = "std::basic_string_view<char>";
+            String d = scope + String(interner().name(t.sym)) + " = " + to_type;
+            if (!std::ranges::contains(named, d)) named.push_back(d);
+        }
+    };
     String sig = "(";
     Vec<String> typename_binds;
+    Vec<Pair<usize, usize>> param_ranges;
     usize np = 0, visible = f->ty->params.size() - f->hidden;
     for (usize k = o + 1; k < r && ok;) {
         usize e = k, eq = 0;
@@ -233,6 +259,7 @@ String Parser::pretty_name(const Func* f) const {
             if (b != Tok::ColonColon && b != Tok::KwConst && b != Tok::KwTypename) --end;
         }
         String p = spell(k, end);
+        param_ranges.push_back({k, end});
         if (!dependent && np < visible) p = Types::gxx_display(f->ty->params[f->hidden + np]);
         if (dependent && np < visible && p.starts_with("typename ") && p.find(' ', 9) == String::npos)
             typename_binds.push_back(p + " = " + Types::gxx_display(f->ty->params[f->hidden + np]));
@@ -310,6 +337,9 @@ String Parser::pretty_name(const Func* f) const {
     };
     for (auto& [sym, a] : binds) bind(sym, a);
     for (const String& b : typename_binds) with += "; " + b;
+    if (auto_ret.empty()) typedefs(rs, s);
+    for (auto [from, to] : param_ranges) typedefs(from, to);
+    for (const String& b : named) with += "; " + b;
     if (csd) {
         name = name.substr(0, name.find('<')) + "<";
         for (usize i = 0; i < csd->bindings.size(); ++i)
@@ -401,7 +431,7 @@ String Parser::display_struct_text(const Type* t) {
     }
     r += n;
     if (!td) return r;
-    const Vec<Pair<u32, TArg>>& args = sd->tmpl && sd->primary_args.empty() ? sd->bindings : sd->primary_args;
+    const ThinVec<PlainPair<u32, TArg>>& args = sd->tmpl && sd->primary_args.empty() ? sd->bindings : sd->primary_args;
     Vec<String> parts;
     Vec<const TArg*> targs;
     for (auto& [sym, a] : args) {
@@ -418,7 +448,7 @@ String Parser::display_struct_text(const Type* t) {
             continue;
         }
         if (a.ty) parts.push_back(Types::display(a.ty));
-        else if (a.tt) parts.push_back(String(interner().name(a.tt->name)));
+        else if (a.tt()) parts.push_back(String(interner().name(a.tt()->name)));
         else {
             usize tp = 0;
             for (const TParamDef& p : td->params) tp = p.sym == sym ? p.type_pos : tp;

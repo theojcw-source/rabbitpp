@@ -1,7 +1,7 @@
 # MIT License, see LICENSE
 # Copyright (c) 2026 Rysana, Inc.
 
-# Builds ./ftlc-plugins: ftlc with the plugins listed in plugins/ftlc_plugins.inc (all five when it is missing).
+# Builds ./ftlc-plugins: ftlc with the plugins listed in plugins/ftlc_plugins.inc (all eight when it is missing).
 # Usage: sh plugins/build.sh, from any directory. FTLC names the ftlc to build with (default: ftlc on the PATH).
 set -e
 ftlc=$(command -v "${FTLC:-ftlc}") || { echo "plugins/build.sh: no ftlc: install it or set FTLC" >&2; exit 1; }
@@ -9,7 +9,7 @@ case $ftlc in /*) ;; *) ftlc=$PWD/$ftlc ;; esac
 cd "$(dirname "$0")/.."
 top=$PWD flags="-std=c++23 -O3" memo=
 [ -f plugins/ftlc_plugins.inc ] || printf '#include "%s"\n' data/json.cpp data/csv.cpp data/toml.cpp sql/sql.cpp \
-    regex/re.cpp > plugins/ftlc_plugins.inc
+    regex/re.cpp si/si.cpp soa/soa.cpp layout/layout.cpp > plugins/ftlc_plugins.inc
 
 # The generated sources, as in docs/build.md.
 mkdir -p build/gen

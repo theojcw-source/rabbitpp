@@ -36,6 +36,22 @@ static unsigned long __ftl_ft_div19(unsigned long* a, int n) {
   }
   return r;
 }
+int __ftl_u128_dec(unsigned long lo, unsigned long hi, char* p) {
+  if (!hi) return __ftl_u64_dec(lo, p);
+  unsigned long a[2] = {lo, hi}, tail[2];
+  int blocks = 0;
+  while (a[1]) tail[blocks++] = __ftl_ft_div19(a, 2);
+  int n = __ftl_u64_dec(a[0], p);
+  while (blocks) {
+    int k = __ftl_u64_dec(tail[--blocks], p + n);
+    if (k < 19) {
+      memmove(p + n + 19 - k, p + n, k);
+      memset(p + n, '0', 19 - k);
+    }
+    n += 19;
+  }
+  return n;
+}
 static long __ftl_ft_norm(unsigned long* a, int n, int len) {
   int s = __builtin_clzl(a[n - 1]), pad = len - n;
   for (int i = n - 1; i >= 0; i--) a[i + pad] = a[i] << s | (s && i ? a[i - 1] >> (64 - s) : 0);
@@ -345,8 +361,8 @@ static int __ftl_sf_shortest(struct __ftl_f128 x, int p, int emin, char* digits,
   *exp10 = X[2] - skip;
   return k - skip;
 }
-unsigned long __ftl_f128_chars(char* out, unsigned long cap, struct __ftl_f128 x, int type, int prec, int flags);
-int __ftl_sf_2s(struct __ftl_f128 x, int p, int emin, int fmt, char* out) {
+unsigned long __ftl_od_f128_chars(char* out, unsigned long cap, struct __ftl_f128 x, int type, int prec, int flags);
+int __ftl_od_sf_2s(struct __ftl_f128 x, int p, int emin, int fmt, char* out) {
   int n = (int)(x.hi >> 63), nd, X;
   char ds[40];
   if ((x.hi >> 48 & 0x7fff) == 0x7fff) return (int)__ftl_f128_fmt(out, 5, x, 'f', 0, 0);
@@ -355,12 +371,12 @@ int __ftl_sf_2s(struct __ftl_f128 x, int p, int emin, int fmt, char* out) {
     unsigned __int128 m = (unsigned __int128)x.hi << 64 | x.lo;
     int up = (x.hi << 1 ? __builtin_clzl(x.hi << 1) - 1 : 64 + __builtin_clzl(x.lo)) - 15, e = 16382 + up;
     m <<= up;
-    n = (int)__ftl_f128_chars(out, 40, (struct __ftl_f128){(unsigned long)m, (x.hi >> 63 << 63) + (16382UL << 48) + (unsigned long)(m >> 64)}, 'a', -1, 0);
+    n = (int)__ftl_od_f128_chars(out, 40, (struct __ftl_f128){(unsigned long)m, (x.hi >> 63 << 63) + (16382UL << 48) + (unsigned long)(m >> 64)}, 'a', -1, 0);
     for (nd = 4; nd >= 0; nd--, e /= 10) out[n - 1 + nd] = (char)('0' + e % 10);
     out[n - 2] = '-';
     return n + 4;
   }
-  if (fmt == 4) return (int)__ftl_f128_chars(out, 40, x, 'a', -1, 0);
+  if (fmt == 4) return (int)__ftl_od_f128_chars(out, 40, x, 'a', -1, 0);
   nd = __ftl_sf_shortest(x, p, emin, ds, &X);
   if (X >= nd && __ftl_shortest_fixed(nd, X, fmt & 255)) {
     n = (int)__ftl_f128_fmt(out, 5000, x, 'f', 0, 0);
@@ -369,7 +385,7 @@ int __ftl_sf_2s(struct __ftl_f128 x, int p, int emin, int fmt, char* out) {
   }
   return n + __ftl_shortest_out(out + n, ds, nd, X, fmt, 0, 0, 0, 0);
 }
-unsigned long __ftl_f128_chars(char* out, unsigned long cap, struct __ftl_f128 x, int type, int prec, int flags) {
+unsigned long __ftl_od_f128_chars(char* out, unsigned long cap, struct __ftl_f128 x, int type, int prec, int flags) {
   char b[80], *q = b;
   if ((type | 32) != 'a') return __ftl_f128_fmt(out, cap, x, type, prec, flags);
   if (prec > 28) q = (char*)malloc((unsigned long)prec + 40);
@@ -387,12 +403,12 @@ void __ftl_fmt_f128(struct __ftl_f128 v, int fill, int align, int sign, int alt,
   if (width > 0) __ftl_fmt_capture_begin(&t);
   if (!type && prec < 0) {
     if (sign && !(v.hi >> 63)) __ftl_put_char(sign);
-    n = (unsigned long)__ftl_sf_2s(v, 113, -16382, alt << 8, b);
+    n = (unsigned long)__ftl_od_sf_2s(v, 113, -16382, alt << 8, b);
   } else {
     int conv = type ? type : 'g';
     if (prec < 0 && (conv | 32) != 'a') prec = 6;
-    n = __ftl_f128_chars(b, sizeof b, v, conv, prec, fl);
-    if (n >= sizeof b) p = (char*)malloc(n + 1), __ftl_f128_chars(p, n, v, conv, prec, fl);
+    n = __ftl_od_f128_chars(b, sizeof b, v, conv, prec, fl);
+    if (n >= sizeof b) p = (char*)malloc(n + 1), __ftl_od_f128_chars(p, n, v, conv, prec, fl);
     for (k = 0; k < n && p[k] != '.' && p[k] != 'e'; k++) {}
     if (!type && alt && (k == n || p[k] == 'e') && (v.hi >> 48 & 0x7fff) != 0x7fff) {
       __ftl_put_str(p, (long)k), __ftl_put_char('.');
@@ -437,7 +453,7 @@ static struct __ftl_f128 __ftl_ft_odd(const char* s, unsigned long n, int hex, c
 __FTL_SF_STRTO(f128, __ftl_f128_from_text(s, ~0UL, (const char**)end))
 __FTL_SF_STRTO(f16, __ftl_f128_to_f16(__ftl_ft_odd(s, ~0UL, 0, (const char**)end)))
 __FTL_SF_STRTO(bf16, __ftl_f128_to_bf16(__ftl_ft_odd(s, ~0UL, 0, (const char**)end)))
-long __ftl_sf_parse(const char* f, const char* l, int fmt, int p, struct __ftl_f128* out) {
+long __ftl_od_sf_parse(const char* f, const char* l, int fmt, int p, struct __ftl_f128* out) {
   const char *q = f, *e;
   struct __ftl_f128 r;
   if (q != l && *q == '-') q++;

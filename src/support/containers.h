@@ -174,6 +174,8 @@ class SmallVec {
     bool empty() const { return n_ == 0; }
     T& operator[](usize k) { return p_[k]; }
     const T& operator[](usize k) const { return p_[k]; }
+    T& front() { return p_[0]; }
+    const T& front() const { return p_[0]; }
     T& back() { return p_[n_ - 1]; }
     const T& back() const { return p_[n_ - 1]; }
 
@@ -194,6 +196,13 @@ class SmallVec {
     T& emplace_back(A&&... args) {
         push_back(T{std::forward<A>(args)...});
         return back();
+    }
+    void append(const T* first, const T* last) {
+        usize k = usize(last - first);
+        if (n_ + k > cap_) [[unlikely]]
+            grow(n_ + k);
+        for (T* d = p_ + n_; first != last; ++first, ++d) *d = *first;
+        n_ += u32(k);
     }
     void pop_back() { --n_; }
     void resize(usize k, T v = T{}) {
@@ -260,6 +269,178 @@ class SmallVec {
     u32 n_ = 0, cap_ = N;
     alignas(T) unsigned char buf_[N * sizeof(T)];
 };
+
+alignas(8) inline constinit u32 thin_none[2] = {};
+template <typename A, typename B>
+struct PlainPair {
+    A first;
+    B second;
+    bool operator==(const PlainPair&) const = default;
+};
+template <typename T>
+class ThinVec;
+template <typename T>
+struct ListRef {
+    const T* p;
+    usize n;
+    ListRef(const Vec<T>& v) : p(v.data()), n(v.size()) {}
+    ListRef(const ThinVec<T>& v);
+    ListRef(InitList<T> l) : p(l.begin()), n(l.size()) {}
+    const T* begin() const { return p; }
+    const T* end() const { return p + n; }
+    usize size() const { return n; }
+    bool empty() const { return !n; }
+    const T& operator[](usize i) const { return p[i]; }
+    const T& back() const { return p[n - 1]; }
+    Vec<T> vec() const { return Vec<T>(p, p + n); }
+};
+
+template <typename T>
+class ThinVec {
+    static_assert(std::is_trivially_copyable_v<T> && alignof(T) <= 8, "ThinVec: elements that memcpy moves");
+
+   public:
+    using value_type = T;
+    using iterator = T*;
+    using const_iterator = const T*;
+    using size_type = usize;
+
+    ThinVec() = default;
+    ThinVec(InitList<T> l) { copy(l.begin(), l.size()); }
+    template <std::input_iterator It>
+    ThinVec(It first, It last) { insert(end(), first, last); }
+    ThinVec(const Vec<T>& o) { copy(o.data(), o.size()); }
+    ThinVec(ListRef<T> o) { copy(o.p, o.n); }
+    ThinVec(const ThinVec& o) { copy(o.data(), o.size()); }
+    ThinVec(ThinVec&& o) noexcept : h_(o.h_) { o.h_ = thin_none; }
+    ~ThinVec() {
+        if (h_ != thin_none) std::free(h_);
+    }
+    ThinVec& operator=(const ThinVec& o) {
+        if (this != &o) clear(), copy(o.data(), o.size());
+        return *this;
+    }
+    ThinVec& operator=(ThinVec&& o) noexcept {
+        if (this != &o) {
+            if (h_ != thin_none) std::free(h_);
+            h_ = o.h_, o.h_ = thin_none;
+        }
+        return *this;
+    }
+    Vec<T> vec() const { return Vec<T>(begin(), end()); }
+
+    T* data() { return reinterpret_cast<T*>(h_ + 2); }
+    const T* data() const { return reinterpret_cast<const T*>(h_ + 2); }
+    T* begin() { return data(); }
+    T* end() { return data() + h_[0]; }
+    const T* begin() const { return data(); }
+    const T* end() const { return data() + h_[0]; }
+    usize size() const { return h_[0]; }
+    bool empty() const { return !h_[0]; }
+    T& operator[](usize k) { return data()[k]; }
+    const T& operator[](usize k) const { return data()[k]; }
+    T& at(usize k) {
+        if (k >= size()) std::abort();
+        return data()[k];
+    }
+    auto rbegin() const { return std::reverse_iterator(end()); }
+    auto rend() const { return std::reverse_iterator(begin()); }
+    T& front() { return *data(); }
+    const T& front() const { return *data(); }
+    T& back() { return end()[-1]; }
+    const T& back() const { return end()[-1]; }
+
+    void clear() { h_ != thin_none ? void(h_[0] = 0) : void(); }
+    void reserve(usize k) {
+        if (k > h_[1]) grow(k);
+    }
+    void push_back(const T& v) {
+        if (h_[0] == h_[1]) [[unlikely]]
+            return push_slow(v);
+        new (static_cast<void*>(end())) T(v);
+        ++h_[0];
+    }
+    template <typename... A>
+    T& emplace_back(A&&... args) {
+        push_back(T{std::forward<A>(args)...});
+        return back();
+    }
+    void pop_back() { --h_[0]; }
+    void resize(usize k, T v = T{}) {
+        if (k == size()) return;
+        reserve(k);
+        for (usize j = size(); j < k; ++j) new (static_cast<void*>(data() + j)) T(v);
+        h_[0] = u32(k);
+    }
+    void assign(usize k, T v) {
+        clear();
+        resize(k, v);
+    }
+    template <std::input_iterator It>
+    void assign(It first, It last) {
+        clear();
+        insert(end(), first, last);
+    }
+    T* insert(const T* pos, T v) {
+        T* p = open(pos, 1);
+        return new (static_cast<void*>(p)) T(v);
+    }
+    template <std::input_iterator It>
+    T* insert(const T* pos, It first, It last) {
+        usize k = usize(std::distance(first, last));
+        if (!k) return data() + (pos - data());
+        T *p = open(pos, k), *d = p;
+        for (; first != last; ++first, ++d) new (static_cast<void*>(d)) T(*first);
+        return p;
+    }
+    T* erase(const T* pos) { return erase(pos, pos + 1); }
+    T* erase(const T* first, const T* last) {
+        T* p = data() + (first - data());
+        if (first == last) return p;
+        std::memmove(static_cast<void*>(p), last, usize(end() - last) * sizeof(T));
+        h_[0] -= u32(last - first);
+        return p;
+    }
+    void erase_value(T x) { erase(std::remove(begin(), end(), x), end()); }
+    bool operator==(const ThinVec& o) const { return size() == o.size() && std::equal(begin(), end(), o.begin()); }
+
+   private:
+    void copy(const T* p, usize n) {
+        if (!n) return;
+        reserve(n);
+        std::memcpy(static_cast<void*>(data()), p, n * sizeof(T));
+        h_[0] = u32(n);
+    }
+    [[gnu::noinline]] void push_slow(T v) {
+        grow(std::max<usize>(size() + 1, 24 / sizeof(T)));
+        new (static_cast<void*>(end())) T(v);
+        ++h_[0];
+    }
+    T* open(const T* pos, usize k) {
+        usize at = usize(pos - data()), n = size();
+        reserve(n + k);
+        T* p = data() + at;
+        std::memmove(static_cast<void*>(p + k), p, (n - at) * sizeof(T));
+        h_[0] = u32(n + k);
+        return p;
+    }
+    [[gnu::noinline]] void grow(usize k) {
+        usize n = std::min<usize>(std::max<usize>(k, 2 * usize(h_[1])), UINT32_MAX);
+        if (k > n) std::abort();
+        usize bytes = (8 + n * sizeof(T) + 15) & ~usize{15};
+        u32* h = static_cast<u32*>(std::malloc(bytes));
+        if (!h) std::abort();
+        h[0] = h_[0], h[1] = u32((bytes - 8) / sizeof(T));
+        if (h_ != thin_none) {
+            std::memcpy(h + 2, h_ + 2, h_[0] * sizeof(T));
+            std::free(h_);
+        }
+        h_ = h;
+    }
+    u32* h_ = thin_none;
+};
+template <typename T>
+ListRef<T>::ListRef(const ThinVec<T>& v) : p(v.data()), n(v.size()) {}
 
 inline Vec<StringView> split(StringView s, char sep) {
     Vec<StringView> r;

@@ -206,7 +206,14 @@ inline string __ftl_fmt_run_int(long v, int uns, const __ftl_fmt_spec& s) {
   __ftl_fmt_end();
   return t;
 }
-inline string __ftl_fmt_run_f64(double v, const __ftl_fmt_spec& s, bool isf, const void* ld) {
+inline string __ftl_od_fmt_run_f128(_Float128 v, const __ftl_fmt_spec& s) {
+  string t;
+  __ftl_fmt_capture_begin((__ftl_string*)(void*)&t);
+  __ftl_fmt_f128(v, s.fill, s.align, s.sign, s.alt, s.zero, s.width, s.prec, s.type);
+  __ftl_fmt_end();
+  return t;
+}
+inline string __ftl_od_fmt_run_f64(double v, const __ftl_fmt_spec& s, bool isf, const void* ld) {
   string t;
   __ftl_fmt_capture_begin((__ftl_string*)(void*)&t);
   if (ld) __ftl_fmt_ldp(ld, s.fill, s.align, s.sign, s.alt, s.zero, s.width, s.prec, s.type);
@@ -336,13 +343,9 @@ template <class T> string __ftl_fmt_one(const T& v, const __ftl_fmt_spec& s) {
   } else if constexpr (is_integral_v<T>) {
     return __ftl_fmt_run_int((long)v, !is_signed_v<T>, s);
   } else if constexpr (is_same_v<T, _Float128>) {
-    string t;
-    __ftl_fmt_capture_begin((__ftl_string*)(void*)&t);
-    __ftl_fmt_f128(v, s.fill, s.align, s.sign, s.alt, s.zero, s.width, s.prec, s.type);
-    __ftl_fmt_end();
-    return t;
+    return __ftl_od_fmt_run_f128(v, s);
   } else if constexpr (is_floating_point_v<T>) {
-    return __ftl_fmt_run_f64(v, s, sizeof(T) <= 4, sizeof(T) > 8 ? &v : nullptr);
+    return __ftl_od_fmt_run_f64(v, s, sizeof(T) <= 4, sizeof(T) > 8 ? &v : nullptr);
   } else if constexpr (__ftl_fmt_text<T>) {
     if (s.type == '?') {
       string q = __ftl_fmt_quoted(string(v.data(), v.size()));

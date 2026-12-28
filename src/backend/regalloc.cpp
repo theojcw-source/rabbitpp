@@ -27,14 +27,14 @@ void join_groups(Vec<LiveInterval>& ivs, i32 a, i32 b) {
     if (a != b) ivs[b].group = a;
 }
 
-void split_ranges(const Vec<LiveRange>& r, const Vec<LiveRange>& lr, Vec<LiveRange>& keep, Vec<LiveRange>& cut) {
+void split_ranges(const LiveRanges& r, const LiveRanges& lr, LiveRanges& keep, LiveRanges& cut) {
 #ifdef FTL_CHECKED
     for (const LiveRange& x : r)
         if (x.from >= x.to) fatal("internal: split_ranges: an empty live range [%d, %d)", x.from, x.to);
 #endif
     usize j = 0;
     auto at = lr.empty() ? r.end() : std::ranges::upper_bound(r, lr[0].from, {}, &LiveRange::to);
-    keep.insert(keep.end(), r.begin(), at);
+    keep.append(r.begin(), at);
     for (; at != r.end(); ++at) {
         const LiveRange& x = *at;
         i32 from = x.from;
@@ -51,15 +51,15 @@ void split_ranges(const Vec<LiveRange>& r, const Vec<LiveRange>& lr, Vec<LiveRan
             from = max(from, lr[jj].to);
         }
     }
-    keep.insert(keep.end(), at, r.end());
+    keep.append(at, r.end());
 }
 
 namespace {
 
 f32 weight_per_length(f32 weight, i32 len) { return weight / (f32(len) * 0.5f + 25.0f); }
 
-Vec<LiveRange> merge_ranges(const Vec<LiveRange>& a, const Vec<LiveRange>& b) {
-    Vec<LiveRange> out;
+template <class List, class A, class B> List merge_ranges(const A& a, const B& b) {
+    List out;
     out.reserve(a.size() + b.size());
     usize i = 0, j = 0;
     while (i < a.size() || j < b.size()) {
@@ -70,7 +70,7 @@ Vec<LiveRange> merge_ranges(const Vec<LiveRange>& a, const Vec<LiveRange>& b) {
     return out;
 }
 
-static bool overlap(const Vec<LiveRange>& a, const Vec<LiveRange>& b, usize i = 0, usize j = 0) {
+template <class A, class B> bool overlap(const A& a, const B& b, usize i = 0, usize j = 0) {
     while (i < a.size() && j < b.size()) {
         if (a[i].to <= b[j].from) ++i;
         else if (b[j].to <= a[i].from) ++j;
@@ -146,7 +146,7 @@ class LinearScan {
             usize ci = 0, si = 0;
             prefer_saved_.assign(ivs_.size(), 0);
             for (i32 v : order) {
-                const Vec<LiveRange>& rs = ivs_[v].ranges;
+                const LiveRanges& rs = ivs_[v].ranges;
                 if (rs.size() != 1) {
                     if (covers_clobber(v)) prefer_saved_[group_root(ivs_, v)] = 1;
                     continue;
@@ -172,7 +172,7 @@ class LinearScan {
         if (mark_savable(order)) {
             f32 first = cost(order);
             Vec<i32> loc1 = loc_, reg1 = reg_, spilled1 = spilled_, web1, from_def1 = from_def_;
-            Vec<Vec<LiveRange>> web_ranges1;
+            Sparse<WebRanges> web_ranges1;
             Vec<LiveInterval> kids1(ivs_.begin() + base_n_, ivs_.end());
             swap(web1, web_), swap(web_ranges1, web_ranges_);
             saving_ = true;
@@ -277,7 +277,7 @@ class LinearScan {
             if (reg_[v] < 0) c += ivs_[v].weight;
             else if (ivs_[v].saved) c += ivs_[v].save_cost;
             else used |= RegMask{1} << reg_[v];
-            for (auto [h, w] : ivs_[v].copies)
+            for (auto [h, w, edge] : ivs_[v].copies)
                 if (reg_[h] != reg_[v] || reg_[v] < 0) c += w * 0.5f;
         }
         return c + preserved_cost * f32(__builtin_popcountll(used & ~cfg_.clobber_mask));
@@ -322,9 +322,9 @@ class LinearScan {
     Vec<i32>& loc_;
     usize base_n_;
 
-    void cut(LiveInterval&& c, Vec<LiveRange>* kept = nullptr) {
+    void cut(LiveInterval&& c, LiveRanges* kept = nullptr) {
         LiveInterval& p = ivs_[c.parent];
-        Vec<LiveRange> keep, in;
+        LiveRanges keep, in;
         if (kept)
             keep = std::move(*kept);
         else split_ranges(p.ranges, c.ranges, keep, in);
@@ -362,7 +362,7 @@ class LinearScan {
         while (si.built < stage) si.build(si.ctx, si.built + 1), ++si.built;
         return si;
     }
-    void overlap_blocks(i32 v, const Vec<LiveRange>& with, Vec<i32>& bl, usize cap) const {
+    void overlap_blocks(i32 v, const LiveRanges& with, Vec<i32>& bl, usize cap) const {
         const SplitInfo& si = split_info();
         const auto& a = ivs_[v].ranges;
         for (usize i = cursor_[v], j = 0; i < a.size() && j < with.size() && bl.size() <= cap;) {
@@ -377,7 +377,6 @@ class LinearScan {
     static constexpr f32 split_fac = 0.5f;
     static constexpr f32 min_split_gain = 1.0f;
     bool saving_ = false;
-    bool wr_clean_ = false, ch_clean_ = false;
     bool cur_clobbered_ = false;
     RegMask cur_fixed_blocked_ = 0;
     i32 split_says_evict_ = -1;
@@ -481,13 +480,13 @@ class LinearScan {
     }
     i32 split_for_partner(i32 cur, i32 chosen, RegMask fixed) {
         const LiveInterval& iv = ivs_[cur];
-        if (!cfg_.edge_freq || iv.copy_edge.size() != iv.copies.size()) return -1;
+        if (!cfg_.edge_freq) return -1;
         i32 r = -1;
         f32 best_w = 0, chosen_w = 0;
-        for (usize k = 0; k < iv.copies.size(); ++k) {
-            i32 pr = reg_[iv.copies[k].first];
-            if (pr < 0 || iv.copies[k].second < 8.0f) continue;
-            f32 w = cfg_.edge_freq(cfg_.edge_ctx, iv.copy_edge[k].first, iv.copy_edge[k].second);
+        for (const LiveCopy& copy : iv.copies) {
+            i32 pr = reg_[copy.partner];
+            if (pr < 0 || copy.weight < 8.0f) continue;
+            f32 w = cfg_.edge_freq(cfg_.edge_ctx, copy.edge.first, copy.edge.second);
             if (pr == chosen) chosen_w += w;
             else if (w > best_w && (iv.allowed >> pr & 1) && !(fixed >> pr & 1) && (order_mask_ >> pr & 1))
                 r = pr, best_w = w;
@@ -528,7 +527,7 @@ class LinearScan {
             usize at = part_uses_.size();
             part_uses_.push_back({0, 0});
             f32 t = 0;
-            const Vec<LiveRange>& rs = ivs_[v].ranges;
+            const LiveRanges& rs = ivs_[v].ranges;
             usize j = 0;
             for (const Pair<i32, f32>* e = ub; e != ub + ub[-1].first; ++e) {
                 i32 bf = si.from[e->first], bt = si.to[e->first];
@@ -653,7 +652,7 @@ class LinearScan {
             if (!c.ranges.empty() && c.ranges.back().to == si.from[k]) c.ranges.back().to = si.to[k];
             else c.ranges.push_back({si.from[k], si.to[k]});
         }
-        Vec<LiveRange> keep, part;
+        LiveRanges keep, part;
         split_ranges(ivs_[v].ranges, c.ranges, keep, part);
         c.ranges = std::move(part);
         c.weight = w_in;
@@ -907,17 +906,17 @@ class LinearScan {
                 }
         if (chosen >= 0 && iv.copies.size() > 1) {
             RegMask regs = 0;
-            for (const auto& [p, w] : iv.copies)
+            for (const auto& [p, w, edge] : iv.copies)
                 if (i32 r = reg_[p]; r >= 0 && !(blocked >> r & 1)) regs |= RegMask{1} << r;
-            bool by_freq = regs & (regs - 1) && cfg_.edge_freq && iv.copy_edge.size() == iv.copies.size();
+            bool by_freq = regs & (regs - 1) && cfg_.edge_freq;
             f32 score[64] = {};
-            for (usize k = 0; k < iv.copies.size(); ++k)
-                if (i32 r = reg_[iv.copies[k].first]; r >= 0 && !(blocked >> r & 1))
-                    score[r] += by_freq ? cfg_.edge_freq(cfg_.edge_ctx, iv.copy_edge[k].first, iv.copy_edge[k].second)
-                                        : iv.copies[k].second;
+            for (const LiveCopy& copy : iv.copies)
+                if (i32 r = reg_[copy.partner]; r >= 0 && !(blocked >> r & 1))
+                    score[r] += by_freq ? cfg_.edge_freq(cfg_.edge_ctx, copy.edge.first, copy.edge.second)
+                                        : copy.weight;
             bool leaf = !cfg_.clobbers || cfg_.clobbers->empty();
             i32 best = chosen;
-            for (const auto& [p, w] : iv.copies)
+            for (const auto& [p, w, edge] : iv.copies)
                 if (i32 r = reg_[p]; r >= 0 && !(blocked >> r & 1)
                     && (score[r] > score[best]
                         || (leaf && score[r] == score[best] && (cfg_.clobber_mask >> r & 1)
@@ -980,20 +979,18 @@ class LinearScan {
     RegMask phi_cycle_regs(i32 cur, bool swaps = true, i32 only = -1) const {
         RegMask cycle = 0;
         const LiveInterval& iv = ivs_[cur];
-        bool edges = iv.copy_edge.size() == iv.copies.size();
-        for (usize k = 0; k < iv.copies.size(); ++k) {
-            i32 p = iv.copies[k].first;
+        for (const LiveCopy& copy : iv.copies) {
+            i32 p = copy.partner;
             if (reg_[p] < 0 || ivs_[p].phi_ring < 0) continue;
             int steps = 0;
             for (i32 q = ivs_[p].phi_ring; q != p && q >= 0 && steps < 32; q = ivs_[q].phi_ring, ++steps) {
                 i32 r = reg_[q];
                 if (r < 0 || (cycle >> r & 1) || (only >= 0 && r != only)) continue;
                 const LiveInterval& qv = ivs_[q];
-                bool q_edges = edges && qv.copy_edge.size() == qv.copies.size();
-                for (usize k2 = 0; k2 < qv.copies.size(); ++k2)
-                    if (const Pair<i32, f32>& c2 = qv.copies[k2]; c2.first != cur && reg_[c2.first] != r
-                        && (swaps || reg_[c2.first] != reg_[p]) && (!q_edges || qv.copy_edge[k2] == iv.copy_edge[k])
-                        && overlap(ivs_[c2.first].ranges, iv.ranges)) {
+                for (const LiveCopy& c2 : qv.copies)
+                    if (c2.partner != cur && reg_[c2.partner] != r
+                        && (swaps || reg_[c2.partner] != reg_[p]) && c2.edge == copy.edge
+                        && overlap(ivs_[c2.partner].ranges, iv.ranges)) {
                         cycle |= RegMask{1} << r;
                         break;
                     }
@@ -1100,7 +1097,7 @@ class LinearScan {
             const LiveInterval& iv = ivs_[v];
             if (iv.copies.empty() || iv.parent >= 0 || has_child_[v]) continue;
             f32 w = 0;
-            for (auto [h, hw] : iv.copies)
+            for (auto [h, hw, edge] : iv.copies)
                 if (reg_[h] >= 0) w += hw;
             if (w > 0) cands.push_back({w, v});
         }
@@ -1108,7 +1105,7 @@ class LinearScan {
         stable_sort(cands, [](const Cand& a, const Cand& b) { return a.w > b.w; });
         RegMask wanted = 0;
         for (const Cand& c : cands)
-            for (auto [h, hw] : ivs_[c.v].copies)
+            for (auto [h, hw, edge] : ivs_[c.v].copies)
                 if (reg_[h] >= 0) wanted |= RegMask{1} << reg_[h];
         Occupancy occ = occupancy(wanted);
         bool any = false;
@@ -1118,11 +1115,11 @@ class LinearScan {
             RegMask bad = ~iv.allowed | fixed_mask(v) | (covers_clobber(v) ? cfg_.clobber_mask : 0);
             i32 chosen = -1;
             f32 best = 0;
-            for (auto [h, hw] : iv.copies) {
+            for (auto [h, hw, edge] : iv.copies) {
                 i32 r = reg_[h];
                 if (r < 0 || (bad >> r & 1) || !reg_free(occ, r, v)) continue;
                 f32 w = 0;
-                for (auto [h2, w2] : iv.copies)
+                for (auto [h2, w2, edge] : iv.copies)
                     if (reg_[h2] == r) w += w2;
                 if (w > best) best = w, chosen = r;
             }
@@ -1143,7 +1140,7 @@ class LinearScan {
             const LiveInterval& iv = ivs_[v];
             i32 r = reg_[v];
             if (r < 0 || iv.copies.empty()) continue;
-            for (auto [h, w] : iv.copies)
+            for (auto [h, w, edge] : iv.copies)
                 if (reg_[h] >= 0 && reg_[h] != r && (iv.allowed >> reg_[h] & 1)) {
                     cands.push_back(i32(v));
                     break;
@@ -1156,7 +1153,7 @@ class LinearScan {
         Vec<i32> copy_of(n, -1);
         for (usize x = 0; x < n; ++x) {
             if (reg_[x] < 0) continue;
-            for (auto [p, w] : ivs_[x].copies) copy_of[p] = i32(x);
+            for (auto [p, w, edge] : ivs_[x].copies) copy_of[p] = i32(x);
             for (i32 h : ivs_[x].hints) {
                 if (h < 0 || reg_[h] != reg_[x] || copy_of[h] == i32(x)) continue;
                 i32 a = root(i32(x)), b = root(h);
@@ -1186,7 +1183,7 @@ class LinearScan {
         RegMask wanted = 0;
         for (const Vec<i32>& u : units)
             for (i32 x : u)
-                for (auto [h, w] : ivs_[x].copies)
+                for (auto [h, w, edge] : ivs_[x].copies)
                     if (reg_[h] >= 0) wanted |= RegMask{1} << reg_[h];
         Occupancy occ = occupancy(wanted);
         for (const Vec<i32>& u : units) {
@@ -1195,7 +1192,7 @@ class LinearScan {
             for (i32 x : u) bad |= ~ivs_[x].allowed | fixed_mask(x);
             auto member = [&](i32 h) { return contains(u, h); };
             for (i32 x : u)
-                for (auto [h, w] : ivs_[x].copies)
+                for (auto [h, w, edge] : ivs_[x].copies)
                     if (i32 r = reg_[h]; r >= 0 && !((bad | free) >> r & 1) && !member(h)) {
                         bool ok = true;
                         for (i32 y : u) ok = ok && reg_free(occ, r, y);
@@ -1205,11 +1202,11 @@ class LinearScan {
             f32 w_reg[64] = {};
             for (i32 x : u) {
                 const LiveInterval& iv = ivs_[x];
-                bool by_freq = cfg_.edge_freq && iv.copy_edge.size() == iv.copies.size();
-                for (usize k = 0; k < iv.copies.size(); ++k)
-                    if (i32 r = reg_[iv.copies[k].first]; r >= 0 && ((free >> r & 1) || r == cur) && !member(iv.copies[k].first))
-                        w_reg[r] += by_freq ? cfg_.edge_freq(cfg_.edge_ctx, iv.copy_edge[k].first, iv.copy_edge[k].second)
-                                            : iv.copies[k].second;
+                bool by_freq = cfg_.edge_freq;
+                for (const LiveCopy& copy : iv.copies)
+                    if (i32 r = reg_[copy.partner]; r >= 0 && ((free >> r & 1) || r == cur) && !member(copy.partner))
+                        w_reg[r] += by_freq ? cfg_.edge_freq(cfg_.edge_ctx, copy.edge.first, copy.edge.second)
+                                            : copy.weight;
             }
             i32 best = cur;
             for (RegMask m = free; m; m &= m - 1)
@@ -1225,17 +1222,32 @@ class LinearScan {
     }
 
     Vec<i32> web_;
-    Vec<Vec<LiveRange>> web_ranges_;
-    Vec<Vec<i32>> children_;
+    template <class List> struct Sparse {
+        Vec<List> lists;
+        Vec<i32> used;
+        void clear() {
+            for (i32 v : used) lists[v].clear();
+            used.clear();
+        }
+        void start(usize n) {
+            clear();
+            if (lists.size() < n) lists.resize(n);
+        }
+        List& at(i32 v) { return used.push_back(v), lists[v]; }
+        const List& operator[](i32 v) const { return lists[v]; }
+    };
+    using WebRanges = Vec<LiveRange>;
+    Sparse<WebRanges> web_ranges_;
+    Sparse<Vec<i32>> children_;
 
     i32 web_root(i32 v) { return find_root(web_, v); }
-    Vec<LiveRange> slot_ranges(i32 v) {
+    WebRanges slot_ranges(i32 v) {
         const Vec<i32>& cs = children_[v];
-        if (cs.empty()) return ivs_[v].ranges;
-        if (cs.size() == 1) return merge_ranges(ivs_[v].ranges, ivs_[cs[0]].ranges);
+        if (cs.empty()) return WebRanges(ivs_[v].ranges.begin(), ivs_[v].ranges.end());
+        if (cs.size() == 1) return merge_ranges<WebRanges>(ivs_[v].ranges, ivs_[cs[0]].ranges);
         usize n = ivs_[v].ranges.size();
         for (i32 c : cs) n += ivs_[c].ranges.size();
-        Vec<LiveRange> all;
+        WebRanges all;
         all.reserve(n);
         for (const LiveRange& x : ivs_[v].ranges) all.push_back(x);
         for (i32 c : cs)
@@ -1245,8 +1257,8 @@ class LinearScan {
     }
     void join_webs(i32 a, i32 b) {
         a = web_root(a), b = web_root(b);
-        web_ranges_[a] = merge_ranges(web_ranges_[a], web_ranges_[b]);
-        web_ranges_[b] = {};
+        web_ranges_.at(a) = merge_ranges<WebRanges>(web_ranges_[a], web_ranges_[b]);
+        web_ranges_.at(b) = {};
         web_[b] = a;
     }
 
@@ -1256,29 +1268,13 @@ class LinearScan {
         usize n = ivs_.size();
         web_.resize(n);
         for (usize v = 0; v < n; ++v) web_[v] = i32(v);
-        if (wr_clean_ && web_ranges_.size() == n) {
-            for (i32 v : wr_touched_) web_ranges_[v] = {};
-        } else {
-            web_ranges_.clear();
-            web_ranges_.resize(n);
-        }
-        if (ch_clean_ && children_.size() == n) {
-            for (i32 p : ch_touched_) children_[p].clear();
-        } else {
-            children_.clear();
-            children_.resize(n);
-        }
-        wr_touched_.clear(), ch_touched_.clear();
-        wr_clean_ = ch_clean_ = true;
-        auto add_child = [&](i32 p, i32 c) {
-            if (children_[p].empty()) ch_touched_.push_back(p);
-            children_[p].push_back(c);
-        };
+        web_ranges_.start(n), children_.start(n);
+        auto add_child = [&](i32 p, i32 c) { children_.at(p).push_back(c); };
         for (i32 c : order)
             if (ivs_[c].parent >= 0) add_child(ivs_[c].parent, c);
         for (usize c = base_n_; c < n; ++c) add_child(ivs_[c].parent, i32(c));
         Vec<u8> sp(n, 0);
-        for (i32 v : spilled_) sp[v] = 1, web_ranges_[v] = slot_ranges(v);
+        for (i32 v : spilled_) sp[v] = 1, web_ranges_.at(v) = slot_ranges(v);
         Vec<i32> part_web, part_roots;
         for (i32 c : spilled_) {
             if (ivs_[c].parent < 0) continue;
@@ -1297,7 +1293,7 @@ class LinearScan {
             i32 s = ivs_[v].alias;
             if (s >= 0 && sp[s] && web_root(v) != web_root(s)) join_webs(s, v);
         }
-        if (cfg_.own_slots) return void(wr_touched_ = spilled_);
+        if (cfg_.own_slots) return;
         join_copies(sp);
         Vec<i32> work;
         Vec<Pair<i32, f32>> by_web;
@@ -1310,7 +1306,7 @@ class LinearScan {
             f32 own = iv.weight - iv.copy_weight;
             by_web.clear();
             f32 to_spilled = 0;
-            for (auto [h, w] : iv.copies) {
+            for (auto [h, w, edge] : iv.copies) {
                 if (!sp[h]) continue;
                 if (ivs_[h].in_place == q) own = max(own - w, 0.0f);
                 to_spilled += w;
@@ -1325,19 +1321,18 @@ class LinearScan {
             for (auto [r, w] : by_web)
                 if (w > best_w) best = r, best_w = w;
             if (best < 0 || best_w - (to_spilled - best_w) <= own) continue;
-            Vec<LiveRange> rq = slot_ranges(q);
+            WebRanges rq = slot_ranges(q);
             if (overlap(rq, web_ranges_[best])) continue;
             reg_[q] = -1;
             ivs_[q].saved = false;
             sp[q] = 1;
             spilled_.push_back(q);
-            web_ranges_[q] = std::move(rq);
+            web_ranges_.at(q) = std::move(rq);
             join_webs(best, q);
             moved_.push_back(q);
-            for (auto [h, w] : iv.copies)
+            for (auto [h, w, edge] : iv.copies)
                 if (reg_[h] >= 0) work.push_back(h);
         }
-        wr_touched_ = spilled_;
     }
     void join_spilled_copies() {
         if (spilled_.empty() || web_.size() != ivs_.size() || cfg_.own_slots) return;
@@ -1352,7 +1347,7 @@ class LinearScan {
         };
         Vec<Copy> copies;
         for (i32 v : spilled_)
-            for (auto [h, w] : ivs_[v].copies)
+            for (auto [h, w, edge] : ivs_[v].copies)
                 if (h > v && sp[h] && web_root(h) != web_root(v)) copies.push_back({w, v, h});
         stable_sort(copies, [](const Copy& x, const Copy& y) { return x.w > y.w; });
         for (const Copy& c : copies) {
@@ -1369,13 +1364,21 @@ class LinearScan {
         }
         return e;
     }
+    i32 first_part_start(i32 v) {
+        i32 s = INT32_MAX;
+        for (i32 c : children_[v]) {
+            if (!ivs_[c].empty()) s = min(s, ivs_[c].start());
+            if (!children_[c].empty()) s = min(s, first_part_start(c));
+        }
+        return s;
+    }
     void store_at_definitions(const Vec<i32>& roots, const Vec<i32>& part_web) {
         SplitInfo& si = *cfg_.split;
         for (i32 r : roots) {
             i32 w = part_web[r];
             if (r >= si.n_values) continue;
             split_info();
-            Vec<LiveRange>& parts = web_ranges_[web_root(w)];
+            WebRanges& parts = web_ranges_.at(web_root(w));
             i32 start = ivs_[r].start();
             if (parts.front().from <= start) continue;
             f32 def = si.freq[si.block_at(start)];
@@ -1396,12 +1399,11 @@ class LinearScan {
                 if (entries > def) break;
             }
             if (entries <= def) continue;
-            LiveRange all{start, max({parts.back().to, ivs_[r].end(), last_part_end(r)})};
+            LiveRange all{min(start, first_part_start(r)), max({parts.back().to, ivs_[r].end(), last_part_end(r)})};
             parts.assign(1, all);
             from_def_.push_back(r);
         }
     }
-    Vec<i32> wr_touched_, ch_touched_;
 
     i32 assign_slots() {
         Vec<i32> roots;
@@ -1416,6 +1418,33 @@ class LinearScan {
             slot_of[v] = take_slot(slot_end, cfg_.own_slots ? INT32_MIN : web_ranges_[v].front().from,
                                    web_ranges_[v].back().to);
         for (i32 v : spilled_) loc_[v] = -1 - slot_of[web_root(v)];
+#ifdef FTL_CHECKED
+        if (!cfg_.own_slots && !from_def_.empty()) {
+            usize n = ivs_.size();
+            auto top = [&](i32 c) {
+                while (ivs_[c].parent >= 0) c = ivs_[c].parent;
+                return c;
+            };
+            Vec<i32> lo(n, INT32_MAX), hi(n, INT32_MIN), from(n, INT32_MAX), to(n, INT32_MIN);
+            for (i32 r : from_def_) from[r] = INT32_MAX - 1;
+            for (usize c = 0; c < n; ++c)
+                if (i32 r = top(i32(c)); from[r] != INT32_MAX && !ivs_[c].empty())
+                    from[r] = min(from[r], ivs_[c].start()), to[r] = max(to[r], ivs_[c].end());
+            for (i32 v : roots) lo[v] = web_ranges_[v].front().from, hi[v] = web_ranges_[v].back().to;
+            for (i32 c : spilled_)
+                if (i32 r = top(c), w = web_root(c); r != c && from[r] != INT32_MAX)
+                    lo[w] = min(lo[w], from[r]), hi[w] = max(hi[w], to[r]);
+            Vec<std::tuple<i32, i32, i32>> held;
+            for (i32 v : roots) held.push_back({slot_of[v], lo[v], hi[v]});
+            std::ranges::sort(held);
+            i32 slot = -1, last = INT32_MIN;
+            for (auto [s, at, end] : held) {
+                if (s != slot) slot = s, last = INT32_MIN;
+                if (at < last) fatal("internal: assign_slots: two values live at once share slot %d (at %d)", s, at);
+                last = max(last, end);
+            }
+        }
+#endif
         return i32(slot_end.size());
     }
 };
@@ -1626,7 +1655,7 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
 void undo_splits(Vec<LiveInterval>& ivs, usize n) {
     for (usize c = ivs.size(); c-- > n;) {
         LiveInterval& p = ivs[ivs[c].parent];
-        p.ranges = merge_ranges(p.ranges, ivs[c].ranges);
+        p.ranges = merge_ranges<LiveRanges>(p.ranges, ivs[c].ranges);
     }
     ivs.resize(n);
 }

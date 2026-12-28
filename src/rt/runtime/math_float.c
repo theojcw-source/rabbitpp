@@ -11,19 +11,19 @@ float fabsf(float x) {
   unsigned u = *(unsigned*)&x & 0x7fffffffu;
   return *(float*)&u;
 }
-struct __ftl_sincos_t { double sign[4], hpi_inv, hpi, c0, c1, c2, c3, c4, s1, s2, s3; };
-static const struct __ftl_sincos_t __ftl_sincosf_tab[2] = {
-  {{1.0, -1.0, -1.0, 1.0}, 0x1.45f306dc9c883p+23, 0x1.921fb54442d18p+0, 0x1p0, -0x1.ffffffd0c621cp-2,
-   0x1.55553e1068f19p-5, -0x1.6c087e89a359dp-10, 0x1.99343027bf8c3p-16, -0x1.555545995a603p-3,
-   0x1.1107605230bc4p-7, -0x1.994eb3774cf24p-13},
-  {{1.0, -1.0, -1.0, 1.0}, 0x1.45f306dc9c883p+23, 0x1.921fb54442d18p+0, -0x1p0, 0x1.ffffffd0c621cp-2,
-   -0x1.55553e1068f19p-5, 0x1.6c087e89a359dp-10, -0x1.99343027bf8c3p-16, -0x1.555545995a603p-3,
-   0x1.1107605230bc4p-7, -0x1.994eb3774cf24p-13}};
+__attribute__((always_inline)) static const double* __ftl_sincosf_tab(void) {
+  static const double t[24] = {
+    1.0, 0.0, -0x1.5555554c71cd7p-3, 0x1.1111086a5f5a7p-7, -0x1.a00f7f27155efp-13, 0x1.6cd1f23e953f6p-19,
+    0.0, 1.0, -0x1.ffffffcb82ddbp-2, 0x1.55553c789104dp-5, -0x1.6c07f16585219p-10, 0x1.99169edcdc419p-16,
+    -1.0, 0.0, -0x1.5555554c71cd7p-3, 0x1.1111086a5f5a7p-7, -0x1.a00f7f27155efp-13, 0x1.6cd1f23e953f6p-19,
+    0.0, -1.0, -0x1.ffffffcb82ddbp-2, 0x1.55553c789104dp-5, -0x1.6c07f16585219p-10, 0x1.99169edcdc419p-16};
+  return t;
+}
 static unsigned __ftl_f2u(float f) {
   union { float f; unsigned u; } v = {f};
   return v.u;
 }
-static double __ftl_reduce_largef(unsigned xi, int* n) {
+__attribute__((noinline)) static double __ftl_reduce_largef(unsigned xi, int* n) {
   static const unsigned __ftl_inv_pio4[24] = {
     0xa2,       0xa2f9,     0xa2f983,   0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415, 0x4e441529,
     0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1, 0x2757d1f5, 0x57d1f534, 0xd1f534dd, 0xf534ddc0,
@@ -41,53 +41,41 @@ static double __ftl_reduce_largef(unsigned xi, int* n) {
   *n = (int)q;
   return (double)(long long)res0 * 0x1.921FB54442D18p-62;
 }
-#define __FTL_SINCOSF_POLY(FMA, x, x2, p, n)                                                        \
-  (((n) & 1) == 0 ? FMA((x) * (x2) * (x2), FMA(x2, (p)->s3, (p)->s2), FMA((x) * (x2), (p)->s1, x)) \
-                  : FMA((x2) * (x2) * (x2), FMA(x2, (p)->c4, (p)->c3),                              \
-                        FMA((x2) * (x2), (p)->c2, FMA(x2, (p)->c1, (p)->c0))))
 //@expand
-#define __FTL_SINCOSF_CORE(name, FMA)                                                                  \
-  static unsigned long long name(float y) {                                                            \
-    double x = y;                                                                                      \
-    int n, sign = 0;                                                                                   \
-    float s, c;                                                                                        \
-    const struct __ftl_sincos_t* p = &__ftl_sincosf_tab[0];                                          \
-    unsigned top = (__ftl_f2u(y) >> 20) & 0x7ff;                                                       \
-    if (top < 0x3f4) { \
-      if (top < 0x398) { \
-        s = y;                                                                                         \
-        c = 1.0f;                                                                                      \
-      } else {                                                                                         \
-        double x2 = x * x;                                                                             \
-        s = (float)__FTL_SINCOSF_POLY(FMA, x, x2, p, 0);                                               \
-        c = (float)__FTL_SINCOSF_POLY(FMA, x, x2, p, 1);                                               \
-      }                                                                                                \
-      return (unsigned long long)__ftl_f2u(c) << 32 | __ftl_f2u(s);                                    \
-    }                                                                                                  \
-    if (top < 0x42f) { \
-      double r = x * p->hpi_inv;                                                                       \
-      n = ((int)r + 0x800000) >> 24;                                                                   \
-      x = FMA(-(double)n, p->hpi, x);                                                                  \
-    } else if (top < 0x7f8) {                                                                          \
-      sign = __ftl_f2u(y) >> 31;                                                                       \
-      x = __ftl_reduce_largef(__ftl_f2u(y), &n);                                                       \
-    } else {                                                                                           \
-      s = (y - y) / (y - y);                                                                           \
-      return (unsigned long long)__ftl_f2u(s) << 32 | __ftl_f2u(s);                                    \
-    }                                                                                                  \
-    double sg = p->sign[(n + sign) & 3];                                                               \
-    if ((n + sign) & 2) p = &__ftl_sincosf_tab[1];                                                   \
-    double xs = x * sg, x2 = x * x;                                                                    \
-    \
-    s = (float)__FTL_SINCOSF_POLY(FMA, xs, x2, p, 0);                                                  \
-    c = (float)__FTL_SINCOSF_POLY(FMA, xs, x2, p, 1);                                                  \
-    unsigned long long v = (unsigned long long)__ftl_f2u(c) << 32 | __ftl_f2u(s);                      \
-    int k = (n & 1) << 5;                                                                              \
-    return v << k | v >> ((64 - k) & 63);                                                              \
+#define __FTL_SINCOSF_CORE(name, FMA)                                                               \
+  __attribute__((always_inline)) static unsigned long long name(float y, int k) {                   \
+    unsigned a = __ftl_f2u(y) & 0x7fffffff;                                                         \
+    float s = 0, c = 0;                                                                             \
+    if (__builtin_expect(a - 0x39800000 >= 0x7f800000 - 0x39800000, 0)) { \
+      if (a >= 0x7f800000) s = c = (y - y) / (y - y);                                               \
+      else s = y, c = 1.0f;                                                                         \
+    } else {                                                                                        \
+      double x = y;                                                                                 \
+      int q;                                                                                        \
+      if (__builtin_expect(a < 0x4d800000, 1)) {                                                    \
+        q = (int)(((long long)(x * 0x1.45f306dc9c883p+23) + 0x800000) >> 24);                       \
+        double kd = q;                                                                              \
+        x = FMA(kd, -0x1.1a62633145c07p-54, FMA(kd, -0x1.921fb54442d18p+0, x));                     \
+      } else {                                                                                      \
+        x = __ftl_reduce_largef(__ftl_f2u(y), &q);                                                  \
+        if (y < 0) q = -q, x = -x;                                                                  \
+      }                                                                                             \
+      double x2 = x * x, x4 = x2 * x2;                                                              \
+      const double *u = __ftl_sincosf_tab() + 6 * (q & 3), *v = __ftl_sincosf_tab() + 6 * ((q + 1) & 3); \
+      if (k != 1) {                                                                                 \
+        double b = FMA(x, u[0], u[1]), p = FMA(FMA(u[5], x2, u[4]), x4, FMA(u[3], x2, u[2]));       \
+        s = (float)FMA(b * x2, p, b);                                                               \
+      }                                                                                             \
+      if (k != 0) {                                                                                 \
+        double b = FMA(x, v[0], v[1]), p = FMA(FMA(v[5], x2, v[4]), x4, FMA(v[3], x2, v[2]));       \
+        c = (float)FMA(b * x2, p, b);                                                               \
+      }                                                                                             \
+    }                                                                                               \
+    return (unsigned long long)__ftl_f2u(c) << 32 | __ftl_f2u(s);                                   \
   }
 __FTL_SINCOSF_CORE(__ftl_sincosf_hw, __builtin_ftl_fma)
 __FTL_SINCOSF_CORE(__ftl_sincosf_sw, __FTL_SW_FMA)
-__FTL_FMA_DISPATCH(unsigned long long, __ftl_sincosf2, (float x), (x), __ftl_sincosf_hw(x), __ftl_sincosf_sw(x))
+__FTL_FMA_DISPATCH(unsigned long long, __ftl_sincosf2, (float x), (x), __ftl_sincosf_hw(x, 2), __ftl_sincosf_sw(x, 2))
 static float __ftl_u2f(unsigned u) {
   union { unsigned u; float f; } v = {u};
   return v.f;
@@ -186,10 +174,6 @@ double atanh(double x);
 double log1p(double x);
 double erf(double x);
 double erfc(double x);
-float sinhf(float x) { return __ftl_tinyf((float)sinh((double)x)); }
-float coshf(float x) { return (float)cosh((double)x); }
-float tanhf(float x) { return __ftl_tinyf((float)tanh((double)x)); }
-float expm1f(float x) { return __ftl_tinyf((float)expm1((double)x)); }
 __attribute__((always_inline)) static const double* __ftl_atanf_tab(int i) {
   static const double t[17][8] = {
     {0, 0.99999999999999922, 0, -0.33333333330750392,
@@ -300,11 +284,111 @@ __FTL_TANF_CORE(__ftl_tanf_sw, __FTL_SW_FMA, __FTL_MADD)
 __FTL_FMA_DISPATCH(float, atanf, (float x), (x), __ftl_atanf_hw(x), __ftl_atanf_sw(x))
 __FTL_FMA_DISPATCH(float, atan2f, (float y, float x), (y, x), __ftl_atanf_hw2(y, x), __ftl_atanf_sw2(y, x))
 __FTL_FMA_DISPATCH(float, tanf, (float x), (x), __ftl_tanf_hw(x), __ftl_tanf_sw(x))
-float log1pf(float x) { return __ftl_tinyf((float)log1p((double)x)); }
-float log10f(float x) { return (float)log10((double)x); }
-float asinhf(float x) { return __ftl_tinyf((float)asinh((double)x)); }
-float acoshf(float x) { return (float)acosh((double)x); }
-float atanhf(float x) { return __ftl_tinyf((float)atanh((double)x)); }
+__attribute__((noinline)) static float __ftl_hypf_slow(float x, int k) {
+  unsigned xb = __ftl_f2u(x), xa = xb & 0x7fffffff;
+  double t = (double)x;
+  int tiny = xa - 0x00800001u < 0x39800000u - 0x00800001u;
+  switch (k) {
+    case 0: return tiny ? (float)(t + t * 0x1p-40) : __ftl_tinyf((float)sinh(t));
+    case 1: return xa - 0x21800000u < 0x39800000u - 0x21800000u ? (float)(1.0 + 0.5 * t * t) : (float)cosh(t);
+    case 2:
+      if (xa - 0x41200000u < 0x7f800000u - 0x41200000u)
+        return (float)((xb >> 31 ? -1.0 : 1.0) * (1.0 - __ftl_opaque(0x1p-40)));
+      if (xa == 0x7f800000) return xb >> 31 ? -1.0f : 1.0f;
+      return tiny ? (float)(t - t * 0x1p-40) : __ftl_tinyf((float)tanh(t));
+    case 3:
+      if (xb - 0xc1e00001u < 0xff800000u - 0xc1e00001u) return (float)(__ftl_opaque(0x1p-40) - 1.0);
+      if (xa - 0x25000001u < 0x2b000000u - 0x25000001u) return (float)(t + t * (x > 0 ? 0x1p-42 : -0x1p-42));
+      return __ftl_tinyf((float)expm1(t));
+    case 4:
+      if (xa - 0x24800000u < 0x2b000000u - 0x24800000u) return (float)(t + t * (x > 0 ? -0x1p-42 : 0x1p-42));
+      return __ftl_tinyf((float)log1p(t));
+    case 5: return (float)log10(t);
+    case 6: return tiny ? (float)(t - t * 0x1p-40) : __ftl_tinyf((float)asinh(t));
+    case 7: return (float)acosh(t);
+    default: return tiny ? (float)(t + t * 0x1p-40) : __ftl_tinyf((float)atanh(t));
+  }
+}
+//@expand
+#define __FTL_HYPF_CORE(name, FMA)                                                                     \
+  static float name(float x, int k) {                                                                  \
+    unsigned xb = __ftl_f2u(x), xa = xb & 0x7fffffff;                                                  \
+    double t = (double)x, ax = (double)__ftl_u2f(xa), u = ax * ax, r = 0, z = 0, s = 1.0;              \
+    int m = 0; \
+    if (k <= 2) {                                                                                      \
+      if (xa - 0x39800000u < (k == 2 ? 0x41200000u : 0x42b40000u) - 0x39800000u) {                    \
+        int n = (int)(FMA(ax, 0x1.71547652b82fep+5, 0.5));                                             \
+        double nd = (double)n, rr = FMA(nd, -0x1.cf79abc9e3b3ap-45, FMA(nd, -0x1.62e42fefap-6, ax)), w = rr * rr; \
+        union { double d; unsigned long long u; } a = {__ftl_hy_exp2_tab[2 * (n & 31)]}, b = {__ftl_hy_exp2_tab[2 * (-n & 31)]}; \
+        a.u += (unsigned long long)(n >> 5) << 52, b.u += (unsigned long long)(-n >> 5) << 52;      \
+        double c = FMA(FMA(0x1.5555acd09608bp-5, w, 0x1.fffffffff57d8p-2), w, 1.0);                    \
+        double q = FMA(FMA(0x1.1111430e59467p-7, w, 0x1.555555555254ap-3), w * rr, rr);                \
+        double ap = a.d + b.d, am = a.d - b.d, sh = FMA(am, c, ap * q), ch = FMA(ap, c, am * q);       \
+        r = k == 0 ? 0.5 * sh : k == 1 ? 0.5 * ch : sh / ch;                                           \
+        if (__builtin_expect(!__ftl_round_unsure(r), 1)) return (float)(k != 1 && xb >> 31 ? -r : r); \
+      }                                                                                                \
+    } else if (k == 3) {                                                                               \
+      if (xa - 0x2b000000u < 0x42b40000u - 0x2b000000u && xb <= 0xc1e00000u) {                         \
+        int n = (int)(FMA(t, 0x1.71547652b82fep+5, 4096.5)) - 4096;                                    \
+        double nd = (double)n, rr = FMA(nd, -0x1.cf79abc9e3b3ap-45, FMA(nd, -0x1.62e42fefap-6, t)), w = rr * rr; \
+        union { double d; unsigned long long u; } a = {__ftl_hy_exp2_tab[2 * (n & 31)]};                \
+        a.u += (unsigned long long)(n >> 5) << 52;                                                     \
+        double p = FMA(FMA(0x1.1111430e59467p-7, rr, 0x1.5555acd09608bp-5), w, FMA(0x1.555555555254ap-3, rr, 0x1.fffffffff57d8p-2)); \
+        r = FMA(a.d, FMA(p, w, rr), a.d - 1.0);                                                        \
+        if (__builtin_expect(!__ftl_round_unsure(r), 1)) return (float)r;                              \
+      }                                                                                                \
+    } else if (k == 4) {                                                                               \
+      if (xa - 0x2b000000u < 0x7f800000u - 0x2b000000u && xb < 0xbf800000u)                            \
+        m = xa < 0x3d000000 ? 2 : 1, z = xa < 0x3d000000 ? t : 1.0 + t;                               \
+    } else if (k == 5) {                                                                               \
+      if (xb - 1 < 0x7f7fffffu && t != 1.0)                                                            \
+        m = fabs(t - 1.0) < 0x1p-5 ? 2 : 1, z = m == 2 ? t - 1.0 : t, s = 0x1.bcb7b1526e50ep-2;        \
+    } else if (k == 6 || k == 8) {                                                                     \
+      if (xa - 0x39800000u < (k == 6 ? 0x7f800000u : 0x3f800000u) - 0x39800000u) {                    \
+        if (xa >= 0x3e000000) m = 1, z = k == 6 ? ax + __builtin_sqrt(u + 1.0) : (1.0 + ax) / (1.0 - ax), s = k == 6 ? 1.0 : 0.5; \
+        else if (k == 6)                                                                               \
+          r = FMA(FMA(FMA(FMA(-0x1.63a9a88ae3fecp-6, u, 0x1.f1a144b04ddc7p-6), u * u, FMA(-0x1.6db6c07a07004p-5, u, 0x1.3333332c788d0p-4)), u, -0x1.5555555555107p-3), u * ax, ax); \
+        else                                                                                           \
+          r = FMA(FMA(FMA(FMA(0x1.80f2809fe31c3p-4, u, 0x1.c6f01758d3947p-4), u * u, FMA(0x1.249268ec733a2p-3, u, 0x1.99999989afdd7p-3)), u, 0x1.5555555555f85p-2), u * ax, ax); \
+        m = m ? m : 3;                                                                                 \
+      }                                                                                                \
+    } else if (xb - 0x3f800001u < 0x7f800000u - 0x3f800001u) {                                         \
+      double d = t - 1.0;                                                                              \
+      if (d < 0x1p-5) {                                                                                \
+        double q = __builtin_sqrt(d + d);                                                              \
+        r = FMA(FMA(FMA(FMA(-0x1.63a9a88ae3fecp-11, d, 0x1.f1a144b04ddc7p-10), d * d, FMA(-0x1.6db6c07a07004p-8, d, 0x1.3333332c788d0p-6)), d, -0x1.5555555555107p-4), d * q, q), m = 3; \
+      } else m = 1, z = t + __builtin_sqrt(FMA(t, t, -1.0));                                           \
+    }                                                                                                  \
+    if (m == 1) {                                                                                      \
+      const double* T = __ftl_log_tab();                                                               \
+      union { double d; unsigned long long u; } v = {z};                                               \
+      unsigned long long tmp = v.u - 0x3fe6000000000000ull;                                            \
+      int i = (int)((tmp >> 45) % 128);                                                                \
+      double kd = (double)(int)((long long)tmp >> 52);                                                 \
+      v.u -= tmp & 0xfffull << 52;                                                                     \
+      double rr = FMA(v.d, T[2 * i], -1.0), w = rr * rr;                                               \
+      double p = FMA(FMA(0x1.999abd3d2cfe9p-3, rr, -0x1.0000aa1f67311p-2), w, FMA(0x1.55555555432a0p-2, rr, -0x1.ffffffffeacd8p-2)); \
+      r = s * (FMA(p, w, rr) + FMA(kd, 0x1.62e42fefa39efp-1, T[2 * i + 1]));                          \
+    } else if (m == 2) {                                                                               \
+      double w = z * z, w2 = w * w;                                                                    \
+      double p = FMA(FMA(0x1.24f5f8b69277ep-3, z, -0x1.555549836253ep-3), w, FMA(0x1.99998d21b6b01p-3, z, -0x1.0000000032a6cp-2)); \
+      p = FMA(FMA(-0x1.005ba21352ec5p-3, w2, p), w, FMA(0x1.55555555873a1p-2, z, -0x1.fffffffffffffp-2)); \
+      r = s * FMA(p, w, z);                                                                            \
+    }                                                                                                  \
+    if (m && __builtin_expect(!__ftl_round_unsure(r), 1)) return (float)((k == 6 || k == 8) && xb >> 31 ? -r : r); \
+    return __ftl_hypf_slow(x, k);                                                                      \
+  }
+__FTL_HYPF_CORE(__ftl_hypf_hw, __builtin_ftl_fma)
+__FTL_HYPF_CORE(__ftl_hypf_sw, __FTL_MADD)
+float sinhf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 0), __ftl_hypf_sw(x, 0)); }
+float coshf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 1), __ftl_hypf_sw(x, 1)); }
+float tanhf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 2), __ftl_hypf_sw(x, 2)); }
+float expm1f(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 3), __ftl_hypf_sw(x, 3)); }
+float log1pf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 4), __ftl_hypf_sw(x, 4)); }
+float log10f(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 5), __ftl_hypf_sw(x, 5)); }
+float asinhf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 6), __ftl_hypf_sw(x, 6)); }
+float acoshf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 7), __ftl_hypf_sw(x, 7)); }
+float atanhf(float x) { return __FTL_IF_FMA(__ftl_hypf_hw(x, 8), __ftl_hypf_sw(x, 8)); }
 float exp10f(float x) { return (float)exp10((double)x); }
 float erff(float x) { return __ftl_tinyf((float)erf((double)x)); }
 float erfcf(float x) { return (float)erfc((double)x); }

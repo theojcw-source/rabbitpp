@@ -688,6 +688,8 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   static constexpr bool __mvok = is_nothrow_move_constructible_v<T> || !is_copy_constructible_v<T>;
   static constexpr bool __flat = is_trivially_copyable_v<T> && (is_same_v<A, pmr::polymorphic_allocator<T>>
       ? !uses_allocator_v<T, A> && !__ftl_is_pair<T> : !__ftl_al_hooks<A, T>);
+  template <class It> static constexpr bool __segmented_copy =
+      __flat && __ftl_seg_v<It> && is_scalar_v<T> && is_same_v<T, remove_cvref_t<decltype(*declval<It&>())>>;
   template <int K, class It> static constexpr bool __bsrc = !is_class_v<T> || !(K == 0 || (K == 2 && !__mvok)) ||
       is_const_v<remove_reference_t<decltype(*declval<It&>())>>;
   template <int K, bool Up = false, class It> static T* __assign(It f, It l, T* d) {
@@ -730,6 +732,7 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   }
   template <int K, class It> T* __ucopy(It f, It l, T* d) {
     if constexpr (__flat && __ftl_flat_v<It, T*> && __bsrc<K, It>) return __ftl_flat_copy(f, l, d);
+    if constexpr (__segmented_copy<It>) return std::copy(f, l, d);
     if constexpr (is_pointer_v<It>) {
       unsigned long i = 0, n = static_cast<unsigned long>(l - f);
       try {
@@ -919,6 +922,10 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
     }
     if constexpr (__flat && __ftl_flat_v<It, T*> && __bsrc<K, It>) {
       __e = __ftl_flat_copy(f, l, __b);
+      return;
+    }
+    if constexpr (__segmented_copy<It>) {
+      __e = std::copy(f, l, __b);
       return;
     }
     It m = f;

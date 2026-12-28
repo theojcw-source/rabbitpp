@@ -613,7 +613,10 @@ u8 Parser::scan_std_usings() {
         if (std_names_.size() <= sym) std_names_.resize(sym + 1, 0);
         std_names_[sym] = 1;
     };
+    const Token* const at = toks_.data();
     for (usize k = user_start_; k < end; ++k) {
+        while (k < end && at[k].kind != Tok::KwNamespace && at[k].kind != Tok::KwUsing) ++k;
+        if (k >= end) break;
         if (toks_[k].kind == Tok::KwNamespace) {
             usize n = k + 1 < end && toks_[k + 1].kind == Tok::ColonColon ? k + 2 : k + 1;
             if (n >= end || toks_[n].kind != Tok::Ident || toks_[n].sym != S_std) continue;
@@ -625,7 +628,6 @@ u8 Parser::scan_std_usings() {
             }
             continue;
         }
-        if (toks_[k].kind != Tok::KwUsing) continue;
         bool from_std = false, alias = false;
         u32 last = 0;
         for (usize i = k + 1, depth = 0; i < end; ++i) {

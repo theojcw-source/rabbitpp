@@ -18,7 +18,7 @@ void compute_write_summaries(Module& m, Vec<Function*>* hoist_candidates = nullp
 class AliasInfo {
    public:
     AliasInfo(const Module& m, Function& f, bool lazy_args = false);
-    ~AliasInfo() { give_back(cls_, escapes_, off_, stride_, class_stride_, roots_, arg_based_, local_, combos_); }
+    ~AliasInfo() { give_back(cls_, escapes_, places_, class_stride_, roots_, arg_based_, local_, combos_); }
 
     static constexpr i32 unknown_class = 0;
     [[nodiscard]] i32 class_of(const Inst* addr) const {
@@ -29,14 +29,14 @@ class AliasInfo {
     static constexpr i64 unknown_offset = INT64_MIN;
     [[nodiscard]] static constexpr i64 encode_offset(i64 off) { return off ^ unknown_offset; }
     [[nodiscard]] i64 offset_of(const Inst* addr) const {
-        if (usize(addr->id) >= off_.size() || stride_[addr->id]) return unknown_offset;
-        return encode_offset(off_[addr->id]);
+        if (class_of(addr) == unknown_class || places_[addr->id].stride) return unknown_offset;
+        return encode_offset(places_[addr->id].off);
     }
     [[nodiscard]] i64 stride_of(const Inst* addr, i64* c) const {
-        if (usize(addr->id) >= off_.size()) return 0;
-        i64 s = stride_[addr->id];
+        if (class_of(addr) == unknown_class) return 0;
+        i64 s = places_[addr->id].stride;
         if (s <= 0 || class_stride_[cls_[addr->id]] != s) return 0;
-        *c = encode_offset(off_[addr->id]);
+        *c = encode_offset(places_[addr->id].off);
         return s;
     }
     [[nodiscard]] i32 num_classes() const { return i32(escapes_.size()); }
@@ -100,8 +100,13 @@ class AliasInfo {
    private:
     Vec<i32> cls_;
     Vec<u8> escapes_;
-    Vec<i64> off_;
-    Vec<i64> stride_;
+    struct Place {
+        i64 off, stride;
+    };
+    struct Places : Vec<Place> {
+        void clear() {}
+    };
+    Places places_;
     Vec<i64> class_stride_;
     mutable Vec<u8> arg_based_;
     Vec<u8> local_;

@@ -486,7 +486,10 @@ template <class... Ts> struct variant {
   }
   template <unsigned long K, class T> constexpr variant& __assign(T&& v) {
     using A = typename __ftl_nth<K, Ts...>::type;
-    if (__i == K) __ftl_alt<K>(*this) = static_cast<T&&>(v);
+    if constexpr (__ftl_all_td<Ts...> && is_trivially_copyable_v<A> && is_same_v<remove_cvref_t<T>, A>) {
+      A t(static_cast<T&&>(v));
+      __make_at<K>(static_cast<A&&>(t));
+    } else if (__i == K) __ftl_alt<K>(*this) = static_cast<T&&>(v);
     else if constexpr (is_nothrow_constructible_v<A, T&&> || !is_nothrow_move_constructible_v<A>) {
       __destroy(__ix{});
       __make_at<K>(static_cast<T&&>(v));

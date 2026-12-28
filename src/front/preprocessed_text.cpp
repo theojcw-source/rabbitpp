@@ -13,18 +13,22 @@ struct PreprocessedText {
     StringView text;
     Vec<usize> line_starts;
     String out;
+    UnorderedMap<StringView, Vec<const LexResult::LineMark*>> file_marks;
 
-    Pair<StringView, u32> where(const LexResult& lx, u32 line) const {
+    void index_marks(const LexResult& lx) {
+        for (const LexResult::LineMark& m : lx.line_marks) {
+            const LineMapEntry* f = map ? line_map_find(map, m.from) : nullptr;
+            file_marks[f ? StringView(f->file) : StringView()].push_back(&m);
+        }
+    }
+    Pair<StringView, u32> where(u32 line) const {
         const LineMapEntry* e = map ? line_map_find(map, line) : nullptr;
         StringView file = e && e->file != "-" ? StringView(e->file) : StringView(input);
         i64 l = e ? i64{e->orig_line} + (line - e->first) : i64{line};
-        auto before = [](const LexResult::LineMark& k, u32 l) { return k.from < l; };
-        auto it = std::lower_bound(lx.line_marks.begin(), lx.line_marks.end(), line, before);
         const LexResult::LineMark* m = nullptr;
-        while (it != lx.line_marks.begin() && !m) {
-            --it;
-            const LineMapEntry* f = map ? line_map_find(map, it->from) : nullptr;
-            if (f == e || (f && e && f->file == e->file)) m = &*it;
+        if (auto at = file_marks.find(e ? StringView(e->file) : StringView()); at != file_marks.end()) {
+            auto it = std::ranges::lower_bound(at->second, line, {}, &LexResult::LineMark::from);
+            if (it != at->second.begin()) m = it[-1];
         }
         if (m) {
             l += m->delta;
@@ -41,7 +45,7 @@ struct PreprocessedText {
         char x = a.back(), y = b.front();
         bool num = ta.kind == Tok::IntLit || ta.kind == Tok::FloatLit || ta.kind == Tok::PPNumber;
         if (word_char(x) && word_char(y)) return true;
-        if (num && (y == '.' || ((y == '+' || y == '-') && (x == 'e' || x == 'E' || x == 'p' || x == 'P'))))
+        if (num && (y == '.' || y == '\'' || ((y == '+' || y == '-') && (x == 'e' || x == 'E' || x == 'p' || x == 'P'))))
             return true;
         if (x == '.' && y >= '0' && y <= '9') return true;
         if ((x == '"' || x == '\'') && word_char(y)) return true;
@@ -64,6 +68,9 @@ struct PreprocessedText {
         String cur_file;
         u32 cur_line = 0;
         bool line_start = true, resync = true;
+        Pair<StringView, u32> here;
+        u32 here_line = ~0u;
+        index_marks(lx);
         const Token* prev = nullptr;
         String prev_text;
         if (markers) out += "# 1 \"" + escaped(input) + "\"\n";
@@ -81,7 +88,8 @@ struct PreprocessedText {
         for (usize k = base; k < ts.size(); ++k) {
             const Token& t = ts[k];
             if (t.kind == Tok::Eof) break;
-            auto [file, line] = where(lx, t.line);
+            if (t.line != here_line) here = where(here_line = t.line);
+            auto [file, line] = here;
             if (t.kind == Tok::Ident && t.sym == sym_pragma && k + 3 < ts.size() && ts[k + 1].kind == Tok::LParen
                 && ts[k + 2].kind == Tok::StrLit && ts[k + 3].kind == Tok::RParen) {
                 if (!line_start) newline(line_start);
@@ -94,6 +102,17 @@ struct PreprocessedText {
                 resync = true, prev = nullptr;
                 continue;
             }
+            String text = t.kind == Tok::EmbedLit ? embed_text(lx, t) : spell_token(lx, t);
+            text.insert(0, global_std_text(t));
+            if (t.kind == Tok::Ident && prev && prev->line == t.line && prev->col == t.col && !line_start
+                && (prev->kind == Tok::StrLit || prev->kind == Tok::CharLit || prev->kind == Tok::IntLit
+                    || prev->kind == Tok::FloatLit)
+                && text.starts_with("operator\"\"")) {
+                prev_text = text.substr(10);
+                out += prev_text;
+                prev = &t;
+                continue;
+            }
             if (resync || file != StringView(cur_file) || line < cur_line || line > cur_line + 8) {
                 if (!line_start) newline(line_start);
                 if (markers) out += "# " + std::to_string(line) + " \"" + escaped(file) + "\"\n";
@@ -104,18 +123,8 @@ struct PreprocessedText {
                 cur_line = line;
             }
             while (cur_line < line) newline(line_start), ++cur_line;
-            String text = t.kind == Tok::EmbedLit ? embed_text(lx, t) : spell_token(lx, t);
-            if (t.kind == Tok::Ident && prev && prev->line == t.line && prev->col == t.col && !line_start
-                && (prev->kind == Tok::StrLit || prev->kind == Tok::CharLit || prev->kind == Tok::IntLit
-                    || prev->kind == Tok::FloatLit)
-                && text.starts_with("operator\"\"")) {
-                prev_text = text.substr(10);
-                out += prev_text;
-                prev = &t;
-                continue;
-            }
             if (line_start) {
-                u32 indent = min<u32>(t.col > 0 ? t.col - 1 : 0, 120);
+                u32 indent = min<u32>(first_col(t) > 0 ? first_col(t) - 1 : 0, 120);
                 if (t.kind == Tok::Hash && indent == 0) indent = 1;
                 out.append(indent, ' ');
             } else if (prev && !text.empty() && !prev_text.empty()) {
@@ -131,6 +140,7 @@ struct PreprocessedText {
         if (!line_start) out += '\n';
     }
 
+    static u32 first_col(const Token& t) { return t.col - min(max(t.col, 1u) - 1, u32(global_std_text(t).size())); }
     bool blank_before(const Token& t) {
         if (line_starts.empty()) {
             line_starts.push_back(0);
@@ -138,8 +148,8 @@ struct PreprocessedText {
             for (usize k = 0; k < text.size(); ++k)
                 if (text[k] == '\n') line_starts.push_back(k + 1);
         }
-        if (t.line >= line_starts.size() || t.col <= 1) return true;
-        usize at = line_starts[t.line] + t.col - 2;
+        if (t.line >= line_starts.size() || first_col(t) <= 1) return true;
+        usize at = line_starts[t.line] + first_col(t) - 2;
         if (at >= text.size()) return true;
         char c = text[at];
         return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';

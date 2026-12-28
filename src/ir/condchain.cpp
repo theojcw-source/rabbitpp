@@ -133,6 +133,38 @@ bool merge_equality_chains(Function& f) {
     return changed;
 }
 
+bool drop_implied_tests(Function& f) {
+    auto equality = [](const Block* b) -> const Inst* {
+        const Inst* t = b->terminator();
+        if (!t || t->op != Op::CondBr || b->succs[0] == b->succs[1]) return nullptr;
+        const Inst* c = t->ops[0];
+        return c->op == Op::Eq && c->ops[1]->is_const() && !c->ops[0]->is_const() ? c : nullptr;
+    };
+    bool changed = false;
+    for (Block* b : f.blocks) {
+        const Inst* c = equality(b);
+        if (!c) continue;
+        Block* j = b->succs[0];
+        const Block* from = b;
+        const Block* x = b->succs[1];
+        for (int steps = 0; steps < 16 && x != j; ++steps) {
+            const Inst* e = x->preds.size() == 1 && x->insts.size() == 2 ? equality(x) : nullptr;
+            if (!e || e->block != x || e->ops[0] != c->ops[0] || e->ops[1]->imm == c->ops[1]->imm) break;
+            from = x, x = x->succs[1];
+        }
+        if (x != j || from == b) continue;
+        usize kb = pred_index(j, b), kx = pred_index(j, from);
+        if (any_of(j->insts, [&](const Inst* p) { return p->op == Op::Phi && !same_value(p->ops[kb], p->ops[kx]); }))
+            continue;
+        remove_pred(j, b);
+        set_form(b->terminator(), Op::Br, {});
+        b->succs = {b->succs[1]};
+        changed = true;
+    }
+    if (changed) f.cfg_changed();
+    return changed;
+}
+
 bool fold_branch_conditions(Function& f, bool one_bit_ranges_only) {
     bool changed = false;
     bool depths = !one_bit_ranges_only && bound_pairs(f);
@@ -230,6 +262,10 @@ bool fold_branch_conditions(Function& f, bool one_bit_ranges_only) {
 #endif
             set_operand(t1, 0, bound ? ib.make(t1->ops[0]->op, Ty::I32, {t1->ops[0]->ops[0], bound})
                                      : ib.make(comb, Ty::I32, {t1->ops[0], t2->ops[0]}));
+            if (f.profiled) {
+                f32 x = taken_share(t1), y = taken_share(t2);
+                set_taken_share(t1, x < 0 || y < 0 ? -1 : side == 0 ? x * y : 1 - (1 - x) * (1 - y));
+            }
             b1->succs.set(side, tgt);
             tgt->preds.replace(b2, b1);
             remove_pred(other, b2);

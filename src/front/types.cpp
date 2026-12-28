@@ -8,7 +8,7 @@ namespace Ftl {
 
 void* AstArena::refill(usize size, usize align) {
     usize chunk = size + align > arena_chunk_size ? size + align : arena_chunk_size;
-    void* m = chunk == arena_chunk_size ? new_arena_chunk() : std::malloc(chunk);
+    void* m = new_arena_chunk(chunk);
     chunks.push_back({m, chunk});
     cur = reinterpret_cast<usize>(m);
     end = cur + chunk;
@@ -27,7 +27,9 @@ Vec<Expr*>& Expr::args_slow() {
 }
 Vec<Stmt*>& Stmt::list_slow() {
     if (!has_list(kind)) return no_list();
-    return *(items = new (ast_alloc(sizeof(Vec<Stmt*>), alignof(Vec<Stmt*>))) Vec<Stmt*>());
+    items = new (ast_alloc(sizeof(Vec<Stmt*>), alignof(Vec<Stmt*>))) Vec<Stmt*>();
+    items->reserve(4);
+    return *items;
 }
 bool Type::empty_class() const {
     if (!is_struct() || sd->polymorphic || sd->is_union || !sd->vbases.empty() || sd->lib_base || sd->is_closure)
@@ -339,6 +341,7 @@ void adopt_container_layouts(const Type* str, const Type* vec) {
     string_type->size = str->size;
     string_type->align = str->align;
     string_type->sd->fields = str->sd->fields;
+    string_type->sd->field_index_n = 0;
     for (const Field& f : str->sd->fields) mark_member_name(f.name);
     string_type->sd->dsize = string_type->sd->nvsize = str->size;
     sync_quals(string_type);
@@ -375,14 +378,14 @@ Type* vector(Type* elem) {
     return t;
 }
 
-Type* func(Type* ret, Vec<Type*> params, bool variadic) {
+Type* func(Type* ret, ThinVec<Type*> params, bool variadic) {
     Type* t = basic(TypeKind::Func, 0);
     t->base = ret;
-    for (Type*& p : params) {
+    t->params = std::move(params);
+    for (Type*& p : t->params) {
         p = unqual(p);
         if (Type* e = p->kind == TypeKind::Ref ? unqual(p->base) : p; e->is_enum) e->param_named = true;
     }
-    t->params = std::move(params);
     t->variadic = variadic;
     return t;
 }

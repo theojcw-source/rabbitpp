@@ -116,6 +116,7 @@ void verify(const Function& f) {
             } else {
                 phis = false;
             }
+            if (i->op == Op::Select && is_vec_ty(i->ty)) fatal("ir verify: %s %%%d: a Select of vectors", fn, i->id);
             for (const Inst* o : i->ops) {
                 if (!o) fatal("ir verify: %s %%%d: a null operand", fn, i->id);
                 if (o->id < 0 || usize(o->id) >= n || !pos[o->id] || o->block->insts[pos[o->id] - 1] != o)

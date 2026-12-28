@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 
 #include "support/parallel.h"
@@ -20,29 +21,28 @@ extern const unsigned long long prelude_source_size;
 
 namespace {
 
-constexpr char magic[8] = {'F', 'T', 'L', 'I', 'M', 'G', '0', '7'};
+constexpr char magic[8] = {'F', 'T', 'L', 'I', 'M', 'G', '0', '9'};
+enum : u32 { ValNone, ValU32, ValU64, ValSym, ValStr, ValLazy, ValBack };
 constexpr u32 in_namespace = 1u << 31, from_runtime = 1u << 30, by_runtime = in_namespace;
 
-u64 source_hash() {
-    static const u64 h = [] {
-        u64 x = fnv1a("ftlimg-v20", lib_source_hash);
-        usize keywords = 0;
+constexpr u64 layout_hash = [] {
+    u64 x = fnv1a("ftlimg-v22");
+    usize keywords = 0;
 #define X(name, text) ++keywords;
-        FTL_KEYWORDS(X)
+    FTL_KEYWORDS(X)
 #undef X
-        const u64 facts[] = {hook_count, hook_names_count, hook_entry_count, u64(Tok::Count),
-                             sizeof(Token), alignof(Token), keywords};
-        x = fnv1a(StringView(reinterpret_cast<const char*>(facts), sizeof facts), x);
-        for (usize k = 0; k < hook_count; ++k) x = fnv1a(hook_name(k), fnv1a(StringView("\0", 1), x));
+    for (u64 fact : {u64(hook_count), u64(hook_names_count), u64(hook_entry_count), u64(Tok::Count), u64(sizeof(Token)),
+                     u64(alignof(Token)), u64(keywords)})
+        for (u32 b = 0; b < 64; b += 8) x = fnv1a(StringView("\0", 1), x ^ (fact >> b & 255));
+    for (usize k = 0; k < hook_count; ++k) x = fnv1a(hook_name(k), fnv1a(StringView("\0", 1), x));
 #define X(name, cls) x = fnv1a(#name, fnv1a(StringView("\0", 1), x));
 #define K(id, text) x = fnv1a(text, fnv1a(StringView("\0", 1), x));
-        FTL_KNOWN_SYMS(X, K)
+    FTL_KNOWN_SYMS(X, K)
 #undef K
 #undef X
-        return x;
-    }();
-    return h;
-}
+    return x;
+}();
+u64 source_hash() { return layout_hash ^ lib_source_hash; }
 #if defined(FTLC_MKIMAGE)
 u64 compute_source_hash() {
     u64 h = fnv1a(runtime_source);
@@ -60,47 +60,44 @@ struct Writer {
         out.append(s);
     }
     void tokens(const Token* t, usize n, bool brace_links = false) {
-        String meta, delta, suf, esc, val;
+        static_assert(u8(Tok::Count) <= 128);
+        String words, suf, esc, val;
         u32 nsuf = 0, nesc = 0, prev = n ? t[0].line : 0;
         Vec<u32> link(brace_links ? n : 0, 0), open;
         for (usize i = 0; i < link.size(); ++i)
             if (t[i].kind == Tok::LBrace) open.push_back(u32(i));
             else if (t[i].kind == Tok::RBrace && !open.empty())
-                link[open.back()] = u32(i - open.back()), open.pop_back();
+                link[open.back()] = u32(i - open.back()), link[i] = 0u - link[open.back()], open.pop_back();
         put_u32(prev);
         for (usize i = 0; i < n; ++i) {
-            put_u8(u8(t[i].kind));
+            Tok k = t[i].kind;
             u64 v;
             std::memcpy(&v, &t[i].ival, 8);
-            if (brace_links && t[i].kind == Tok::LBrace) v = link[i];
-            Tok k = t[i].kind;
-            bool index = k == Tok::StrLit || k == Tok::PPNumber || k == Tok::LazyBody;
-            if (k == Tok::Ident || index) v &= 0xffffffffULL;
-            u32 cls = v == 0 && !index ? 0 : (k != Tok::FloatLit && v < (1ULL << 32)) ? 1 : 2;
+            if (brace_links && (k == Tok::LBrace || k == Tok::RBrace)) v = link[i];
+            u32 cls = k == Tok::Ident                            ? ValSym
+                    : k == Tok::StrLit || k == Tok::PPNumber     ? ValStr
+                    : k == Tok::LazyBody                         ? ValLazy
+                    : v == 0                                     ? ValNone
+                    : k == Tok::RBrace                           ? ValBack
+                    : k != Tok::FloatLit && v < (1ULL << 32)     ? ValU32
+                                                                 : ValU64;
             if (t[i].col >= 8192) fatal("library image: a library token past column 8191");
-            u32 m = t[i].col | (t[i].line_start ? 1u << 13 : 0) | cls << 14;
-            put_le(meta, u16(m));
             i64 d = i64(t[i].line) - i64(prev);
             prev = t[i].line;
-            if (d > -128 && d < 128) {
-                delta.push_back(char(d));
-            } else {
-                delta.push_back(char(-128));
-                put_le(esc, prev);
-                ++nesc;
-            }
+            if (d < -128 || d >= 128) d = 0, put_le(esc, u32(i)), put_le(esc, prev), ++nesc;
+            put_le(words, u32(k) | (t[i].line_start ? 1u << 7 : 0) | t[i].col << 8 | cls << 21 | u32(d) << 24);
             if (t[i].suffix) {
                 put_le(suf, u32(i));
                 suf.push_back(char(t[i].suffix));
                 ++nsuf;
             }
-            for (u32 b = 0; b < cls * 4; ++b) val.push_back(char(v >> (8 * b)));
+            if (cls == ValU64) put_le(val, v);
+            else if (cls != ValNone) put_le(val, u32(v));
         }
-        out.append(meta);
-        out.append(delta);
         put_u32(nsuf);
-        out.append(suf);
         put_u32(nesc);
+        out.append(words);
+        out.append(suf);
         out.append(esc);
         out.append(val);
     }
@@ -117,9 +114,8 @@ u32 u32_at(const u8* p) {
 struct Reader {
     const u8* p;
     const u8* end;
-    bool ok = true;
-    u32 sym_limit = 0;
-    u64 str_end = 0, lazy_end = 0;
+    bool ok = true, trusted = false;
+    u32 sym_limit = 0, nstr = 0, nlazy = 0;
     bool need(usize n) {
         if (usize(end - p) < n) ok = false;
         return ok;
@@ -146,110 +142,85 @@ struct Reader {
         p += n;
         return s;
     }
-    [[gnu::noinline]] static const u8* token_fields(Token* x, usize n, const u8* kinds, const u8* metas,
-                                                    const u8* deltas, u32 line, const u8* escs, const u8* esc_end) {
-        static_assert(sizeof(Token) == 24 && offsetof(Token, line) == 4 && offsetof(Token, col) == 8);
-        for (usize i = 0; i < n; ++i, ++x) {
-            i8 d = i8(deltas[i]);
-            if (d == -128) [[unlikely]] {
-                if (escs == esc_end) return nullptr;
-                std::memcpy(&line, escs, 4);
-                escs += 4;
-            } else {
-                line += u32(i32(d));
-            }
-            u16 m;
-            std::memcpy(&m, metas + 2 * i, 2);
-            u64 w0 = kinds[i] | u64(m & 0x2000) << 3 | u64(line) << 32, w1 = m & 8191;
-            std::memcpy(static_cast<void*>(x), &w0, 8);
-            std::memcpy(reinterpret_cast<char*>(x) + 8, &w1, 8);
+    void tokens(Token* t, u32 n, u32 keep, u32 str_base, u32 lazy_base) {
+        u32 line = read_u32(), nsuf = read_u32(), nesc = read_u32();
+        usize head = usize(n) * 4 + usize(nsuf) * 5 + usize(nesc) * 8;
+        if (!need(head)) return;
+        const u8* words = p;
+        const u8* sufs = words + 4 * usize(n);
+        const u8* escs = sufs + 5 * usize(nsuf);
+        p += head;
+        const u64 base[8] = {0, 0, 0, 0, str_base, lazy_base, 0 - (low + 1), 0};
+        for (u32 i = 0, k = 0; i < keep && ok; ++k) {
+            u32 stop = k < nesc ? u32_at(escs + 8 * usize(k)) : keep;
+            if (stop < i || stop > keep) stop = keep, ok = false;
+            trusted ? run<false>(t, words, n, i, stop, line, base) : run<true>(t, words, n, i, stop, line, base);
+            i = stop;
+            if (k < nesc) line = u32_at(escs + 8 * usize(k) + 4);
         }
-        return escs;
+        for (u32 k = 0; k < nsuf; ++k) {
+            u32 at = u32_at(sufs + 5 * usize(k));
+            if (at >= keep) ok = false;
+            else t[at].suffix = sufs[5 * usize(k) + 4];
+        }
     }
-    void tokens(Vec<Token>& dst, u32 n, u32 str_base, u32 lazy_base) {
-        if (!need(4 + usize(n) * 4 + 8)) return;
-        u32 line = read_u32();
-        const u8* kinds = p;
-        const u8* metas = p + n;
-        const u8* deltas = metas + 2 * usize(n);
-        p = deltas + n;
-        u32 nsuf = read_u32();
-        if (!need(usize(nsuf) * 5 + 4)) return;
-        const u8* sufs = p;
-        p += usize(nsuf) * 5;
-        u32 nesc = read_u32();
-        if (!need(usize(nesc) * 4)) return;
-        const u8* escs = p;
-        const u8* vp = p + usize(nesc) * 4;
-        const u8* const lim = end;
-        const u8* const esc_end = vp;
-        const u64 syms = sym_limit;
-        u64 se = str_end, le = lazy_end;
-        bool good = true;
-        usize first = dst.size();
-        dst.resize(first + n);
-        Token* t = dst.data() + first;
-        static_assert(u8(Tok::Count) <= 128);
-        constexpr u64 ones = 0x0101010101010101;
-        u64 over = 0;
-        usize n8 = n / 8 * 8;
-        for (usize i = 0; i < n8; i += 8) {
-            u64 w;
-            std::memcpy(&w, kinds + i, 8);
-            over |= ((w & ones * 0x7f) + ones * (128 - u8(Tok::Count))) | w;
-        }
-        for (usize i = n8; i < n; ++i) over |= kinds[i] >= u8(Tok::Count) ? 0x80 : 0;
-        if (over & ones * 0x80) good = false;
-        escs = token_fields(t, n, kinds, metas, deltas, line, escs, esc_end);
-        if (!escs) good = false, escs = esc_end;
-        static constexpr auto value_class = [] {
-            Array<u8, 256> a{};
-            a[u8(Tok::Ident)] = 1;
-            a[u8(Tok::StrLit)] = a[u8(Tok::PPNumber)] = 2;
-            a[u8(Tok::LazyBody)] = 3;
+    static constexpr u64 low = 0xffffffff;
+    template <bool Checked>
+    [[gnu::noinline]] void run(Token* t, const u8* words, u32 n, u32 from, u32 to, u32 line, const u64* base) {
+        static_assert(sizeof(Token) == 24 && offsetof(Token, line) == 4 && offsetof(Token, col) == 8);
+        static constexpr auto may_hold = [] {
+            Array<u8, 128> a{};
+            for (u32 k = 0; k < u32(Tok::Count); ++k) a[k] = 1 << ValNone | 1 << ValU32 | 1 << ValU64;
+            a[u8(Tok::Ident)] = 1 << ValSym;
+            a[u8(Tok::StrLit)] = a[u8(Tok::PPNumber)] = 1 << ValStr;
+            a[u8(Tok::LazyBody)] = 1 << ValLazy;
+            a[u8(Tok::RBrace)] = 1 << ValNone | 1 << ValBack;
             return a;
         }();
-        u64 base[4] = {0, 0, str_base, lazy_base};
-        u64 most[4] = {0, 0, se, le};
-        for (u32 i = 0; i < n; ++i) {
-            u32 cls = metas[2 * usize(i) + 1] >> 6;
-            if (!cls) continue;
-            u64 v;
-            if (cls == 3 || lim - vp < 8) [[unlikely]] {
-                if (cls == 3 || lim - vp < (cls == 1 ? 4 : 8)) {
-                    good = false;
-                    break;
+        static constexpr u64 mask[8] = {0, low, ~u64{0}, low, low, low, low, 0};
+        static constexpr u64 bytes[8] = {0, 4, 8, 4, 4, 4, 4, 0};
+        const u8* vp = p;
+        const u8* w = words + 4 * usize(from);
+        u64 bad = 0;
+        for (char *x = reinterpret_cast<char*>(t + from), *e = reinterpret_cast<char*>(t + to); x < e; x += 24, w += 4) {
+            u32 m = u32_at(w);
+            line += u32(i32(m) >> 24);
+            u32 c = m >> 21 & 7;
+            u64 v = 0;
+            if constexpr (Checked) {
+                if (usize(end - vp) < bytes[c]) {
+                    ok = false;
+                    return;
                 }
-                v = 0;
-                std::memcpy(&v, vp, 4);
-                if (cls == 2) std::memcpy(&v, vp, 8);
+                std::memcpy(&v, vp, bytes[c]);
+                const u64 limit[8] = {1, low + 1, low + 1, sym_limit, nstr, nlazy, low + 1, 0};
+                bad |= u64((v & low) >= limit[c]) | (~u32(may_hold[m & 127]) >> c & 1);
+                u64 at = u64(w - words) / 4;
+                if ((m & 127) == u32(Tok::LBrace) && v)
+                    bad |= v >= n - at || (u32_at(w + 4 * v) & 127) != u32(Tok::RBrace);
+                if (c == ValBack) {
+                    u64 back = (low + 1) - v;
+                    bad |= back > at || (u32_at(w - 4 * back) & 127) != u32(Tok::LBrace);
+                }
             } else {
                 std::memcpy(&v, vp, 8);
-                v &= cls == 1 ? u64{0xffffffff} : ~u64{0};
+                v &= mask[c];
             }
-            vp += cls * 4;
-            u8 c = value_class[u8(t[i].kind)];
-            most[c] = max(most[c], v + 1);
+            vp += bytes[c];
             v += base[c];
-            std::memcpy(&t[i].ival, &v, 8);
-            if (t[i].kind == Tok::LBrace) [[unlikely]] {
-                if (v < n - i && kinds[i + v] == u8(Tok::RBrace)) t[i + v].ival = -i64(v);
-                else t[i].ival = 0;
-            }
-        }
-        good &= most[1] <= syms;
-        se = most[2];
-        le = most[3];
-        for (u32 k = 0; k < nsuf && good; ++k) {
-            u32 at;
-            std::memcpy(&at, sufs + 5 * usize(k), 4);
-            if (at >= n) good = false;
-            else dst[first + at].suffix = sufs[5 * usize(k) + 4];
+            u64 w0 = (m & 0x7f) | (m & 0x80) << 9 | u64(line) << 32, w1 = m >> 8 & 8191;
+            std::memcpy(x, &w0, 8);
+            std::memcpy(x + 8, &w1, 8);
+            std::memcpy(x + 16, &v, 8);
         }
         p = vp;
-        ok &= good && escs == esc_end;
-        str_end = se;
-        lazy_end = le;
+        if (bad) ok = false;
+    }
+    void tokens(Vec<Token>& dst, u32 n, u32 str_base, u32 lazy_base) {
+        if (!need(12 + usize(n) * 4)) return;
+        usize first = dst.size();
+        dst.resize(first + n);
+        tokens(dst.data() + first, n, n, str_base, lazy_base);
     }
 };
 
@@ -967,18 +938,9 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
             return false;
         }
         switch (toks[i - 1].kind) {
-            case Tok::Ident:
-            case Tok::KwInt:
-            case Tok::KwLong:
-            case Tok::KwShort:
-            case Tok::KwChar:
-            case Tok::KwBool:
-            case Tok::KwUnsigned:
-            case Tok::KwSigned:
-            case Tok::KwDouble:
-            case Tok::KwFloat:
-            case Tok::KwAuto:
-            case Tok::Amp:
+            case Tok::Ident:    case Tok::KwInt:   case Tok::KwLong:     case Tok::KwShort:
+            case Tok::KwChar:   case Tok::KwBool:  case Tok::KwUnsigned: case Tok::KwSigned:
+            case Tok::KwDouble: case Tok::KwFloat: case Tok::KwAuto:     case Tok::Amp:
             case Tok::Star: return true;
             default: return false;
         }
@@ -1089,6 +1051,8 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
                 if (outer && contains(*outer, toks[i].sym)) continue;
             }
             if (!braces.empty() && braces.back() && prototype(toks, b, i)) continue;
+            static constexpr StringView on_demand = "__ftl_od_";
+            if (g.kind == 1 && interner().name(toks[i].sym).starts_with(on_demand)) continue;
             if (toks[i].sym < is_key.size() && is_key[toks[i].sym]) out.push_back(toks[i].sym);
             else if (u32 x = builtin_of(toks[i].sym)) out.push_back(x);
         }
@@ -1347,7 +1311,7 @@ void write_macro_table(Writer& w, MacroTable* t, bool spellings) {
     w.out.append(r.out);
 }
 
-String segment_body(const SegSource& g, BodyPool& pool) {
+String segment_body(const SegSource& g, BodyPool& pool, const Vec<u8>& demand_any) {
     const LexResult& lr = g.lr;
     const Droppable& d = g.drop;
     Writer w;
@@ -1384,6 +1348,11 @@ String segment_body(const SegSource& g, BodyPool& pool) {
     }
     f.put_u32(u32(rp.out.size()));
     f.out += rp.out;
+    u32 ncond = 0;
+    for (usize k = 0; k < nrec; ++k) ncond += d.cond[k] != 0;
+    f.put_u32(ncond);
+    for (usize k = 0; k < nrec; ++k)
+        if (d.cond[k]) f.put_u32(u32(k));
     f.put_u32(u32(d.always.size()));
     for (u32 u : d.always) f.put_u32(u);
     f.put_u32(u32(d.gate_words.size()));
@@ -1395,6 +1364,11 @@ String segment_body(const SegSource& g, BodyPool& pool) {
     for (auto [h, sym] : g.hooks) f.put_u32(h), f.put_u32(sym);
     f.put_u32(u32(d.demand.size()));
     for (u32 u : d.demand) f.put_u32(u);
+    usize room = 0;
+    for (usize k = 0; k < nrec; ++k)
+        if (!d.cond[k] && d.name[k] < demand_any.size() && demand_any[d.name[k]])
+            room += d.range[k].second - d.range[k].first;
+    f.put_u32(u32(room));
     f.put_u32(u32(d.in_place.size()));
     for (u32 u : d.in_place) f.put_u32(u);
     Vec<Token> toks = lr.tokens;
@@ -1796,13 +1770,25 @@ String build_library_image() {
         }
     }
     pick_demand_keys(segs);
+    Vec<u8> demand_any(interner().size(), 0);
+    for (const SegSource& g : segs)
+        for (u32 k : g.drop.demand)
+            if (k < demand_any.size()) demand_any[k] = 1;
+    Vec<u64> posts;
     for (SegSource& g : segs) {
         if (dump && !g.strict) dump_records(g, dump[0] == '2');
-        String body = segment_body(g, pool);
+        String body = segment_body(g, pool, demand_any);
         auto [it, fresh] = body_index.try_emplace(std::move(body), u32(bodies.size()));
-        if (fresh) bodies.push_back(it->first);
+        if (fresh) {
+            bodies.push_back(it->first);
+            const Droppable& d = g.drop;
+            if (bodies.size() > 4096 || d.name.size() > (1u << 20)) fatal("library image: too many segments or records");
+            for (usize k = 0; k < d.name.size(); ++k)
+                if (!d.cond[k]) posts.push_back(u64(d.name[k]) << 32 | u64(it->second) << 20 | k);
+        }
         dir.push_back({g.kind, g.cxx, g.strict, it->second, g.names});
     }
+    sort(posts);
     check_demand_records(segs);
     lex_options.cxx = false;
     lex_options.strict_std = false;
@@ -1817,7 +1803,7 @@ String build_library_image() {
     w.str(blob);
     w.put_u32(0);
     for (u32 i = 0, end = 0; i < in.size(); ++i) w.put_u32(end += u32(in.name(i).size()));
-    in.spread(4);
+    in.spread(2);
     w.put_u32(u32(in.slots().size()));
     for (u64 s : in.slots()) w.put_u64(s);
     w.str(pool.data);
@@ -1832,6 +1818,12 @@ String build_library_image() {
         w.str(d.names);
         w.put_u32(d.body);
     }
+    w.put_u32(u32(posts.size()));
+    for (u32 s = 0, q = 0; s <= in.size(); ++s) {
+        while (q < posts.size() && posts[q] >> 32 < s) ++q;
+        w.put_u32(q);
+    }
+    for (u64 p : posts) w.put_u32(u32(p));
     u32 nsym = in.size();
     const Vec<Pair<StringView, StringView>> supports = plugin_supports();
     w.put_u32(u32(supports.size()));
@@ -1860,6 +1852,7 @@ String build_library_image() {
         w.put_u32(u32(toks.size()));
         w.str(tw.out);
     }
+    w.put_u64(0);
     return w.out;
 }
 #endif
@@ -1889,6 +1882,7 @@ LexResult::LazySpan image_lazy_span(const LexResult& lx, u32 idx) {
     if (u64(poff) + plen > li.pool.size() || soff > li.strs.size()) fatal("library image: a lazy body is corrupt");
     sp.begin = li.pool.data() + poff;
     sp.len = plen;
+    sp.trusted = li.trusted;
     sp.strs = li.strs.data() + soff;
     const char* q = sp.strs;
     for (u32 i = 0; i < sp.nstr; ++i) {
@@ -1912,9 +1906,9 @@ void decode_lazy_tokens(LexResult& lx, const LexResult::LazySpan& sp, Vec<Token>
     }
     const u8* enc = reinterpret_cast<const u8*>(sp.begin);
     Reader s{enc, enc + sp.len};
-    s.sym_limit = interner().size();
+    s.trusted = sp.trusted, s.sym_limit = interner().size(), s.nstr = sp.nstr;
     s.tokens(dst, sp.ntok, base, 0);
-    if (!s.ok || s.lazy_end || s.str_end > sp.nstr) fatal("library image: a lazy body's tokens are corrupt");
+    if (!s.ok || s.p != enc + sp.len) fatal("library image: a lazy body's tokens are corrupt");
 }
 
 [[gnu::noinline]] static Shared<MacroTable> read_macro_table(
@@ -1928,7 +1922,7 @@ void decode_lazy_tokens(LexResult& lx, const LexResult::LazySpan& sp, Vec<Token>
     if (!s.need(len)) return table;
     const u8* recs = s.p;
     s.p += len;
-    table->sources.push_back({recs + len, nsym, str_base, lazy_base, ns, nl, spellings});
+    table->sources.push_back({recs + len, nsym, str_base, lazy_base, ns, nl, spellings, s.trusted});
     table->lazy.resize(nm);
     table->lazy_bits.assign(nsym / 64 + 1, 0);
     u32 prev = 0;
@@ -1954,7 +1948,7 @@ Macro* MacroTable::decode(u32 sym) {
     if (e->src == text_src) return decode_text(sym, reinterpret_cast<const char*>(e->at));
     const Source& src = sources[e->src];
     Reader s{e->at, src.end};
-    s.sym_limit = src.nsym;
+    s.trusted = src.trusted, s.sym_limit = src.nsym, s.nstr = src.nstr, s.nlazy = src.nlazy;
     s.read_u32();
     Macro m;
     m.function_like = s.read_u8() != 0;
@@ -1970,7 +1964,7 @@ Macro* MacroTable::decode(u32 sym) {
             if (k >= m.body.size() || q >= src.nstr) s.ok = false;
             else m.body[k].spelling = 1 + src.str_base + q;
         }
-    if (!s.ok || s.str_end > src.nstr || s.lazy_end > src.nlazy) fatal("library image: a corrupt macro record");
+    if (!s.ok) fatal("library image: a corrupt macro record");
     auto word = [](const Token& x) {
         return x.kind == Tok::Ident || (x.kind >= Tok::KwInt && x.kind <= Tok::KwNoexcept) || x.kind == Tok::IntLit
             || x.kind == Tok::FloatLit;
@@ -2055,6 +2049,11 @@ bool load_library_image(
         StringView names;
     };
     Vec<Seg> segs;
+    auto wanted = [&](const Seg& g) {
+        if (g.cxx != (cxx ? 1 : 0) || g.strict != (strict ? 1 : 0)) return false;
+        if (g.kind == 2) return x87_long_double;
+        return g.kind == 0 || prelude_section_wanted(g.names, headers, cxx && all_sections);
+    };
     for (u32 i = 0; i < ndir && r.ok; ++i) {
         Seg g;
         g.kind = r.read_u8();
@@ -2063,26 +2062,41 @@ bool load_library_image(
         g.names = r.str();
         g.body = r.read_u32();
         if (g.body >= nbody) return false;
-        segs.push_back(g);
+        if (wanted(g)) segs.push_back(g);
+    }
+    u32 npost = r.read_u32();
+    if (!r.need((usize(nsym) + 1 + npost) * 4)) return false;
+    const u8* post_at = r.p;
+    const u8* posts = post_at + (usize(nsym) + 1) * 4;
+    r.p = posts + usize(npost) * 4;
+    if (!trusted) {
+        bool ok = u32_at(post_at) == 0 && u32_at(post_at + 4 * usize(nsym)) == npost;
+        for (usize i = 0; i < nsym; ++i) ok &= u32_at(post_at + 4 * i + 4) >= u32_at(post_at + 4 * i);
+        for (usize i = 0; i < npost; ++i) ok &= u32_at(posts + 4 * i) >> 20 < nbody;
+        if (!ok) return false;
     }
     const u8* sup_at = r.p;
     r.p = r.end;
     if (!r.ok) return false;
-    auto wanted = [&](const Seg& g) {
-        if (g.cxx != (cxx ? 1 : 0) || g.strict != (strict ? 1 : 0)) return false;
-        if (g.kind == 2) return x87_long_double;
-        return g.kind == 0 || prelude_section_wanted(g.names, headers, cxx && all_sections);
-    };
     bool have_runtime = false;
-    for (const Seg& g : segs) have_runtime |= g.kind == 0 && wanted(g);
+    for (const Seg& g : segs) have_runtime |= g.kind == 0;
     if (!have_runtime || !lx.tokens.empty()) return false;
     load = LibraryLoad();
-    load.nsym = nsym;
+    load.nsym = nsym, load.trusted = trusted;
+    load.nbody = nbody, load.post_at = post_at, load.posts = posts;
+    usize nstrings = 0;
     for (const Seg& g : segs) {
-        if (!wanted(g)) continue;
         Reader s{body_at[g.body], body_end[g.body]};
+        s.read_u32(), s.str();
+        nstrings += min<usize>(s.read_u32(), usize(s.end - s.p) / 4);
+    }
+    lx.strings.reserve(nstrings + 64);
+    for (const Seg& g : segs) {
+        Reader s{body_at[g.body], body_end[g.body]};
+        s.trusted = trusted;
         LibraryLoad::Seg ls;
         ls.kind = g.kind;
+        ls.body = g.body;
         ls.c_shared = g.names.starts_with("-c");
         ls.str_base = u32(lx.strings.size());
         ls.lazy_base = lx.lazy_count;
@@ -2105,12 +2119,11 @@ bool load_library_image(
         li.strs = s.str();
         li.src = g.kind != 1 ? runtime_source : prelude_source;
         li.src_size = g.kind != 1 ? runtime_source_size : nl ? prelude_source_size : 0;
-        li.pool = pool;
+        li.pool = pool, li.trusted = trusted;
         lx.lazy_images.push_back(li);
         lx.lazy_count += nl;
         lx.lazy_bytes += s.read_u64();
         bool has_table = s.read_u8() != 0;
-        s.sym_limit = nsym;
         auto table = has_table ? read_macro_table(s, s.read_u32(), nsym, str_base, lazy_base, ns, nl) : nullptr;
         if (g.kind == 0) {
             u32 from = s.read_u32(), to = s.read_u32();
@@ -2172,9 +2185,9 @@ bool image_plugin_support(StringView name, StringView text, Vec<Token>& toks, Ve
         if (!it) continue;
         auto* b = reinterpret_cast<const u8*>(enc.data());
         Reader t{b, b + enc.size()};
-        t.sym_limit = support_nsym + nown;
+        t.sym_limit = support_nsym + nown, t.nstr = ns;
         t.tokens(toks, nt, 0, 0);
-        if (r.ok && t.ok && t.p == t.end && t.str_end <= ns && t.lazy_end == 0 && own.size() == nown) {
+        if (r.ok && t.ok && t.p == t.end && own.size() == nown) {
             for (Token& x : toks)
                 if (x.kind == Tok::Ident && x.sym >= support_nsym) x.sym = own[x.sym - support_nsym];
             return true;
@@ -2187,37 +2200,66 @@ bool image_plugin_support(StringView name, StringView text, Vec<Token>& toks, Ve
 
 namespace {
 
+constexpr usize demand_room = 16384;
+
+[[noreturn]] void image_corrupt() { fatal("FTLC's standard library is damaged: reinstall FTLC"); }
+
+template <class Fn>
+bool each_record(const LibraryLoad& f, u32 s, Fn fn) {
+    const u8* at = f.post_at + 4 * usize(s);
+    for (u32 b = u32_at(at), q = u32_at(at + 4); q-- > b;) {
+        u32 p = u32_at(f.posts + 4 * usize(q)), k = p & 0xfffff;
+        for (i32 pi = f.body_part[p >> 20]; pi >= 0; pi = f.parts[usize(pi)].dup) {
+            if (k >= f.parts[usize(pi)].nrec) image_corrupt();
+            if (fn(u32(pi), k)) return true;
+        }
+    }
+    return false;
+}
+bool record_loaded(const LibraryLoad& f, u32 pi, u32 k) { return f.loaded[f.parts[pi].word + k / 64] >> (k % 64) & 1; }
+
 struct Filter {
     LibraryLoad& f;
     LexResult& lx;
     Vec<u32>* fresh = nullptr;
-    LibraryLoad::Rec& rec(u32 i) {
-        LibraryLoad::Rec& rc = f.recs[i];
-        if (rc.uses) return rc;
-        const LibraryLoad::Part& part = f.parts[rc.part];
-        usize k = i - part.first;
-        const u8* e = part.ent + 12 * k;
-        u32 off = u32_at(e + 4), end = k + 1 < part.nrec ? u32_at(e + 16) : part.npay;
+    struct Payload {
+        const u8* trig;
+        const u8* uses;
+        u32 ntrig, nuse;
+        u32 count() const { return nuse & 0x3fffffff; }
+        bool ns() const { return nuse >> 31; }
+        bool rt() const { return nuse >> 30 & 1; }
+    };
+    Payload payload(u32 pi, u32 k) const {
+        const LibraryLoad::Part& part = f.parts[pi];
+        const u8* e = part.ent + 12 * usize(k);
+        u32 key = u32_at(e), off = u32_at(e + 4);
+        u32 end = k + 1 < part.nrec ? u32_at(e + 16) : part.npay;
         if (off >= end || end > part.npay) corrupt();
         const u8 *p = part.pay + off, *pe = part.pay + end;
-        rc.chunk = u32_at(e + 8);
-        if (rc.key >= f.nsym && pe - p >= 4) rc.ntrig = u32_at(p), p += 4;
-        if (usize(pe - p) < usize(rc.ntrig) * 4 + 4) corrupt();
-        rc.trig = p;
-        p += usize(rc.ntrig) * 4;
-        rc.nuse = u32_at(p), p += 4;
-        if (usize(pe - p) < usize(rc.count()) * 4) corrupt();
-        rc.uses = p;
-        return rc;
+        Payload r{};
+        if (key >= f.nsym && pe - p >= 4) r.ntrig = u32_at(p), p += 4;
+        if (usize(pe - p) < usize(r.ntrig) * 4 + 4) corrupt();
+        r.trig = p;
+        p += usize(r.ntrig) * 4;
+        r.nuse = u32_at(p), p += 4;
+        if (usize(pe - p) < usize(r.count()) * 4) corrupt();
+        r.uses = p;
+        return r;
     }
-    [[noreturn]] static void corrupt() { fatal("FTLC's standard library is damaged: reinstall FTLC"); }
+    [[noreturn]] static void corrupt() { image_corrupt(); }
+    void set_loaded(u32 pi, u32 k) {
+        const LibraryLoad::Part& part = f.parts[pi];
+        f.loaded[part.word + k / 64] |= u64{1} << (k % 64);
+        ++f.nloaded;
+        if (fresh) fresh->push_back(u32(part.first + k));
+    }
     void want(u32 s) {
         if (s < f.nsym && !(f.need[s] & 1)) f.need[s] |= 1, f.work.push_back(s);
     }
     void want_rt(u32 s) {
         if (s >= f.nsym || f.need[s]) return;
-        bool ns = false;
-        for (u32 at = f.head[s]; at && !ns; at = f.recs[at - 1].next) ns = rec(at - 1).ns();
+        bool ns = each_record(f, s, [&](u32 pi, u32 k) { return payload(pi, k).ns(); });
         f.need[s] = ns ? 2 : 1;
         f.work.push_back(ns ? s | by_runtime : s);
     }
@@ -2227,51 +2269,42 @@ struct Filter {
     }
     bool init() {
         f.need.assign(f.nsym, 0);
-        f.head.assign(f.nsym, 0);
-        f.is_demand.clear();
+        f.body_part.assign(f.nbody, -1);
         f.demand.clear();
+        f.demand_room = 0;
         f.in_place.clear();
         bool ok = true;
         usize total = 0;
-        for (const LibraryLoad::Seg& g : f.segs) {
-            Reader s{g.filter, g.filter_end};
-            total += min<usize>(s.read_u32(), usize(g.filter_end - g.filter) / 8);
-        }
-        f.recs.reserve(f.recs.size() + total);
+        u32 words = 0;
         Vec<u32> always;
         for (const LibraryLoad::Seg& g : f.segs) {
             Reader s{g.filter, g.filter_end};
             u32 nrec = s.read_u32();
             if (!s.need(usize(nrec) * 12)) nrec = 0;
             LibraryLoad::Part np;
-            np.first = f.recs.size(), np.nrec = nrec;
+            np.first = total, np.nrec = nrec, np.word = words;
             np.ent = s.p;
             s.p += usize(nrec) * 12;
             np.npay = s.read_u32();
             if (!s.need(np.npay)) np.nrec = nrec = np.npay = 0;
             np.pay = s.p;
             s.p += np.npay;
+            const u32 pi = u32(f.parts.size());
+            ok &= pi < 4096 && g.body < f.nbody;
+            if (!ok) break;
+            np.dup = f.body_part[g.body];
+            f.body_part[g.body] = i32(pi);
             f.parts.push_back(np);
-            ok &= f.parts.size() <= 0x10000;
-            const u32 nsym = f.nsym;
-            const usize first = f.recs.size();
-            f.recs.resize(first + nrec);
-            LibraryLoad::Rec* recs = f.recs.data() + first;
-            u32* head = f.head.data();
-            const u8* ent = np.ent;
-            const u16 pi = u16(f.parts.size() - 1);
-            for (u32 k = 0; k < nrec; ++k) {
-                LibraryLoad::Rec& rc = recs[k];
-                u32 key = rc.key = u32_at(ent + 12 * usize(k));
-                rc.part = pi;
-                u32 index = u32(first + k);
-                if (key < nsym) {
-                    rc.next = head[key];
-                    head[key] = index + 1;
-                } else {
-                    f.conds.push_back(index);
-                }
+            total += nrec;
+            words += (nrec + 63) / 64;
+            u32 nc = s.read_u32();
+            if (!s.need(usize(nc) * 4)) nc = 0;
+            for (u32 q = 0; q < nc; ++q) {
+                u32 k = u32_at(s.p + 4 * usize(q));
+                ok &= k < nrec;
+                f.conds.push_back(pi << 20 | (k & 0xfffff));
             }
+            s.p += usize(nc) * 4;
             u32 na = s.read_u32();
             if (!s.need(usize(na) * 4)) na = 0;
             for (u32 q = 0; q < na; ++q)
@@ -2296,17 +2329,18 @@ struct Filter {
                 ok &= u32_at(part.hooks + 8 * q) < hook_count && u32_at(part.hooks + 8 * q + 4) < f.nsym;
             u32 nd = s.read_u32();
             if (!s.need(usize(nd) * 4)) nd = 0;
-            if (nd && f.is_demand.empty()) f.is_demand.assign(f.nsym, 0);
             if (nd) {
                 const u8* keys = s.p;
                 s.p += usize(nd) * 4;
-                u8* is_demand = f.is_demand.data();
-                const u32 nsym = f.nsym;
-                f.demand.reserve(f.demand.size() + nd);
-                for (u32 q = 0; q < nd; ++q)
-                    if (u32 k = u32_at(keys + 4 * usize(q)); k < nsym && !is_demand[k])
-                        is_demand[k] = 1, f.demand.push_back(k);
+                usize at = f.demand.size();
+                f.demand.resize(at + nd);
+                std::memcpy(f.demand.data() + at, keys, usize(nd) * 4);
+                if (!f.trusted) {
+                    const u32 nsym = f.nsym;
+                    for (usize q = at; q < f.demand.size(); ++q) ok &= f.demand[q] < nsym;
+                }
             }
+            f.demand_room += s.read_u32();
             u32 ni = s.read_u32();
             if (!s.need(usize(ni) * 4)) ni = 0;
             for (u32 q = 0; q < ni; ++q)
@@ -2316,10 +2350,12 @@ struct Filter {
             part.always = s.p;
             s.p += usize(part.nalways) * 4;
             part.chunks = s.p;
-            ok &= s.ok && f.recs.size() == f.parts.back().first + nrec;
+            ok &= s.ok;
         }
+        f.loaded.assign(words, 0);
+        if (!ok) return false;
         for (u32 a : always) want_in(a & by_runtime, a & ~by_runtime);
-        return ok;
+        return true;
     }
     void mark(const Token* t, usize n) {
         usize first = f.work.size();
@@ -2380,32 +2416,31 @@ struct Filter {
             u32 sym = f.work.back() & ~by_runtime;
             bool rt = f.work.back() & by_runtime;
             f.work.pop_back();
-            for (u32 at = f.head[sym]; at; at = f.recs[at - 1].next) {
-                LibraryLoad::Rec& rc = f.recs[at - 1];
-                if (rc.loaded || (rec(at - 1).ns() && rt)) continue;
-                rc.loaded = true;
-                ++f.nloaded;
-                if (fresh) fresh->push_back(at - 1);
-                for (u32 q = 0; q < rc.count(); ++q) want_in(rc.rt(), u32_at(rc.uses + 4 * q));
-            }
+            each_record(f, sym, [&](u32 pi, u32 k) {
+                if (record_loaded(f, pi, k)) return false;
+                const Payload pl = payload(pi, k);
+                if (pl.ns() && rt) return false;
+                set_loaded(pi, k);
+                for (u32 q = 0; q < pl.count(); ++q) want_in(pl.rt(), u32_at(pl.uses + 4 * q));
+                return false;
+            });
         }
     }
     bool settle_conds() {
         bool any = false;
         for (u32 c : f.conds) {
-            LibraryLoad::Rec& rc = f.recs[c];
-            if (!rc.loaded) rec(c);
-            if (rc.loaded) continue;
-            rc.loaded = true;
-            for (u32 q = 0; q < rc.ntrig && rc.loaded; ++q) {
-                u32 u = u32_at(rc.trig + 4 * q);
-                rc.loaded = u < f.nsym && (f.need[u] & 1);
+            const u32 pi = c >> 20, k = c & 0xfffff;
+            if (record_loaded(f, pi, k)) continue;
+            const Payload pl = payload(pi, k);
+            bool all = true;
+            for (u32 q = 0; q < pl.ntrig && all; ++q) {
+                u32 u = u32_at(pl.trig + 4 * q);
+                all = u < f.nsym && (f.need[u] & 1);
             }
-            if (!rc.loaded) continue;
-            ++f.nloaded;
-            if (fresh) fresh->push_back(c);
+            if (!all) continue;
+            set_loaded(pi, k);
             any = true;
-            for (u32 q = 0; q < rc.count(); ++q) want(u32_at(rc.uses + 4 * q));
+            for (u32 q = 0; q < pl.count(); ++q) want(u32_at(pl.uses + 4 * q));
             load_marked_records();
         }
         return any;
@@ -2428,17 +2463,20 @@ struct Filter {
             more |= settle_conds();
         }
     }
-    void decode(Vec<Token>& out, usize extra) {
+    void decode(Vec<Token>& out, usize unit) {
         bool ok = true;
         const u32 nsym = f.nsym;
-        usize count = 0, room = 0;
-        const u8* demand = f.is_demand.empty() ? nullptr : f.is_demand.data();
-        const u32 ndemand = demand ? nsym : 0;
-        Vec<Pair<u32, u32>> keep;
-        Vec<u32> keep_end(f.parts.size(), 0);
+        usize count = 0, room = f.demand_room;
+        struct Piece {
+            const u8* p;
+            u32 seg, n, keep, bytes;
+            usize to;
+        };
+        Vec<Piece> keep;
+        keep.reserve(f.nloaded + 64);
+        Vec<usize> seg_end(f.parts.size(), 0);
         for (usize pi = 0; pi < f.parts.size() && ok; ++pi) {
             const LibraryLoad::Part& part = f.parts[pi];
-            const LibraryLoad::Rec* recs = f.recs.data() + part.first;
             ChunkDir h{part.chunks, f.segs[pi].filter_end};
             Reader s = h.data();
             const usize size = usize(s.end - s.p);
@@ -2447,31 +2485,38 @@ struct Filter {
             auto take = [&](u32 ci) {
                 if (ci >= nchunk || h.at(ci) > h.stop(ci) || h.stop(ci) > size) s.ok = false;
                 if (!s.ok) return;
+                keep.push_back({s.p + h.at(ci), u32(pi), h.ntok(ci), h.ntok(ci), h.bytes(ci), count});
                 count += h.ntok(ci);
-                keep.push_back({ci, h.at(ci)});
             };
             u32 ai = 0;
-            const u32 nrec = s.ok ? part.nrec : 0;
+            const u32 nword = s.ok ? (part.nrec + 63) / 64 : 0;
+            const u64* bits = f.loaded.data() + part.word;
             const u8* ent = part.ent;
-            for (u32 k = 0; k < nrec; ++k) {
-                const LibraryLoad::Rec& rc = recs[k];
-                if (!rc.loaded) {
-                    if (u32 key = rc.key; key < ndemand && demand[key])
-                        if (u32 ci = u32_at(ent + 12 * usize(k) + 8); ci < nchunk) room += h.ntok(ci);
-                    continue;
+            for (u32 w = 0; w < nword && s.ok; ++w)
+                for (u64 m = bits[w]; m && s.ok; m &= m - 1) {
+                    const u32 k = w * 64 + u32(std::countr_zero(m));
+                    const u32 chunk = u32_at(ent + 12 * usize(k) + 8);
+                    for (; ai < part.nalways && u32_at(part.always + 4 * ai) < chunk; ++ai)
+                        take(u32_at(part.always + 4 * ai));
+                    take(chunk);
                 }
-                for (; ai < part.nalways && u32_at(part.always + 4 * ai) < rc.chunk; ++ai)
-                    take(u32_at(part.always + 4 * ai));
-                take(rc.chunk);
-                if (!s.ok) break;
-            }
             for (; ai < part.nalways && s.ok; ++ai) take(u32_at(part.always + 4 * ai));
-            keep_end[pi] = u32(keep.size());
-            ok &= s.ok;
+            ok &= s.ok && count > (pi ? seg_end[pi - 1] : 0) && keep.back().n;
+            if (ok && pi + 1 < f.parts.size()) --keep.back().keep, --count;
+            seg_end[pi] = count;
         }
         lx.lib_demand_room = room;
-        out.reserve(count + extra + room);
-        prefault(out.data(), count * sizeof(Token));
+        const usize room_for = count + unit + runtime_source_size / 2 + 65536 + demand_room + room;
+        const bool parallel = jobs() > 1 && count >= 65536 && unit >= 65536 && out.empty();
+        if (parallel) {
+            out.resize(room_for);
+            out.resize(count);
+            prefault(out.data(), count * sizeof(Token));
+        } else {
+            SmallPages small((count + unit) * sizeof(Token) < (320u << 10));
+            out.reserve(room_for);
+            small.keep(out.data(), out.capacity() * sizeof(Token));
+        }
         lx.c_shared_lib.clear();
         lx.lib_hooks.clear();
         usize nhook = 0;
@@ -2482,26 +2527,38 @@ struct Filter {
             const LibraryLoad::Part& part = f.parts[pi];
             for (u32 q = 0; q < part.nhook; ++q)
                 lx.lib_hooks.push_back({u16(u32_at(part.hooks + 8 * q)), u32_at(part.hooks + 8 * q + 4)});
-            if (!out.empty() && out.back().kind == Tok::Eof) out.pop_back();
-            usize seg_from = out.size();
-            ChunkDir h{part.chunks, g.filter_end};
-            Reader s = h.data();
-            const u8* data = s.p;
-            for (u32 x = pi ? keep_end[pi - 1] : 0; x < keep_end[pi] && s.ok; ++x) {
-                auto [ci, at] = keep[x];
-                const u8* p = data + at;
-                Reader cs{p, g.filter_end};
-                cs.sym_limit = f.nsym;
-                cs.str_end = s.str_end;
-                cs.lazy_end = s.lazy_end;
-                cs.tokens(out, h.ntok(ci), g.str_base, g.lazy_base);
-                if (!cs.ok || cs.p != p + h.bytes(ci)) s.ok = false;
-                s.str_end = cs.str_end;
-                s.lazy_end = cs.lazy_end;
+            usize seg_from = pi ? seg_end[pi - 1] : 0, seg_to = seg_end[pi] + (pi + 1 < f.parts.size());
+            if (g.kind != 1) lx.runtime_end = seg_to - 1;
+            if (g.c_shared) lx.c_shared_lib.push_back({seg_from, seg_to});
+        }
+        auto decode_pieces = [&](usize k, usize e) {
+            bool good = true;
+            for (; k < e; ++k) {
+                const Piece& x = keep[k];
+                if (k + 2 < e)
+                    for (u32 q = 0; q < min(keep[k + 2].bytes, 1024u); q += 64) __builtin_prefetch(keep[k + 2].p + q);
+                const LibraryLoad::Seg& g = f.segs[x.seg];
+                Reader cs{x.p, g.filter_end};
+                cs.trusted = f.trusted, cs.sym_limit = nsym, cs.nstr = g.nstr, cs.nlazy = g.nlazy;
+                if (!parallel) out.resize(x.to + x.keep);
+                if (x.keep < x.n)
+                    good &= x.bytes >= 12 + 4 * usize(x.n) && (u32_at(x.p + 8 + 4 * usize(x.n)) & 127) == u32(Tok::Eof);
+                cs.tokens(out.data() + x.to, x.n, x.keep, g.str_base, g.lazy_base);
+                good &= cs.ok && cs.p == x.p + x.bytes;
             }
-            if (g.kind != 1) lx.runtime_end = out.size() - 1;
-            if (g.c_shared) lx.c_shared_lib.push_back({seg_from, out.size()});
-            ok &= s.ok && s.str_end <= g.nstr && s.lazy_end <= g.nlazy;
+            return good;
+        };
+        if (ok && parallel) {
+            Vec<u32> runs;
+            for (usize k = 0, at = 0; k < keep.size(); ++k)
+                if (keep[k].to >= at) runs.push_back(u32(k)), at = keep[k].to + 8192;
+            Vec<u8> good(runs.size(), 0);
+            parallel_for(iota_order(runs.size()), count / 8 * work_ns, [&](u32 r) {
+                good[r] = decode_pieces(runs[r], r + 1 < runs.size() ? runs[r + 1] : keep.size());
+            });
+            ok = !contains(good, u8{0});
+        } else if (ok) {
+            ok = decode_pieces(0, keep.size());
         }
         if (!ok) fatal("FTLC's standard library is damaged: reinstall FTLC");
         if (!out.empty() && out.back().kind == Tok::Eof) {
@@ -2514,11 +2571,9 @@ struct Filter {
 
 }
 
-constexpr usize demand_room = 16384;
-
 usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs) {
     LibraryLoad& f = *static_cast<LibraryLoad*>(load);
-    if (sym >= f.nsym || (f.need[sym] & 1) || !f.head[sym]) return 0;
+    if (sym >= f.nsym || (f.need[sym] & 1) || !each_record(f, sym, [](u32, u32) { return true; })) return 0;
     Vec<u32> fresh;
     Filter flt{f, lx, &fresh};
     flt.want(sym);
@@ -2542,16 +2597,15 @@ usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& 
         if (g.kind != 1 && (lx.runtime_demanded.empty() || lx.runtime_demanded.back().second != from))
             lx.runtime_demanded.push_back({from, from});
         for (u32 rec : mine) {
-            const LibraryLoad::Rec& rc = f.recs[part.first + rec];
-            u32 ci = rc.chunk;
+            u32 ci = u32_at(part.ent + 12 * usize(rec) + 8);
             ok &= ci < h.n && h.at(ci) <= h.stop(ci) && h.stop(ci) <= usize(s.end - data);
             if (!ok) break;
-            u32 key = rc.key, n = h.ntok(ci), bytes = h.bytes(ci);
+            u32 key = u32_at(part.ent + 12 * usize(rec)), n = h.ntok(ci), bytes = h.bytes(ci);
             recs.push_back({lx.tokens.size() + out.size(), key < f.nsym ? key : 0});
             Reader cs{data + h.at(ci), g.filter_end};
-            cs.sym_limit = f.nsym;
+            cs.trusted = f.trusted, cs.sym_limit = f.nsym, cs.nstr = g.nstr, cs.nlazy = g.nlazy;
             cs.tokens(out, n, g.str_base, g.lazy_base);
-            ok &= cs.ok && cs.p == data + h.at(ci) + bytes && cs.str_end <= g.nstr && cs.lazy_end <= g.nlazy;
+            ok &= cs.ok && cs.p == data + h.at(ci) + bytes;
         }
         if (g.kind != 1) lx.runtime_demanded.back().second = lx.tokens.size() + out.size();
         if (g.c_shared) lx.c_shared_lib.push_back({from, lx.tokens.size() + out.size()});
@@ -2565,10 +2619,8 @@ usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& 
 bool library_left_out(const void* load, u32 sym) {
     if (!load) return false;
     const LibraryLoad& f = *static_cast<const LibraryLoad*>(load);
-    if (sym >= f.nsym || sym >= f.head.size()) return false;
-    for (u32 at = f.head[sym]; at; at = f.recs[at - 1].next)
-        if (!f.recs[at - 1].loaded) return true;
-    return false;
+    if (sym >= f.nsym || f.body_part.empty()) return false;
+    return each_record(f, sym, [&](u32 pi, u32 k) { return !record_loaded(f, pi, k); });
 }
 
 void library_demand_keys(void* load, Vec<u32>& out) {
@@ -2578,6 +2630,18 @@ void library_demand_keys(void* load, Vec<u32>& out) {
     out.reserve(out.size() + f.demand.size());
     for (u32 k : f.demand)
         if (!(need[k] & 1)) out.push_back(k);
+}
+
+usize library_mark_demand_keys(void* load, Vec<u8>& pend, usize size) {
+    LibraryLoad& f = *static_cast<LibraryLoad*>(load);
+    if (f.demand.empty()) return 0;
+    if (f.nsym > pend.size()) pend.resize(max<usize>(f.nsym, size));
+    const u8* need = f.need.data();
+    u8* p = pend.data();
+    usize open = 0;
+    for (u32 k : f.demand)
+        if (!(need[k] & 1)) open += !p[k], p[k] |= 2;
+    return open;
 }
 
 void mark_in_place(LibraryLoad& f, bool on) {
@@ -2596,18 +2660,29 @@ void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx)
     lx.lib_load = load;
     Filter flt{f, lx};
     if (!flt.init()) fatal("FTLC's standard library is damaged: reinstall FTLC");
+#ifdef FTL_CHECKED
+    if (!lx.unit_syms.empty()) {
+        Vec<u8> have(max<usize>(interner().size(), f.nsym), 0);
+        for (u32 s : lx.unit_syms) have[s] = 1;
+        for (usize k = 0; k < n; ++k)
+            if (unit[k].kind == Tok::Ident && unit[k].sym < f.nsym && !have[unit[k].sym])
+                fatal(unit[k].loc(), "internal: unit_syms misses '{}'", interner().name(unit[k].sym));
+    }
+#endif
     flt.mark(unit, n);
     flt.load_to_fixpoint();
 #ifdef FTL_CHECKED
     if (debug_env().image_records)
-        for (const LibraryLoad::Rec& rc : f.recs)
-            if (rc.loaded && rc.key < f.nsym && rc.rt()) {
-                StringView name = interner().name(rc.key);
-                std::fprintf(stderr, "libload %.*s\n", int(name.size()), name.data());
-            }
+        for (u32 pi = 0; pi < f.parts.size(); ++pi)
+            for (u32 k = 0; k < f.parts[pi].nrec; ++k)
+                if (u32 key = u32_at(f.parts[pi].ent + 12 * usize(k));
+                    record_loaded(f, pi, k) && key < f.nsym && flt.payload(pi, k).rt()) {
+                    StringView name = interner().name(key);
+                    std::fprintf(stderr, "libload %.*s\n", int(name.size()), name.data());
+                }
 #endif
     mark_in_place(f, true);
-    flt.decode(lx.tokens, n + n / 8 + runtime_source_size / 2 + 65536 + demand_room);
+    flt.decode(lx.tokens, n + n / 8);
     f.user_start = lx.tokens.size() - 1;
 }
 
@@ -2626,7 +2701,7 @@ usize reload_library_for_pasted_names(LibraryLoad& load, LexResult& lx) {
     if (f.nloaded == before) return f.user_start;
     Vec<Token> out;
     usize unit = lx.tokens.size() - f.user_start;
-    flt.decode(out, unit + runtime_source_size / 2 + 65536 + demand_room);
+    flt.decode(out, unit);
     if (!out.empty() && out.back().kind == Tok::Eof) out.pop_back();
     usize user_start = out.size();
     out.insert(out.end(), lx.tokens.begin() + f.user_start, lx.tokens.end());

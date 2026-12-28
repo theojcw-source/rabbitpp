@@ -1,6 +1,6 @@
 # Rabbit++
 
-Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.4.28, the C23 and C++23 compiler of
+Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.5.1, the C23 and C++23 compiler of
 Rysana, Inc. It adds Objective-C and Objective-C++, Apple's frameworks and Arm's NEON instructions, so that it can
 build Mac applications on Apple silicon. It is not made or endorsed by Rysana.
 
@@ -17,7 +17,7 @@ OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Appl
 - Linking with the frameworks of the macOS SDK.
 - `<arm_neon.h>`: 2,812 of the 2,907 functions of clang's header that take or give a vector.
 - `__fp16`, `ms_struct`, `transparent_union`, and Apple's layout of unnamed bit-fields.
-- Fixes for defects of FTLC 0.4.28: see [the list](docs/upstream-bugs.md).
+- Fixes for defects of FTLC, still in 0.5.1: see [the list](docs/upstream-bugs.md).
 
 ## Build and use
 
@@ -30,6 +30,11 @@ tests/run-mac.sh                # compares with clang
 ```
 
 ## Test results
+
+**The figures below, and those on speed, were measured before FTLC 0.5.1 was merged, on the version based on 0.4.28. They
+have not been measured again.** After the merge, `tests/loops`, `tests/codegen`, `tests/upstream-bugs` and the NEON
+functions were run on emulated arm64 Linux only. The macOS compiler was built and compiled the same files, but nothing
+it makes has been run: do `tests/run-mac.sh` first.
 
 On arm64 macOS, at `-O2`, over the tests that Apple's clang passes. Tests of features that are out of scope (modules,
 contracts, OpenMP, x86 options) were left out before counting.
@@ -61,9 +66,11 @@ one takes 10% less time, the other 9% more. Export and transcription were last t
 same time as with clang.
 
 What was done for arm64: a loop vectorizer for NEON (`src/ir/neon_loops.cpp`: integers and floats, interleaved pixel
-channels, sums of floats added in order, short loops over the channels of a pixel), which FTLC does for x86 only; scalar
+channels, sums of floats added in order, short loops over the channels of a pixel), which FTLC 0.4.28 did for x86 only; scalar
 floats grouped into NEON vectors (SLP), likewise; doubles that stay in floating-point registers when they are copied as
 eight bytes; roundings and conversions to integers in one instruction; loops in place of more tail recursions.
+
+FTLC 0.5.1 has its own NEON vectorizer. Both are kept: Rabbit++'s runs first, FTLC's takes the loops it leaves.
 
 The vectorizer is new. The test suites above pass with it, and `tests/loops` compares each of its cases with clang, but
 the application's own tests have not been run again with it.

@@ -821,6 +821,54 @@ __attribute__((always_inline)) static int __ftl_shortest_text(double d, int fmt,
 int __ftl_shortest_f64(double d, int fmt, char* p) { return __ftl_shortest_text(d, fmt, 0, p); }
 int __ftl_shortest_f32(double d, int fmt, char* p) { return __ftl_shortest_text(d, fmt, 1, p); }
 struct __ftl_ld __ftl_x87_strtold(const char* s, char** end);
+static int __ftl_ld_shortest(unsigned long m, int e2, int pow2, char* ds, int* X) {
+  unsigned long hl[2], half;
+  int K = __ftl_ld_scale(m, e2, hl, &half);
+  for (int j = 19;; j--) {
+    unsigned long T = __ftl_p10x[j], q = hl[1] / T, r = hl[1] - q * T;
+    int up = r > T / 2;
+    unsigned long d = up ? T - r : r, lim = pow2 && !up ? half / 2 : half;
+    if (d - (lim - 32) <= 64) return 0;
+    if (d > lim) {
+      if (!pow2 || up) continue;
+      d = T - r;
+      if (d - (half - 32) <= 64) return 0;
+      if (d > half) continue;
+      up = 1;
+    } else if (r - (T / 2 - 16) <= 32 || (r - T / 2 < T / 10 && (r + 16) % 10000000000000UL <= 32)) return 0;
+    q += (unsigned long)up;
+    if (q == __ftl_p10x[19 - j]) q = 0, hl[0]++;
+    int n = __ftl_u64_dec(hl[0], ds);
+    for (int k = 19 - j; k-- > 0; q /= 10) ds[n + k] = (char)('0' + q % 10);
+    n += 19 - j;
+    *X = n - 1 + j - K;
+    while (n > 1 && ds[n - 1] == '0') n--;
+    return n;
+  }
+}
+static int __ftl_ld_shortest_sub(unsigned long m, int e2, char* ds, int* X) {
+  unsigned long hl[2], unused;
+  char dg[40];
+  int z = __builtin_clzl(m), K = __ftl_ld_scale(m << z, e2 - z, hl, &unused);
+  int n = __ftl_u64_dec(hl[0], dg) + 19, j = 17;
+  for (unsigned long v = hl[1], k = 19; k-- > 0; v /= 10) dg[n - 19 + (int)k] = (char)('0' + v % 10);
+  unsigned __int128 half = ((unsigned __int128)hl[0] * 10000000000000000000UL + hl[1]) / (2 * m), d;
+  unsigned __int128 T = 10000000000000000UL, r = hl[1] % 10000000000000000UL;
+  for (; j < n; j++, T *= 10) {
+    unsigned __int128 s = r + T * (unsigned long)(dg[n - j] - '0');
+    d = s > T * 10 - s ? T * 10 - s : s;
+    if (d + 32 - half <= 64) return 0;
+    if (d > half) break;
+    r = s;
+  }
+  if (r + 32 - T / 2 <= 64) return 0;
+  int keep = n - j + 1;
+  *X = n - 1 - K;
+  if (__ftl_dec_round(dg, &n, keep, 0)) dg[0] = '1', n = 1, ++*X;
+  while (n > 1 && dg[n - 1] == '0') n--;
+  memcpy(ds, dg, 24);
+  return n;
+}
 int __ftl_shortest_ld(const void* lv, int fmt, char* p) {
   if (__builtin_ftl_x87_ld_used()) {
     const struct __ftl_ld* v = (const struct __ftl_ld*)lv;
@@ -831,6 +879,11 @@ int __ftl_shortest_ld(const void* lv, int fmt, char* p) {
       return n + 3;
     }
     char t[48], ds[24] = "0", *g;
+    if (ex && v->m >> 63 && (nd = __ftl_ld_shortest(v->m, e2, v->m == 1UL << 63 && ex > 1, ds, &X)))
+      return n + __ftl_shortest_out(p + n, ds, nd, X, fmt, ex >= 16383 + 64, v->m, e2, 1);
+    if (!ex && v->m && !(v->m >> 63) && (nd = __ftl_ld_shortest_sub(v->m, e2, ds, &X)))
+      return n + __ftl_shortest_out(p + n, ds, nd, X, fmt, 0, v->m, e2, 1);
+    nd = 1;
     int ng = __ftl_gen(0, v->m, e2, 0, __FTL_LD_PREC, 1, &X, &g), X0 = X;
     int e2r = e2 - 2, q = e2r >= 0 ? ((e2r * 78913) >> 18) - (e2r > 3) : (int)(((long)-e2r * 732923) >> 20) - (-e2r > 1);
     int j0 = X0 - (e2r >= 0 ? q : q + e2r) + 1;

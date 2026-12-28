@@ -301,7 +301,7 @@ template <class T, class U> concept __ftl_synth3_ok = requires(const T& a, const
 template <class T> constexpr bool __ftl_movable_v = is_move_constructible_v<T> && is_move_assignable_v<T>;
 template <class T, class U> concept __ftl_eq_ok = requires(const T& a, const U& b) { { a == b } -> __ftl_boolean_testable; };
 template <class T> void __ftl_tup_imp(const T&);
-template <class T> concept __ftl_tup_impdef = is_default_constructible_v<T> && requires { __ftl_tup_imp<T>({}); };
+template <class T> concept __ftl_tup_impdef = is_default_constructible_v<T> && (is_scalar_v<T> || requires { __ftl_tup_imp<T>({}); });
 template <class P, unsigned long I> using __ftl_pl_elem = decltype((__builtin_ftl_field<I>(declval<P>())));
 template <class A, class B, class P, bool = __ftl_tup2<remove_cvref_t<P>>> constexpr bool __ftl_pl_explicit = false;
 template <class A, class B, class P>
@@ -391,7 +391,7 @@ struct pair {
     __ftl_adl_swap(second, o.second);
   }
   friend void swap(pair& x, pair& y) noexcept(is_nothrow_swappable_v<A> && is_nothrow_swappable_v<B>)
-    requires(is_swappable_v<A> && is_swappable_v<B> && !(__ftl_movable_v<A> && __ftl_movable_v<B>)) { x.swap(y); }
+    requires(!(__ftl_movable_v<A> && __ftl_movable_v<B>) && is_swappable_v<A> && is_swappable_v<B>) { x.swap(y); }
   void swap(const pair& o) const noexcept(is_nothrow_swappable_v<const A> && is_nothrow_swappable_v<const B>)
     requires(is_swappable_v<const A> && is_swappable_v<const B>) {
     __ftl_adl_swap(first, o.first);
@@ -520,7 +520,7 @@ void __ftl_stable_sort_cmp(T* first, T* last, C cmp) {
     __ftl_merge_sort(first, n, cmp, (T*)nullptr);
     return;
   }
-  T* tmp = (T*)(alignof(T) > 16 ? __ftl_alloc_aligned(alignof(T), n * sizeof(T)) : __ftl_alloc(n * sizeof(T)));
+  T* tmp = (T*)(alignof(T) > 16 ? __ftl_alloc_aligned(alignof(T), n * sizeof(T)) : __ftl_alloc_raw(n * sizeof(T)));
   struct G {
     T* t;
     long k;

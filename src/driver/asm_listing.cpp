@@ -122,20 +122,45 @@ struct AsmListing {
         }
         return {};
     }
+    UnorderedSet<u64> relative_tables;
+    static bool relative_table(const Listed& f, usize k, u64& at) {
+        if (!f.insns[k].text.contains("*%r")) return false;
+        for (usize j = k; j-- > 0 && k - j <= 4;) {
+            StringView t = f.insns[j].text;
+            usize h = t.find("(%rip)"), c = t.find("# ");
+            if (!t.starts_with("lea") || h == StringView::npos || c == StringView::npos) continue;
+            StringView a = t.substr(c + 2);
+            a = a.substr(0, a.find(' '));
+            StringView add = f.insns[j + 1].text;
+            return add.starts_with("add") && add.contains(",8),%r") && hex(a, at);
+        }
+        return false;
+    }
     void scan_jump_tables(const String& exe, Listed& f) {
         for (usize k = 0; k < f.insns.size(); ++k) {
             StringView t = f.insns[k].text;
-            usize star = t.find("*0x");
-            if (!t.starts_with("jmp") || star == StringView::npos || !t.ends_with(",8)")) continue;
-            usize e = t.find('(', star);
+            if (!t.starts_with("jmp")) continue;
             u64 at = 0;
-            if (e == StringView::npos || !hex(t.substr(star + 1, e - star - 1), at)) continue;
+            bool relative = relative_table(f, k, at);
+            if (!relative) {
+                usize star = t.find("*0x");
+                if (star == StringView::npos || !t.ends_with(",8)")) continue;
+                usize e = t.find('(', star);
+                if (e == StringView::npos || !hex(t.substr(star + 1, e - star - 1), at)) continue;
+            }
             u64 first = f.insns.front().addr, last = f.insns.back().addr;
             if (at <= f.insns[k].addr || at > last) continue;
             Vec<u64> targets;
-            for (u64 v = 0; bytes_at(at + 8 * targets.size(), &v, 8) && v >= first && v <= last;) targets.push_back(v);
+            u64 code = last;
+            for (u64 v = 0; at + 8 * targets.size() < code && bytes_at(at + 8 * targets.size(), &v, 8);) {
+                if (relative) v += at;
+                if (v < first || v > last) break;
+                if (relative && v > at) code = min(code, v);
+                targets.push_back(v);
+            }
             if (targets.empty()) continue;
             u64 end = at + 8 * targets.size();
+            if (relative) relative_tables.insert(at);
             usize from = k + 1, to = from;
             while (to < f.insns.size() && f.insns[to].addr < end) ++to;
             usize pad = from;
@@ -216,7 +241,10 @@ struct AsmListing {
                 const Insn& in = f.insns[k];
                 if (auto t = tables.find(in.addr); t != tables.end() && in.text.empty()) {
                     out += "\t.p2align 3\n.L" + std::to_string(labels[in.addr]) + ":\t# a jump table\n";
-                    for (u64 target : t->second) out += "\t.quad\t.L" + std::to_string(labels[target]) + "\n";
+                    String base = ".L" + std::to_string(labels[in.addr]);
+                    for (u64 target : t->second)
+                        out += relative_tables.contains(in.addr) ? "\t.quad\t.L" + std::to_string(labels[target]) + "-" + base + "\n"
+                                                                 : "\t.quad\t.L" + std::to_string(labels[target]) + "\n";
                     continue;
                 }
                 if (auto it = labels.find(in.addr); it != labels.end()) out += ".L" + std::to_string(it->second) + ":\n";
@@ -286,6 +314,7 @@ struct AsmListing {
     }
 
     String name_addresses(StringView ops, String* strings = nullptr) const {
+        if (image.size() >= 64 && get_le<u16>(image, 16) == 3) return String(ops);
         String r;
         for (usize k = 0; k < ops.size();) {
             bool num_start = ops.substr(k).starts_with("0x") && (k == 0 || ops[k - 1] == '$' || ops[k - 1] == ',');
@@ -337,7 +366,12 @@ struct AsmListing {
             String cname;
             u64 coff = 0;
             usize rip = o.find("(%rip)");
-            if (sp != String::npos && rip != String::npos && sym_ref(StringView(comment).substr(sp + 1), cname, coff)) {
+            if (u64 at = 0; rip != String::npos && hex(StringView(comment).substr(0, sp), at) && tables.contains(at))
+                comment = "x <.L" + std::to_string(labels.at(at)) + ">", sp = 1;
+            u64 to = 0;
+            bool text = get_le<u16>(image, 16) == 3 && mn.starts_with("lea") && hex(StringView(comment).substr(0, sp), to)
+                && object_at(to).empty() && !string_at(to).empty();
+            if (!text && sp != String::npos && rip != String::npos && sym_ref(StringView(comment).substr(sp + 1), cname, coff)) {
                 usize b = rip;
                 while (b > 0 && o[b - 1] != ',' && o[b - 1] != ' ' && o[b - 1] != '$') --b;
                 o = o.substr(0, b) + sym_text(cname, coff) + o.substr(rip);

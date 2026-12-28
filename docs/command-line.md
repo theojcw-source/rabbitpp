@@ -14,6 +14,7 @@ ones.
 
 ```sh
 ftlc -o app main.c util.c   # a static executable (default name: a.out)
+ftlc -pie -o app main.c     # Linux: a static PIE, loaded at a random address
 ftlc -c util.c              # an object, for a later ftlc link only
 ftlc -S main.c              # writes main.s, an assembly listing for reading (needs objdump)
 ftlc -E main.c              # preprocess only
@@ -37,6 +38,12 @@ ftlc --pgo-train='{exe} input.txt' main.c   # profile-guided, in one step
 ftlc --diff-opt main.c      # run at -O0 and -O3 and compare the output
 ftlc --facts=facts.json main.c   # what the optimizer did, as JSON
 ```
+
+On Linux, `FTLC_UNIT_JOBS=4 ftlc -j8 -c a.c b.c c.c d.c` compiles up to four of the sources at once (largest
+first), each with its share of the threads (here two); `-fsyntax-only` too. The default is one source at a time.
+Diagnostics show in the order the command names the sources, and the exit status is the worst. Each source
+compiling at once takes its own memory. A command that writes other files (`-o` with `-c`, `-MD`, `--fix`,
+`--plugin-out`), reads standard input or names one object twice (`a/x.c b/x.c`) compiles one source at a time.
 
 `-g` adds debug information. On x86-64 Linux at `-O0`, gdb stops at a function or a `file:line`, `bt` shows
 names and lines, and locals, arguments and class members print; library types such as `std::string` show their

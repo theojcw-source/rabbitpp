@@ -12,8 +12,8 @@ namespace {
 
 constexpr const char* intrinsic_macros =
     "#define __ftl_v2(__ftl_V, __ftl_E, __ftl_a_arg, __ftl_b_arg) ({ __ftl_V __ftl_a_ = (__ftl_a_arg), __ftl_b_ = (__ftl_b_arg), r; __builtin_ftl_vop((__ftl_E), &r, &__ftl_a_, &__ftl_b_); r; })\n"
-    "#define __ftl_gfa(V, P, E, N, a_arg, m_arg) ({ V __ftl_a_ = (a_arg), __ftl_m_ = (m_arg), r; if (__builtin_constant_p(N) && __builtin_ftl_gfni()) __builtin_ftl_vop((E) | __FTL_W | __FTL_EIMM((N)), &r, &__ftl_a_, &__ftl_m_); else r = __ftl##P##_gfa(__ftl_a_, -1, __ftl_a_, __ftl_m_, (N), (E) & 1); r; })\n"
-    "#define __ftl_gfak(V, P, E, N, s_arg, k_arg, a_arg, m_arg) ({ V __ftl_s_ = (s_arg), __ftl_a_ = (a_arg), __ftl_m_ = (m_arg), r; __mmask64 __ftl_k_ = (k_arg); if (__builtin_constant_p(N) && __builtin_ftl_gfni()) __builtin_ftl_vopk((E) | __FTL_W | __FTL_EIMM((N)), &r, &__ftl_a_, &__ftl_m_, &__ftl_m_, __ftl_k_, &__ftl_s_); else r = __ftl##P##_gfa(__ftl_s_, __ftl_k_, __ftl_a_, __ftl_m_, (N), (E) & 1); r; })\n"
+    "#define __ftl_gfa(V, P, E, N, a_arg, m_arg) ({ V __ftl_a_ = (a_arg), __ftl_m_ = (m_arg), r; if (sizeof(char[__builtin_constant_p(N) ? 1 : 2]) == 1 && __builtin_ftl_gfni()) __builtin_ftl_vop((E) | __FTL_W | __FTL_EIMM((N)), &r, &__ftl_a_, &__ftl_m_); else r = __ftl##P##_gfa(__ftl_a_, -1, __ftl_a_, __ftl_m_, (N), (E) & 1); r; })\n"
+    "#define __ftl_gfak(V, P, E, N, s_arg, k_arg, a_arg, m_arg) ({ V __ftl_s_ = (s_arg), __ftl_a_ = (a_arg), __ftl_m_ = (m_arg), r; __mmask64 __ftl_k_ = (k_arg); if (sizeof(char[__builtin_constant_p(N) ? 1 : 2]) == 1 && __builtin_ftl_gfni()) __builtin_ftl_vopk((E) | __FTL_W | __FTL_EIMM((N)), &r, &__ftl_a_, &__ftl_m_, &__ftl_m_, __ftl_k_, &__ftl_s_); else r = __ftl##P##_gfa(__ftl_s_, __ftl_k_, __ftl_a_, __ftl_m_, (N), (E) & 1); r; })\n"
     "#define __ftl_vkm2(__ftl_AT, __ftl_E, __ftl_a_arg, __ftl_b_arg) ({ __ftl_AT __ftl_a_ = (__ftl_a_arg); __ftl_AT __ftl_b_ = (__ftl_b_arg); __builtin_ftl_vopk(__FTL_KD | (__ftl_E), 0, &__ftl_a_, &__ftl_b_, &__ftl_b_, 0, 0); })\n"
     "#define _MM_SHUFFLE(z, y, x, w) (((z) << 6) | ((y) << 4) | ((x) << 2) | (w))\n#define _MM_SHUFFLE2(x, y) (((x) << 1) | (y))\n"
     "#define _MM_HINT_ET0 7\n#define _MM_HINT_ET1 6\n#define _MM_HINT_T0 3\n#define _MM_HINT_T1 2\n#define _MM_HINT_T2 1\n"
@@ -304,8 +304,8 @@ constexpr const char* intrinsic_macros =
     "#define _mm256_maskz_gf2p8affineinv_epi64_epi8(k, a, m, n) __ftl_gfak(__m256i, _mm256, __FTL_VL256 | __FTL_KM | __FTL_KZ | __FTL_E3A(0xCF), (int)(n), _mm256_setzero_si256(), k, a, m)\n"
     "#define _mm512_maskz_gf2p8affine_epi64_epi8(k, a, m, n) __ftl_gfak(__m512i, _mm512, __FTL_Z | __FTL_KM | __FTL_KZ | __FTL_E3A(0xCE), (int)(n), _mm512_setzero_si512(), k, a, m)\n"
     "#define _mm512_maskz_gf2p8affineinv_epi64_epi8(k, a, m, n) __ftl_gfak(__m512i, _mm512, __FTL_Z | __FTL_KM | __FTL_KZ | __FTL_E3A(0xCF), (int)(n), _mm512_setzero_si512(), k, a, m)\n"
-    "#define _mm_mpsadbw_epu8(a, b, n) ({ __m128i __ftl_r_; if (__builtin_constant_p(n)) __ftl_r_ = __ftl_v2(__m128i, __FTL_E3A(0x42) | __FTL_EIMM((int)(n)), a, b); else __ftl_r_ = _mm_mpsadbw_epu8(a, b, n); __ftl_r_; })\n"
-    "#define _mm256_mpsadbw_epu8(a, b, n) ({ __m256i __ftl_r_; if (__builtin_constant_p(n)) __ftl_r_ = __ftl_v2(__m256i, __FTL_E3A(0x42) | __FTL_Y | __FTL_EIMM((int)(n)), a, b); else __ftl_r_ = _mm256_mpsadbw_epu8(a, b, n); __ftl_r_; })\n"
+    "#define _mm_mpsadbw_epu8(a, b, n) ({ __m128i __ftl_r_; if (sizeof(char[__builtin_constant_p(n) ? 1 : 2]) == 1) __ftl_r_ = __ftl_v2(__m128i, __FTL_E3A(0x42) | __FTL_EIMM((int)(n)), a, b); else __ftl_r_ = _mm_mpsadbw_epu8(a, b, n); __ftl_r_; })\n"
+    "#define _mm256_mpsadbw_epu8(a, b, n) ({ __m256i __ftl_r_; if (sizeof(char[__builtin_constant_p(n) ? 1 : 2]) == 1) __ftl_r_ = __ftl_v2(__m256i, __FTL_E3A(0x42) | __FTL_Y | __FTL_EIMM((int)(n)), a, b); else __ftl_r_ = _mm256_mpsadbw_epu8(a, b, n); __ftl_r_; })\n"
     "#define _mm512_cvtps_ph(a, n) __ftl_vk1r(__m256i, __m512, __FTL_EV | __FTL_L512 | __FTL_X512 | __FTL_D256 | __FTL_E3A(0x1D) | __FTL_EIMM((int)(n)), a)\n"
     "#define _mm512_cvt_roundps_ph(a, n) _mm512_cvtps_ph(a, n)\n";
 

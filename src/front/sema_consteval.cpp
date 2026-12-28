@@ -30,6 +30,8 @@ constexpr usize eval_max_blocks = 1000000;
 constexpr usize eval_max_block_bytes = usize{64} << 20;
 constexpr int eval_max_call_depth = 512;
 constexpr usize eval_hit_slots = 64;
+constexpr usize memo_max_args = 4, memo_min_slots = 1024, memo_max_slots = 65536;
+constexpr long memo_min_steps = 1 << 14;
 inline usize eval_hit_slot(const void* p) { return (reinterpret_cast<uptr>(p) >> 4) & (eval_hit_slots - 1); }
 
 bool bit_cast_opaque(const Type* t) {
@@ -45,11 +47,59 @@ bool bit_cast_opaque(const Type* t) {
     return false;
 }
 
+struct EvalArena {
+    struct Chunk { u8* p; usize n; };
+    static constexpr usize min_chunk = usize{64} << 10, kept_bytes = usize{1} << 20;
+    Vec<Chunk> chunks{};
+    usize at = 0, held = 0;
+    u8 *cur = nullptr, *end = nullptr;
+    static usize rounded(usize n) { return (n + 7) & ~usize{7}; }
+    [[gnu::always_inline]] u8* alloc(usize n) {
+        n = rounded(n);
+        if (usize(end - cur) < n) [[unlikely]] return refill(n);
+        u8* q = cur;
+        cur += n;
+        return q;
+    }
+    void enter(usize k) { at = k, cur = chunks[k].p, end = cur + chunks[k].n; }
+    [[gnu::noinline]] u8* refill(usize n) {
+        for (usize k = cur ? at + 1 : 0;; ++k) {
+            if (k == chunks.size()) {
+                usize size = std::max({n, min_chunk, k ? min(2 * chunks[k - 1].n, usize{64} << 20) : 0});
+                auto* q = static_cast<u8*>(std::malloc(size));
+                if (!q) return nullptr;
+                chunks.push_back({q, size});
+                held += size;
+            }
+            if (chunks[k].n < n) continue;
+            enter(k);
+            cur += n;
+            return cur - n;
+        }
+    }
+    void rewind(u8* q) {
+        while (q < chunks[at].p || q >= chunks[at].p + chunks[at].n) --at;
+        cur = q, end = chunks[at].p + chunks[at].n;
+    }
+    void release() {
+        for (Chunk& c : chunks) std::free(c.p);
+    }
+    void reset() {
+        usize keep = 0, bytes = 0;
+        while (keep < chunks.size() && bytes + chunks[keep].n <= kept_bytes) bytes += chunks[keep++].n;
+        while (chunks.size() > keep) std::free(take_back(chunks).p);
+        held = bytes, at = 0, cur = end = nullptr;
+        if (keep) enter(0);
+    }
+};
+
 struct ConstEval {
     Parser* p;
     struct Blk {
-        u32 off = 0, size = 0;
+        u8* p = nullptr;
+        u32 size = 0;
         u32 filled = 0;
+        u32 holder = ~0u;
         bool check_init = false;
         bool written = false;
         bool opaque = false;
@@ -59,14 +109,17 @@ struct ConstEval {
         bool dead = false;
         bool heap = false;
         bool lasting = false;
-        bool named = false;
         bool partial = false;
-        bool referent = false;
-        u8 ended = 0;
-        u8 new_kind = 0;
+        bool named : 1 = false;
+        bool referent : 1 = false;
+        bool borrowed : 1 = false;
+        bool lent_copy : 1 = false;
+        bool lent_text : 1 = false;
+        bool bits : 1 = false;
+        u8 ended : 4 = 0;
+        u8 new_kind : 4 = 0;
     };
     Vec<Blk> mem{};
-    Vec<u8> heap{};
     Vec<u64> weak{};
     bool weak_addr(i64 v) const { return !weak.empty() && find(weak, blk_of(v)) != weak.end(); }
     bool may_be_same(i64 a, i64 b) const {
@@ -77,17 +130,25 @@ struct ConstEval {
         if (trace) stop(here(), "a test of the address of an undefined weak object, null at run time");
         return hard_fail(), 0;
     }
-    Vec<u8> inited{};
     bool raw_read = false;
     bool addr_ints = false;
     bool no_reads = false;
     bool identity = false;
     u32 hit_gen = ++p->ce_hit_gen_;
-    usize top = 0;
-    u8* data(u64 b) { return heap.data() + mem[b].off; }
+    u8* data(u64 b) { return mem[b].p; }
     struct Slot { Var* v; u32 b; i64 val = 0; };
     static constexpr u32 reg = ~0u;
     Vec<Slot> env{};
+    Vec<i64> argstack{};
+    struct Spare {
+        Vec<Blk> mem;
+        Vec<Slot> env;
+        Vec<i64> argstack;
+        EvalArena stack, kept;
+        UnorderedMap<i64, u64> long_hash;
+    };
+    static constexpr usize spare_blocks = usize{1} << 16;
+    Spare* spare = nullptr;
     usize env_base = 0;
     Slot* env_slot(Var* v) {
         if (usize h = v->ce_slot; h >= env_base && h < env.size() && env[h].v == v) return &env[h];
@@ -106,6 +167,10 @@ struct ConstEval {
         if (mem[s->b].ended == 3) [[unlikely]] revive(mem[s->b]);
         return &s->b;
     }
+    void seal(u32 b, const Var* v) {
+        if (!(v->cv & Var::obj_const) || v->is_temp || !user_ub() || !v->ty->elem()->is_scalar()) return;
+        mem[b].frozen = mem[b].written = true;
+    }
     [[gnu::noinline]] bool demote(Slot* s) {
         Var* v = s->v;
         i64 val = s->val;
@@ -115,6 +180,7 @@ struct ConstEval {
         temps_seen += v->is_temp != 0;
         mem[b].written = true;
         put(data(b), n, v->ty, val);
+        seal(b, v);
         s->b = b;
         return true;
     }
@@ -146,6 +212,7 @@ struct ConstEval {
     bool off_end = false;
     bool trace = false;
     bool recorded = false;
+    bool open_bcp = false;
     const bool cxx = p->cxx() || p->rt_folding_;
     Stmt* seek = nullptr;
 
@@ -271,7 +338,9 @@ struct ConstEval {
         else return false;
         if (x->var->ty->kind == TypeKind::Array) return *out = ptr_of(b, 0), true;
         if (!x->var->ty->is_ptr() || mem[b].size < target_ptr_size) return false;
-        *out = get_ptr(data(b));
+        const u8* q = mem[b].borrowed ? relocated(b, 0, target_ptr_size) : data(b);
+        if (!q) return false;
+        *out = get_ptr(q);
         return true;
     }
     static String expr_text(Expr* x) {
@@ -345,6 +414,7 @@ struct ConstEval {
         return nullptr;
     }
     [[gnu::noinline]] bool step_limit() {
+        memo_drop |= ok;
         if (trace && ok) {
             const Frame* fr = nullptr;
             for (usize k = frames.size(); k-- > 0 && !fr;)
@@ -391,34 +461,130 @@ struct ConstEval {
     }
 
     [[gnu::noinline]] bool limit(const char* what) {
+        memo_drop |= ok;
         if (trace) stop(here(), String("constant evaluation exceeds FTLC's limit: ") + what);
         return hard_fail();
     }
-    usize freed = 0;
-    u32 new_block(usize n) {
-        if (mem.size() > eval_max_blocks + freed) return limit("1,000,000 live objects"), 0;
-        if (n > eval_max_block_bytes) return limit("an object of 64 MiB"), 0;
-        if (!n) n = 1;
-        if (top + n > (u64{1} << 32) - 1) return limit("4 GiB of objects"), 0;
-        if (top + n > heap.size()) heap.resize(std::max({top + n, 2 * heap.size(), usize{64}}));
+    usize count_at = eval_max_blocks;
+    [[gnu::noinline]] bool room_for(usize n) {
+        if (mem.size() > count_at) {
+            usize live = usize(std::ranges::count_if(mem, [](const Blk& B) { return !B.dead; }));
+            if (live > eval_max_blocks) return limit("1,000,000 live objects");
+            count_at = mem.size() + std::max<usize>(eval_max_blocks - live, 1024);
+        }
+        if (n > eval_max_block_bytes) return limit("an object of 64 MiB");
+        if (stack.held + kept.held + big_bytes + n > (u64{1} << 32) - 1) return limit("4 GiB of objects");
+        return true;
+    }
+    u32 add_block(u8* q, usize n) {
         Blk& B = mem.emplace_back();
-        B.off = u32(top);
+        B.p = q;
         B.size = u32(n);
-        std::memset(heap.data() + top, 0, n);
-        top += n;
         return u32(mem.size() - 1);
     }
+    u32 new_block(usize n) {
+        if (mem.size() > count_at || n > 4096) [[unlikely]]
+            if (!room_for(n)) return 0;
+        if (!n) n = 1;
+        u8* q = alloc(stack, n);
+        if (!q) [[unlikely]] return limit("4 GiB of objects"), 0;
+        if (n <= 8) std::memset(q, 0, 8);
+        else std::memset(q, 0, n);
+        return add_block(q, n);
+    }
+    EvalArena stack{}, kept{};
+    static constexpr usize small_classes = 13;
+    u8* free_small[small_classes] = {};
+    Vec<Var*> lenders{};
+    Vec<u8> relocated_bytes{};
+    usize big_bytes = 0;
+    static usize small_class(usize n) { return usize(std::bit_width((n - 1) | 7)); }
+    static bool is_small(usize n) { return n <= usize{1} << (small_classes - 1); }
+    u8* kept_storage(usize n) {
+        if (!is_small(n)) {
+            u8* q = static_cast<u8*>(std::calloc(n, 1));
+            if (q) big_bytes += n;
+            return q;
+        }
+        usize c = small_class(n);
+        u8* q = free_small[c];
+        if (q) std::memcpy(&free_small[c], q, sizeof q);
+        else if (!(q = alloc(kept, usize{1} << c))) return nullptr;
+        return static_cast<u8*>(std::memset(q, 0, n));
+    }
+    void release_storage(Blk& B) {
+        if (is_small(B.size)) {
+            usize c = small_class(B.size);
+            std::memcpy(B.p, &free_small[c], sizeof B.p);
+            free_small[c] = B.p;
+        } else {
+            std::free(B.p);
+            big_bytes -= B.size;
+        }
+        B.p = nullptr;
+    }
     usize keep_floor = 0;
-    u32 new_lasting_block(usize n) {
-        u32 b = new_block(n);
+    u32 lasting_block(u8* q, usize n) {
+        u32 b = add_block(q, n);
         keep_floor = mem.size();
-        if (ok) mem[b].lasting = true;
+        mem[b].lasting = true;
         return b;
     }
+    u32 new_lasting_block(usize n) {
+        if (!room_for(n)) return 0;
+        if (!n) n = 1;
+        u8* q = kept_storage(n);
+        if (!q) return limit("4 GiB of objects"), 0;
+        return lasting_block(q, n);
+    }
+    usize heap_live = 0;
     u32 new_heap_block(usize n) {
         u32 b = new_lasting_block(n);
-        if (ok) mem[b].heap = true;
+        if (ok) mem[b].heap = true, ++heap_live;
         return b;
+    }
+    ConstEval(Parser* parser) : p(parser) {}
+    ConstEval(const ConstEval&) = delete;
+    ConstEval& operator=(const ConstEval&) = delete;
+    [[gnu::always_inline]] u8* alloc(EvalArena& a, usize n) {
+        if (usize(a.end - a.cur) < EvalArena::rounded(n)) [[unlikely]] return grow(a, n);
+        return a.alloc(n);
+    }
+    [[gnu::noinline]] u8* grow(EvalArena& a, usize n) {
+        if (!adopted) adopt();
+        return a.alloc(n);
+    }
+    void adopt() {
+        adopted = true;
+        auto* s = static_cast<Spare*>(p->ce_spare_);
+        if (!s) return;
+        p->ce_spare_ = nullptr;
+        spare = s;
+        if (stack.chunks.empty()) std::swap(stack, s->stack);
+        if (kept.chunks.empty()) std::swap(kept, s->kept);
+        auto take = [](auto& mine, auto& kept) {
+            if (mine.empty()) mine.swap(kept);
+        };
+        take(mem, s->mem), take(env, s->env), take(argstack, s->argstack);
+    }
+    ~ConstEval() {
+        if (memoized && (memo_drop || in_pattern)) p->ce_memo_floor_ = p->ce_hit_gen_ + 1;
+        if (big_bytes)
+            for (Blk& B : mem)
+                if (B.lasting && B.p && !B.borrowed && !is_small(B.size)) std::free(B.p);
+        if (!adopted) return;
+        if (p->ce_spare_) {
+            stack.release(), kept.release();
+            delete spare;
+            return;
+        }
+        if (!spare) spare = new Spare;
+        mem.clear(), env.clear(), argstack.clear();
+        if (mem.capacity() > spare_blocks) mem = Vec<Blk>();
+        stack.reset(), kept.reset();
+        mem.swap(spare->mem), env.swap(spare->env), argstack.swap(spare->argstack);
+        std::swap(stack, spare->stack), std::swap(kept, spare->kept);
+        p->ce_spare_ = spare;
     }
     bool free_block(i64 p) {
         if (!p) return true;
@@ -434,7 +600,8 @@ struct ConstEval {
         }
         mem[b].opaque = mem[b].dead = true;
         mem[b].ended = 2;
-        ++freed;
+        --heap_live;
+        release_storage(mem[b]);
         return true;
     }
     [[gnu::noinline]] bool delete_matches(i64 p, i64 kind) {
@@ -448,13 +615,11 @@ struct ConstEval {
     bool no_leak(SrcLoc loc) {
         if (!ok) return false;
         auto unfreed = [&](u64 b) { return b < mem.size() && mem[b].heap && mem[b].ended != 2; };
-        bool any = false;
-        for (usize b = 0; b < mem.size() && !any; ++b) any = unfreed(b);
-        if (!any) return true;
+        if (!heap_live) return true;
         Vec<u8> reached(mem.size(), 0);
         Vec<u32> work;
         for (usize b = 0; b < mem.size(); ++b)
-            if (!mem[b].heap && !mem[b].dead && !mem[b].opaque) work.push_back(u32(b));
+            if (!mem[b].heap && !mem[b].dead && !mem[b].opaque && !mem[b].borrowed) work.push_back(u32(b));
         while (!work.empty()) {
             u32 b = take_back(work);
             for (u32 at = 0; at + target_ptr_size <= mem[b].size; at += target_ptr_size) {
@@ -465,13 +630,21 @@ struct ConstEval {
         }
         for (usize b = 0; b < mem.size(); ++b)
             if (unfreed(b) && !reached[b]) {
+                memo_drop = true;
                 if (trace) stop(loc, cfmt("allocated storage (%u bytes) is not deallocated", mem[b].size));
                 return hard_fail();
             }
         return true;
     }
+    static bool declares(const Stmt* blk) {
+        if (!blk->ce_scope)
+            const_cast<Stmt*>(blk)->ce_scope = 1 + any_of(blk->clist(), [](const Stmt* c) {
+                return c->kind == StmtKind::Decl || (c->kind == StmtKind::Block && !c->is_default && declares(c));
+            });
+        return blk->ce_scope == 2;
+    }
     void end_scope(const Stmt* blk, bool decls = false) {
-        if (!decls && !blk->is_default) return;
+        if ((!decls && !blk->is_default) || !declares(blk)) return;
         for (const Stmt* c : blk->clist()) {
             if (c->kind == StmtKind::Block && !c->is_default) end_scope(c, true);
             if (c->kind != StmtKind::Decl) continue;
@@ -524,7 +697,7 @@ struct ConstEval {
             if (fits(off, n, B.size) && !B.opaque && !(write && B.frozen)
                 && ((write && !B.partial) || !B.check_init || B.written)) {
                 if (write) B.written = true;
-                return heap.data() + B.off + off;
+                return B.p + off;
             }
         }
         return at_slow(ptr, n, write);
@@ -538,7 +711,21 @@ struct ConstEval {
                 stop(here(), String(write ? "write to " : "read of ") + access_text(blk, i32(off), n));
             return hard_fail(), nullptr;
         }
-        if (write && blk < mem.size() && mem[blk].frozen) return fail(), nullptr;
+        if (write && blk < mem.size() && mem[blk].frozen) {
+            bool local = !mem[blk].lent_text && mem[blk].lent_copy;
+            if (!mem[blk].lent_copy || (local && depth > 0 && user_ub())) {
+                if ((mem[blk].named || local || (mem[blk].written && !mem[blk].referent)) && depth > 0 && user_ub()) {
+                    if (trace) {
+                        Var* v = block_var(blk);
+                        stop(here(), v ? "write to '" + source_name(v) + "', a constant" : String("write to a constant"));
+                    }
+                    return hard_fail(), nullptr;
+                }
+                return fail(), nullptr;
+            }
+            own_copy(blk);
+            if (!ok) return nullptr;
+        }
         if (blk == 0 - ptr_tag &&!(depth > 0 && cur_fn && cur_fn->constexpr_kind == 0)) {
             if (trace) stop(here(), "dereferencing a null pointer");
             return hard_fail(), nullptr;
@@ -558,6 +745,7 @@ struct ConstEval {
             }
             if (!B.mutable_global || (cur_fn ? cur_fn->constexpr_kind < 2 : !cxx || !block_var(blk) || block_var(blk)->ty->kind == TypeKind::Ref))
                 return fail(), nullptr;
+            p->ce_unread_ = true;
             if (trace) {
                 Var* v = block_var(blk);
                 String n = v ? source_name(v) : String("a global");
@@ -568,9 +756,9 @@ struct ConstEval {
             }
             return hard_fail(), nullptr;
         }
+        if (B.borrowed && B.check_init) return relocated(blk, off, n);
         if (B.partial) {
-            if (inited.size() < heap.size()) inited.resize(heap.size());
-            u8* bits = inited.data() + B.off;
+            u8* bits = B.p + EvalArena::rounded(B.size);
             if (write) {
                 for (usize i = off; i < off + n; ++i) B.filled += !bits[i], bits[i] = 1;
                 if (B.filled == B.size) B.partial = false, B.written = true;
@@ -582,7 +770,7 @@ struct ConstEval {
                 }
                 return hard_fail(), nullptr;
             }
-            return heap.data() + B.off + off;
+            return B.p + off;
         }
         if (write) B.written = true;
         else if (B.check_init && !B.written) {
@@ -597,7 +785,7 @@ struct ConstEval {
             }
             return hard_fail(), nullptr;
         }
-        return heap.data() + B.off + off;
+        return B.p + off;
     }
     static usize width(Type* t) { return t->kind == TypeKind::Ref ? target_ptr_size : t->size; }
     struct PtrHandles {
@@ -683,14 +871,20 @@ struct ConstEval {
     void store(i64 ptr, Type* t, i64 v) {
         usize n = width(t);
         if (!scalar_width(n) && !(n = long_double_width(t))) return (void)fail();
-        if (t->kind == TypeKind::Ptr || t->kind == TypeKind::Ref) note_escape(ptr, v);
+        if (n == target_ptr_size) note_holder(ptr, v);
         if (u8* q = at(ptr, n, true)) put(q, n, t, v);
     }
     usize frame_start = 0;
-    i64 escaped = -1;
-    void note_escape(i64 dst, i64 v) {
-        u64 vb = blk_of(v), db = blk_of(dst);
-        if (vb < mem.size() && vb >= frame_start && db < frame_start) escaped = std::max(escaped, i64(vb));
+    usize held_top = 0;
+    void note_holder(i64 dst, i64 v) {
+        u64 vb = blk_of(v);
+        if (vb >= mem.size()) return;
+        u64 db = blk_of(dst);
+        if (vb > db && (db < frame_start || mem[db].lasting)) hold(vb, u32(db) + 1);
+    }
+    void hold(u64 b, u32 holder) {
+        mem[b].holder = min(mem[b].holder, holder);
+        held_top = std::max<usize>(held_top, b + 1);
     }
     static void put(u8* q, usize n, Type* t, i64 v) {
         if constexpr (target_ptr_size == 4)
@@ -715,36 +909,126 @@ struct ConstEval {
             default: std::memcpy(q, &v, 8); break;
         }
     }
+    static usize pointer_step(usize n) { return n % target_ptr_size ? 1 : target_ptr_size; }
     void copy(i64 dst, i64 src, usize n) {
         if (!n) return;
         raw_read = true;
         u8* s = at(src, n, false);
         raw_read = false;
         if (!s) return;
+        Vec<u8> held;
+        if (s == relocated_bytes.data()) held.swap(relocated_bytes), s = held.data();
         u8* d = at(dst, n, true);
         if (!d) return;
-        if (blk_of(dst) < frame_start)
-            for (usize i = 0; i + target_ptr_size <= n; i += target_ptr_size) {
-                i64 w = get_ptr(s + i);
-                note_escape(dst, w);
-            }
+        if (u64 db = blk_of(dst); db < frame_start || mem[db].lasting)
+            for (usize i = 0, by = pointer_step(n); i + target_ptr_size <= n; i += by) note_holder(dst, get_ptr(s + i));
         std::memmove(d, s, n);
+    }
+    void put_text(i64 dst, const String& text, usize room) {
+        const usize n = min(text.size(), room);
+        if (u8* d = n ? at(dst, n, true) : nullptr) std::memcpy(d, text.data(), n);
     }
     void zero(i64 dst, usize n) {
         if (!n) return;
         if (u8* d = at(dst, n, true)) std::memset(d, 0, n);
     }
+    static constexpr usize borrow_bytes = 128;
+    static u8* borrowed_bytes(const void* q) { return static_cast<u8*>(const_cast<void*>(q)); }
+    u32 lend(u32 b, bool copy_on_write) {
+        mem[b].borrowed = mem[b].frozen = true;
+        mem[b].lent_copy = copy_on_write;
+        return b;
+    }
+    u64 string_hash(i64 idx, const String& s) {
+        if (s.size() < 1024) return std::hash<StringView>{}(StringView(s));
+        if (!adopted) adopt();
+        if (!spare) spare = new Spare;
+        auto [it, fresh] = spare->long_hash.try_emplace(idx, 0);
+        if (fresh) it->second = std::hash<StringView>{}(StringView(s));
+        return it->second;
+    }
+    static bool lazy_relocs(Var* v) {
+        Var::Rare& r = v->rare.own();
+        if (r.reloc_order && r.reloc_count == r.relocs.size()) return r.reloc_order == 1;
+        u8 order = 1;
+        for (usize i = 0; i < r.relocs.size(); ++i) {
+            const Var::Reloc& x = r.relocs[i];
+            if ((x.string_index < 0 && (!x.target || !x.target->global))
+                || (i && x.offset < r.relocs[i - 1].offset + target_ptr_size) || x.offset + target_ptr_size > v->ty->size)
+                order = 2;
+        }
+        r.reloc_count = u32(r.relocs.size());
+        r.reloc_order = order;
+        return order == 1;
+    }
+    i64 reloc_value(const Var::Reloc& r) {
+        aliased |= target && r.target == target;
+        return (r.string_index >= 0 ? str_addr(r.string_index) : var_addr(r.target)) + r.addend;
+    }
+    [[gnu::noinline]] u8* relocated(u64 b, u64 off, usize n) {
+        u8* src = mem[b].p + off;
+        const Vec<Var::Reloc>& rs = lenders[mem[b].filled]->crelocs();
+        auto it = std::ranges::upper_bound(rs, off, {}, [](const Var::Reloc& r) { return u64{r.offset} + target_ptr_size; });
+        if (it == rs.end() || it->offset >= off + n) return src;
+        Vec<u8> out(src, src + n);
+        for (; it != rs.end() && it->offset < off + n; ++it) {
+            i64 v = reloc_value(*it);
+            if (!ok) return nullptr;
+            u8 w[target_ptr_size];
+            put_ptr(w, v);
+            for (u64 k = 0; k < target_ptr_size; ++k)
+                if (u64 to = it->offset + k; to >= off && to < off + n) out[to - off] = w[k];
+        }
+        relocated_bytes = std::move(out);
+        return relocated_bytes.data();
+    }
+    [[gnu::noinline]] void own_copy(u64 b) {
+        usize n = mem[b].size;
+        const u8* src = mem[b].check_init ? relocated(b, 0, n) : mem[b].p;
+        if (!ok || !room_for(n)) return;
+        bool lasting = mem[b].lasting || b < frame_start;
+        u8* q = lasting ? kept_storage(n) : alloc(stack, n);
+        if (!q) return (void)limit("4 GiB of objects");
+        std::memcpy(q, src, n);
+        Blk& B = mem[b];
+        B.p = q;
+        B.borrowed = B.lent_copy = B.frozen = B.check_init = false;
+        B.filled = 0;
+        B.written = true;
+        if (lasting && !B.lasting) B.lasting = true, keep_floor = std::max<usize>(keep_floor, b + 1);
+    }
+    bool lendable(const Var* v) const { return v->ty->size >= borrow_bytes && v->ty->size <= eval_max_block_bytes; }
+    void lend_relocs(u32 b, Var* v) {
+        mem[b].filled = u32(lenders.size());
+        lenders.push_back(v);
+        mem[b].check_init = !v->crelocs().empty();
+        mem[b].written = v->crelocs().empty();
+    }
+    void refresh_lent() {
+        for (Blk& B : mem)
+            if (B.borrowed && !B.lent_text) B.p = borrowed_bytes(lenders[B.filled]->cdata().data());
+    }
+    void parse_body(Func* f) {
+        p->parse_lazy_for_eval(f);
+        if (!lenders.empty()) refresh_lent();
+    }
     i64 str_addr(i64 idx) {
         auto it = strs.find(idx);
         if (it != strs.end()) return ptr_of(it->second, 0);
         const String& s = (*p->prog_.strings)[idx];
-        u64 h = std::hash<StringView>{}(StringView(s));
+        u64 h = string_hash(idx, s);
         if (auto same = str_contents.find(h);
             same != str_contents.end() && (*p->prog_.strings)[same->second.first] == s)
             return strs[idx] = same->second.second, ptr_of(same->second.second, 0);
-        u32 b = new_lasting_block(s.size() + 1);
-        if (!ok) return 0;
-        std::memcpy(data(b), s.data(), s.size());
+        u32 b;
+        if (s.size() >= borrow_bytes && s.size() < eval_max_block_bytes) {
+            b = lend(lasting_block(borrowed_bytes(s.data()), s.size() + 1), true);
+            mem[b].lent_text = true;
+        } else {
+            b = new_lasting_block(s.size() + 1);
+            if (!ok) return 0;
+            std::memcpy(data(b), s.data(), s.size());
+        }
         mem[b].written = true;
         mem[b].named = true;
         strs[idx] = b;
@@ -752,9 +1036,9 @@ struct ConstEval {
         return ptr_of(b, 0);
     }
     bool relocate(Var* v, u32 b) {
-        for (const Var::Reloc& r : v->relocs) {
+        for (const Var::Reloc& r : v->crelocs()) {
             if (r.string_index < 0 && (!r.target || (r.target == v && !v->global))) return fail(), false;
-            i64 s = (r.string_index >= 0 ? str_addr(r.string_index) : var_addr(r.target)) + r.addend;
+            i64 s = reloc_value(r);
             if (!ok) return false;
             put_ptr(data(b) + r.offset, s);
         }
@@ -762,6 +1046,7 @@ struct ConstEval {
     }
     i64 var_addr(Var* v) {
         if (v->global) {
+            taint += v == target;
             Parser::CeHit& hit = p->ce_hits_[eval_hit_slot(v)];
             if (hit.v == v && hit.gen == hit_gen) return ptr_of(hit.b, 0);
             auto it = globals.find(v);
@@ -774,7 +1059,7 @@ struct ConstEval {
                 globals[v] = b;
                 return ptr_of(b, 0);
             }
-            if (!(v->is_const || v->const_init || v->const_agg || v->ty->kind == TypeKind::Ref) || v->data.size() < v->ty->size
+            if (!(v->is_const || v->const_init || v->const_agg || v->ty->kind == TypeKind::Ref) || v->cdata().size() < v->ty->size
                 || (!v->has_init && !v->const_agg)) {
                 u32 b = new_lasting_block(v->ty->size);
                 if (!ok) return 0;
@@ -785,9 +1070,17 @@ struct ConstEval {
                 globals[v] = b;
                 return ptr_of(b, 0);
             }
+            if (lendable(v) && lazy_relocs(v)) {
+                if (!room_for(0)) return 0;
+                u32 b = lend(lasting_block(borrowed_bytes(v->cdata().data()), v->ty->size), false);
+                lend_relocs(b, v);
+                mem[b].named = true;
+                globals[v] = b;
+                return ptr_of(b, 0);
+            }
             u32 b = new_lasting_block(v->ty->size);
             if (!ok) return 0;
-            if (v->ty->size) std::memcpy(data(b), v->data.data(), v->ty->size);
+            if (v->ty->size) std::memcpy(data(b), v->cdata().data(), v->ty->size);
             mem[b].written = true;
             mem[b].named = true;
             mem[b].frozen = true;
@@ -799,10 +1092,19 @@ struct ConstEval {
             if (u32* slot = env_find(v)) return ptr_of(*slot, 0);
         if (v->at_ptr) return load(var_addr(v->at_ptr), v->at_ptr->ty);
         if (Var* a = elided(v)) return a == v ? ret_slot() : var_addr(a);
+        if (v->const_agg && v->cdata().size() >= v->ty->size && lendable(v) && lazy_relocs(v)) {
+            if (!room_for(0)) return 0;
+            u32 b = lend(add_block(borrowed_bytes(v->cdata().data()), v->ty->size), true);
+            lend_relocs(b, v);
+            held_top = b + 1;
+            temps_seen += v->is_temp != 0;
+            env_set(v, b);
+            return ptr_of(b, 0);
+        }
         u32 b = new_block(width(v->ty));
         if (!ok) return 0;
-        if (v->const_agg && v->data.size() >= v->ty->size) {
-            if (v->ty->size) std::memcpy(data(b), v->data.data(), v->ty->size);
+        if (v->const_agg && v->cdata().size() >= v->ty->size) {
+            if (v->ty->size) std::memcpy(data(b), v->cdata().data(), v->ty->size);
             mem[b].written = true;
             if (!relocate(v, b)) return 0;
         } else if (v->const_init && v->ty->is_integer()) {
@@ -928,8 +1230,7 @@ struct ConstEval {
             if (a->kind == ExprKind::InitList) init_list(base + off, et, a);
             else if (a->kind == ExprKind::Str && et->kind == TypeKind::Array) {
                 const String& s = (*p->prog_.strings)[a->ival];
-                for (usize k = 0; k < s.size() && k < et->size; ++k)
-                    store(base + off + i64(k), Types::char_type, s[k]);
+                put_text(base + off, s, et->size);
             } else if (et->is_aggregate() && overlapped_empty(ty, off, et)) {
                 eval(a);
             } else if (et->is_aggregate()) copy(base + off, eval(a), et->size);
@@ -963,7 +1264,7 @@ struct ConstEval {
                         const Blk& B = mem[s->b];
                         usize n = width(e->ty);
                         if (scalar_width(n) && n <= B.size && !B.opaque && (!B.check_init || B.written))
-                            return get(heap.data() + B.off, n, e->ty);
+                            return get(B.p, n, e->ty);
                     }
                 break;
             case ExprKind::LogAnd: return truth(e->a) ? truth(e->b) : 0;
@@ -1081,7 +1382,7 @@ struct ConstEval {
                 Slot* r = nullptr;
                 if (Blk* B = ok ? local_block(e->a, width(e->a->ty), &r) : nullptr) {
                     B->written = true;
-                    put(heap.data() + B->off, width(e->a->ty), e->a->ty, v);
+                    put(B->p, width(e->a->ty), e->a->ty, v);
                     return v;
                 }
                 if (r) return r->val = norm(r->v->ty, v), v;
@@ -1103,7 +1404,7 @@ struct ConstEval {
                 }
                 usize n = width(e->ty);
                 if (Blk* B = e->ty == e->a->ty ? local_block(e->a, n) : nullptr; B && (!B->check_init || B->written)) {
-                    u8* q = heap.data() + B->off;
+                    u8* q = B->p;
                     i64 old = get(q, n, e->ty), nv = incremented(e, old);
                     if (ok) put(q, n, e->ty, nv);
                     return e->kind == ExprKind::PreInc ? nv : old;
@@ -1122,8 +1423,7 @@ struct ConstEval {
             case ExprKind::FRound: {
                 f64 x = dbl(eval(e->a));
                 int m = int(e->ival & 7);
-                return bits(m == 1 ? std::floor(x) : m == 2 ? std::ceil(x) : m == 3 ? std::trunc(x)
-                            : e->ival & 16 ? std::round(x) : std::nearbyint(x));
+                return bits(e->ival & 16 ? std::round(x) : m == 1 ? std::floor(x) : m == 2 ? std::ceil(x) : m == 3 ? std::trunc(x) : std::nearbyint(x));
             }
             case ExprKind::Ovf: {
                 i64 x = eval(e->a), y = eval(e->b);
@@ -1144,7 +1444,10 @@ struct ConstEval {
             }
             case ExprKind::Syscall:
                 if (asm_kind(e) == AsmOp::X87 && e->args().size() == 4) return x87(e);
-                if (asm_imm_kind(e->ival) == AsmOp::ConstantP) return 0;
+                if (asm_imm_kind(e->ival) == AsmOp::ConstantP) {
+                    if (open_bcp) fail();
+                    return 0;
+                }
                 if (asm_imm_kind(e->ival) == AsmOp::AsmStmt) {
                     if (trace) stop(e->loc, "inline assembly is not a constant expression");
                     return hard_fail(), 0;
@@ -1281,7 +1584,10 @@ struct ConstEval {
             return wrap(fp_to_int(d, e->ty->size, e->ty->is_unsigned()), e->ty);
         }
         if (e->ty->kind == TypeKind::Bool) return from->is_ptr() && weak_addr(v) ? weak_test() : v != 0;
+        if (e->bit_offset == Expr::reinterpreting && cur_fn && cur_fn->constexpr_kind >= 2 && user_ub()) [[unlikely]]
+            return undefined(e, "a reinterpret_cast is not a constant expression");
         if (from->is_ptr() != e->ty->is_ptr()) [[unlikely]] {
+            taint += v != 0;
             if (from->is_ptr() && from->base->kind == TypeKind::Func) v = fn_block(v);
             if (from->is_ptr() && blk_of(v) < mem.size() && mem[blk_of(v)].named && depth == 0) {
                 if (e->ty->size < target_ptr_size) return fail(), 0;
@@ -1328,7 +1634,7 @@ struct ConstEval {
                 const Blk& B = mem[s->b];
                 usize n = width(x->ty);
                 if (scalar_width(n) && n <= B.size && !B.opaque && (!B.check_init || B.written))
-                    return ++steps, cur = x, get(heap.data() + B.off, n, x->ty);
+                    return ++steps, cur = x, get(B.p, n, x->ty);
             }
         return eval(x);
     }
@@ -1469,6 +1775,7 @@ struct ConstEval {
         IntOp r = int_op(k == ExprKind::Div ? '/' : k == ExprKind::Rem ? '%' : k == ExprKind::Shl ? 'l' : 'r',
                          u ? i64(ua) : a, u && div ? i64(ub) : b, u, w, neg);
         if (!r.ub) return wrap(r.v, e->ty);
+        ++taint;
         if (div && !b) return div_zero(e), 0;
         if ((!user_ub() && (div || (cur_fn && cur_fn->runtime) || !(p->ice_ub_ |= p->ice_))) || !e->ty->is_integer())
             return k == ExprKind::Div && a == INT64_MIN ? (fail(), 0) : wrap(r.v, e->ty);
@@ -1512,29 +1819,133 @@ struct ConstEval {
         usize size() const { return n; }
         i64& operator[](usize k) const { return p[k]; }
     };
-    Vec<i64> argstack{};
-    bool native(Func* f, Args v, i64* out) {
-        StringView n = interner().name(f->name);
-        if (n.empty()) return false;
-        switch (n[0]) {
-            case '_': case 'm': case 'c': case 'f': case 'r': case 's': case 'i': break;
-            case 'o':
-                if (n.starts_with("operator new") || n.starts_with("operator delete")) break;
-                return f->ce_plain = !f->ty->variadic, false;
-            default: return f->ce_plain = !f->ty->variadic, false;
+    enum Nat : u8 {
+        NatUnknown, NatPlain, NatOther, NatTrap, NatMalloc, NatNew, NatCalloc, NatFree, NatFenv, NatDivlu, NatUsable, NatRealloc,
+        NatCopy, NatMemset, NatStrlen, NatMemchr, NatMemcmp, NatMismatch, NatMemeq, NatFindAny, NatRfindAny, NatFindSwar,
+        NatIsConst, NatFnptr, NatU128,
+        NatMk = NatU128, NatFrom, NatAdd, NatSub, NatMul, NatAnd, NatOr, NatXor, NatNot, NatNeg, NatShl, NatLshr, NatAshr,
+        NatUdiv, NatUrem, NatSdiv, NatSrem, NatUcmp, NatScmp, NatToF64, NatToF32, NatFromF64,
+    };
+    [[gnu::noinline]] static Nat native_kind(StringView n) {
+        if (n.empty() || StringView("_mcfrsio").find(n[0]) == StringView::npos) return NatPlain;
+        if (n.starts_with("__ftl_fnptr_call<")) return NatFnptr;
+        if (n.starts_with("__ftl_u128_")) {
+            //@names-reported
+            static constexpr const char* ops[] = {"mk", "from", "add", "sub", "mul", "and", "or", "xor", "not", "neg", "shl", "lshr",
+                "ashr", "udiv", "urem", "sdiv", "srem", "ucmp", "scmp", "to_f64", "to_f32", "from_f64"};
+            //@end
+            for (usize k = 0; k < std::size(ops); ++k)
+                if (n.substr(11) == ops[k]) return Nat(NatU128 + k);
+            return NatOther;
         }
-        if (n == "__builtin_trap" || n == "__builtin_unreachable") {
-            if (trace) stop(here(), "'" + String(n) + "()' is not a constant expression");
+        //@names-reported
+        static constexpr struct { const char* name; Nat kind; } names[] = {
+            {"__builtin_trap", NatTrap}, {"__builtin_unreachable", NatTrap}, {"malloc", NatMalloc}, {"__ftl_alloc", NatMalloc},
+            {"__ftl_alloc_exc", NatMalloc}, {"__ftl_alloc_raw", NatMalloc}, {"__ftl_malloc_slow", NatMalloc},
+            {"operator new", NatNew}, {"operator new[]", NatNew}, {"calloc", NatCalloc}, {"free", NatFree},
+            {"__ftl_free_later", NatFree}, {"operator delete", NatFree}, {"operator delete[]", NatFree}, {"fegetround", NatFenv},
+            {"fegetexcept", NatFenv}, {"feraiseexcept", NatFenv}, {"__ftl_divlu", NatDivlu}, {"__ftl_str_usable", NatUsable},
+            {"malloc_usable_size", NatUsable}, {"realloc", NatRealloc}, {"memcpy", NatCopy}, {"memmove", NatCopy},
+            {"memset", NatMemset}, {"strlen", NatStrlen}, {"memchr", NatMemchr}, {"__ftl_memchr_long", NatMemchr},
+            {"memcmp", NatMemcmp}, {"__ftl_mismatch32", NatMismatch}, {"__ftl_mismatch16", NatMismatch}, {"__ftl_memeq32", NatMemeq},
+            {"__ftl_find_any32", NatFindAny}, {"__ftl_rfind_any32", NatRfindAny}, {"__ftl_find_swar", NatFindSwar},
+            {"__builtin_is_constant_evaluated", NatIsConst}, {"is_constant_evaluated", NatIsConst}};
+        //@end
+        for (auto& [name, kind] : names)
+            if (n == name) return kind;
+        return StringView("_mcfrsi").find(n[0]) != StringView::npos ? NatOther : NatPlain;
+    }
+    Nat native_id(Func* f) {
+        if (f->ce_plain) return NatPlain;
+        if (u8 k = f->rare.get().ce_native) return Nat(k);
+        Nat k = native_kind(interner().name(f->name));
+        if (k != NatPlain) f->rare.own().ce_native = k;
+        else f->ce_plain = !f->ty->variadic;
+        return k;
+    }
+    const u8* peek(i64 ptr, usize n) {
+        u64 blk = blk_of(ptr), off = u32(ptr);
+        if (blk >= mem.size()) return nullptr;
+        const Blk& B = mem[blk];
+        return fits(off, n, B.size) && !B.opaque && !B.partial && (!B.check_init || (B.written && !B.borrowed)) ? data(blk) + off : nullptr;
+    }
+    const u8* peek_rest(i64 ptr, usize& n) {
+        u64 blk = blk_of(ptr), off = u32(ptr);
+        n = blk < mem.size() && off < mem[blk].size ? mem[blk].size - off : 0;
+        return n ? peek(ptr, n) : nullptr;
+    }
+    bool native_u128(Nat k, Args v, i64* out) {
+        bool slot = k < NatUcmp;
+        if (k == NatFromF64 || v.size() != (k == NatNot || k == NatNeg ? 1 : 2) + usize(slot)) return false;
+        auto value = [&](i64 p, u128* x) {
+            const u8* q = peek(p, 16);
+            if (!q) return false;
+            u64 w[2];
+            std::memcpy(w, q, 16);
+            return *x = u128(w[1]) << 64 | w[0], true;
+        };
+        i64 pa = v[slot], pb = v[v.size() - 1];
+        u128 a = 0, b = 0, r = 0;
+        if (k > NatFrom && !value(pa, &a)) return false;
+        if (((k >= NatAdd && k <= NatXor) || (k >= NatUdiv && k <= NatScmp)) && !value(pb, &b)) return false;
+        if (k >= NatUdiv && k <= NatSrem && !b) return false;
+        auto neg = [](u128 x) { return i64(u64(x >> 64)) < 0; };
+        auto mag = [&](u128 x) { return neg(x) ? 0 - x : x; };
+        int sh = int(pb) & 127;
+        switch (k) {
+            case NatMk: r = u128(u64(pb)) << 64 | u64(pa); break;
+            case NatFrom: r = u128(i32(pb) != 0 && pa < 0 ? ~u64{0} : 0) << 64 | u64(pa); break;
+            case NatAdd: r = a + b; break;
+            case NatSub: r = a - b; break;
+            case NatMul: r = a * b; break;
+            case NatAnd: r = a & b; break;
+            case NatOr: r = a | b; break;
+            case NatXor: r = a ^ b; break;
+            case NatNot: r = ~a; break;
+            case NatNeg: r = 0 - a; break;
+            case NatShl: r = a << sh; break;
+            case NatLshr: r = a >> sh; break;
+            case NatAshr: r = sh && neg(a) ? ~(~a >> sh) : a >> sh; break;
+            case NatUdiv: r = a / b; break;
+            case NatUrem: r = a % b; break;
+            case NatSdiv: r = neg(a) != neg(b) ? 0 - mag(a) / mag(b) : mag(a) / mag(b); break;
+            case NatSrem: r = neg(a) ? 0 - mag(a) % mag(b) : mag(a) % mag(b); break;
+            case NatUcmp: return *out = a < b ? -1 : a > b, true;
+            case NatScmp: return *out = neg(a) != neg(b) ? (neg(a) ? -1 : 1) : a < b ? -1 : a > b, true;
+            default: {
+                bool minus = i32(pb) != 0 && neg(a);
+                if (minus) a = 0 - a;
+                u64 hi = u64(a >> 64), top = u64(a);
+                int s = 0;
+                if (hi) s = 64 - __builtin_clzll(hi), top = u64(a >> s) | ((a & ((u128(1) << s) - 1)) != 0);
+                if (top >> 63) top = top >> 1 | (top & 1), ++s;
+                i64 t = minus ? -i64(top) : i64(top);
+                *out = k == NatToF64 ? bits(std::ldexp(f64(t), s)) : bits(f32_as_f64(std::ldexp(f32(t), s)));
+                return true;
+            }
+        }
+        u8* q = at(v[0], 16, true);
+        if (!q) return false;
+        u64 w[2] = {u64(r), u64(r >> 64)};
+        std::memcpy(q, w, 16);
+        note_holder(v[0], i64(w[0])), note_holder(v[0], i64(w[1]));
+        return *out = v[0], true;
+    }
+    bool native(Func* f, Args v, i64* out) {
+        Nat k = native_id(f);
+        if (k == NatPlain) return f->ce_plain = !f->ty->variadic, false;
+        if (k >= NatU128) return native_u128(k, v, out);
+        if (k == NatTrap) {
+            if (trace) stop(here(), "'" + String(interner().name(f->name)) + "()' is not a constant expression");
             return hard_fail();
         }
-        if (n == "malloc" || n == "__ftl_alloc" || n == "__ftl_alloc_exc" || n == "__ftl_alloc_raw"
-            || n == "__ftl_malloc_slow" || n == "operator new" || n == "operator new[]") {
-            if (v.size() != 1 && !(v.size() == 2 && n.starts_with("operator new"))) return fail();
+        if (k == NatMalloc || k == NatNew) {
+            if (v.size() != 1 && !(v.size() == 2 && k == NatNew)) return fail();
             if (v[0] < 0) return limit("an allocation of a negative size");
             *out = ptr_of(new_heap_block(usize(v[0])), 0);
             return true;
         }
-        if (n == "calloc") {
+        if (k == NatCalloc) {
             i64 size = 0;
             if (v.size() != 2 || v[0] < 0 || v[1] < 0 || __builtin_mul_overflow(v[0], v[1], &size)) return fail();
             *out = ptr_of(new_heap_block(usize(size)), 0);
@@ -1560,14 +1971,12 @@ struct ConstEval {
             store(v[0] + cap_off, Types::long_type, c);
             return ok;
         }
-        if (n == "free" || n == "__ftl_free_later" || n == "operator delete" || n == "operator delete[]") {
+        if (k == NatFree) {
             *out = 0;
             return v.size() == 0 || free_block(v[0]);
         }
-        //@names-reported (called by the software floating types' functions only)
-        if (n == "fegetround" || n == "fegetexcept" || n == "feraiseexcept") return *out = 0, true;
-        //@end
-        if (n == "__ftl_divlu" && v.size() == 4) {
+        if (k == NatFenv) return *out = 0, true;
+        if (k == NatDivlu && v.size() == 4) {
             u64 hi = u64(v[0]), d = u64(v[2]);
             if (!d || hi >= d) return fail();
             unsigned __int128 num = u128(hi) << 64 | u64(v[1]);
@@ -1575,13 +1984,13 @@ struct ConstEval {
             *out = i64(u64(num / d));
             return ok;
         }
-        if ((n == "__ftl_str_usable" || n == "malloc_usable_size") && v.size() == 1) {
+        if (k == NatUsable && v.size() == 1) {
             u64 b = blk_of(v[0]);
             if (b >= mem.size() || u32(v[0]) > mem[b].size) return fail();
             *out = mem[b].size - u32(v[0]);
             return true;
         }
-        if (n == "realloc") {
+        if (k == NatRealloc) {
             if (v.size() != 2) return fail();
             u32 b = new_heap_block(usize(v[1]));
             if (!ok) return false;
@@ -1595,12 +2004,12 @@ struct ConstEval {
             *out = ptr_of(b, 0);
             return true;
         }
-        if ((n == "memcpy" || n == "memmove") && v.size() == 3) {
+        if (k == NatCopy && v.size() == 3) {
             copy(v[0], v[1], usize(v[2]));
             *out = v[0];
             return true;
         }
-        if (n == "memset" && v.size() == 3) {
+        if (k == NatMemset && v.size() == 3) {
             if (v[2]) {
                 u8* d = at(v[0], usize(v[2]), true);
                 if (d) std::memset(d, int(v[1]), usize(v[2]));
@@ -1613,7 +2022,13 @@ struct ConstEval {
             return c ? *c : -1;
         };
         auto first_diff = [&](i64 x, i64 y, i64 len, i64& k) {
-            for (k = 0; k < len; ++k) {
+            k = 0;
+            if (const u8 *p = len > 0 ? peek(x, usize(len)) : nullptr, *q = p ? peek(y, usize(len)) : nullptr; q) {
+                if (!std::memcmp(p, q, usize(len))) return k = len, true;
+                while (p[k] == q[k]) ++k;
+                return true;
+            }
+            for (; k < len; ++k) {
                 int a = byte(x + k), b = a < 0 ? -1 : byte(y + k);
                 if (b < 0) return false;
                 if (a != b) break;
@@ -1628,35 +2043,43 @@ struct ConstEval {
             }
             return hit = false, true;
         };
-        if (n == "strlen" && v.size() == 1) {
-            i64 k = 0;
-            for (int c; (c = byte(v[0] + k)); ++k)
+        if (k == NatStrlen && v.size() == 1) {
+            usize rest;
+            const u8* s = peek_rest(v[0], rest);
+            if (const void* z = s ? std::memchr(s, 0, rest) : nullptr) return *out = static_cast<const u8*>(z) - s, true;
+            i64 i = 0;
+            for (int c; (c = byte(v[0] + i)); ++i)
                 if (c < 0) return false;
-            *out = k;
+            *out = i;
             return true;
         }
-        if ((n == "memchr" || n == "__ftl_memchr_long") && v.size() == 3) {
+        if (k == NatMemchr && v.size() == 3) {
             *out = 0;
-            for (i64 k = 0; k < v[2]; ++k) {
-                int c = byte(v[0] + k);
+            usize rest;
+            const u8* s = v[2] > 0 ? peek_rest(v[0], rest) : nullptr;
+            const void* hit = s ? std::memchr(s, u8(v[1]), min<usize>(rest, usize(v[2]))) : nullptr;
+            if (hit) return *out = v[0] + (static_cast<const u8*>(hit) - s), true;
+            if (s && usize(v[2]) <= rest) return true;
+            for (i64 i = 0; i < v[2]; ++i) {
+                int c = byte(v[0] + i);
                 if (c < 0) return false;
-                if (c == u8(v[1])) return *out = v[0] + k, true;
+                if (c == u8(v[1])) return *out = v[0] + i, true;
             }
             return true;
         }
-        if (n == "memcmp" && v.size() == 3) {
-            i64 k;
-            if (!first_diff(v[0], v[1], v[2], k)) return false;
-            *out = k < v[2] ? byte(v[0] + k) - byte(v[1] + k) : 0;
+        if (k == NatMemcmp && v.size() == 3) {
+            i64 i;
+            if (!first_diff(v[0], v[1], v[2], i)) return false;
+            *out = i < v[2] ? byte(v[0] + i) - byte(v[1] + i) : 0;
             return true;
         }
-        if ((n == "__ftl_mismatch32" || n == "__ftl_mismatch16" || n == "__ftl_memeq32") && v.size() == 3) {
-            i64 k;
-            if (!first_diff(v[0], v[1], v[2], k)) return false;
-            *out = n == "__ftl_memeq32" ? k == v[2] : k;
+        if ((k == NatMismatch || k == NatMemeq) && v.size() == 3) {
+            i64 i;
+            if (!first_diff(v[0], v[1], v[2], i)) return false;
+            *out = k == NatMemeq ? i == v[2] : i;
             return true;
         }
-        if ((n == "__ftl_find_any32" && v.size() == 5) || (n == "__ftl_rfind_any32" && v.size() == 4)) {
+        if ((k == NatFindAny && v.size() == 5) || (k == NatRfindAny && v.size() == 4)) {
             bool forward = v.size() == 5;
             for (i64 i = v[1]; forward ? i < v[2] : i >= 0; i += forward ? 1 : -1) {
                 int c = byte(v[0] + i);
@@ -1667,11 +2090,11 @@ struct ConstEval {
             }
             return *out = -1, true;
         }
-        if (n == "__ftl_find_swar" && v.size() == 5) {
+        if (k == NatFindSwar && v.size() == 5) {
             for (i64 i = v[3]; i <= v[4]; ++i) {
-                i64 k;
-                if (!first_diff(v[0] + i, v[1], v[2], k)) return false;
-                if (k == v[2]) return *out = i, true;
+                i64 same;
+                if (!first_diff(v[0] + i, v[1], v[2], same)) return false;
+                if (same == v[2]) return *out = i, true;
                 if (++steps > max_steps) return step_limit();
             }
             return *out = -1, true;
@@ -1687,6 +2110,7 @@ struct ConstEval {
             return hard_fail();
         }
         if constexpr (target_has_neon_ops) {  // the fcvt of __ftl_f16_to_f32 and __ftl_f16_from_f64
+            StringView n = k == NatOther ? interner().name(f->name) : StringView();
             if (n == "__builtin_ftl_nf" && v.size() == 2) {
                 const u8* c = at(v[1], 2, false);
                 if (!c) return false;
@@ -1703,7 +2127,7 @@ struct ConstEval {
                 return *out = 0, true;
             }
         }
-        if (n == "__builtin_is_constant_evaluated" || n == "is_constant_evaluated") {
+        if (k == NatIsConst) {
             *out = 1;
             return true;
         }
@@ -1712,8 +2136,13 @@ struct ConstEval {
     u32 decl_block(Var* v) {
         if (u32* slot = env_find(v); slot && mem[*slot].size == std::max<usize>(width(v->ty), 1)) {
             u32 b = *slot;
-            mem[b] = Blk{mem[b].off, mem[b].size};
-            std::memset(data(b), 0, mem[b].size);
+            Blk& B = mem[b];
+            u8* q = B.borrowed ? alloc(stack, B.size) : B.p;
+            if (!q) return limit("4 GiB of objects"), 0;
+            Blk fresh;
+            fresh.p = q, fresh.size = B.size, fresh.holder = B.holder, fresh.bits = B.bits && !B.borrowed;
+            B = fresh;
+            std::memset(q, 0, B.size);
             return b;
         }
         u32 b = new_block(width(v->ty));
@@ -1730,6 +2159,7 @@ struct ConstEval {
         }
         if (kind == 2) {
             mem[b].written = true;
+            target = v;
             if (v->global) globals[v] = b;
             else env_set(v, b);
         }
@@ -1750,6 +2180,18 @@ struct ConstEval {
         return std::ranges::all_of(t->sd->fields, [](const Field& f) { return valueless(f.ty); })
             && std::ranges::all_of(t->sd->bases, [](const auto& x) { return valueless(x.ty); });
     }
+    void init_bits(Blk& B) {
+        usize n = EvalArena::rounded(B.size);
+        if (!B.bits) {
+            if (stack.cur == B.p + n) stack.cur = B.p;
+            u8* q = alloc(stack, 2 * n);
+            if (!q) return (void)limit("4 GiB of objects");
+            if (q != B.p) std::memset(q, 0, B.size);
+            B.p = q;
+            B.bits = true;
+        }
+        std::memset(B.p + n, 0, B.size);
+    }
     void uninit_check(u32 b, Stmt* s) {
         Type* t = s->var->ty;
         if (!s->clist().empty()) return;
@@ -1757,8 +2199,7 @@ struct ConstEval {
         else if ((!s->expr || s->expr->kind == ExprKind::Int) && t->is_aggregate() && user_ub() && mem[b].size
                  && program_data(t)) {
             mem[b].check_init = mem[b].partial = true;
-            if (inited.size() < heap.size()) inited.resize(heap.size());
-            std::memset(inited.data() + mem[b].off, 0, mem[b].size);
+            init_bits(mem[b]);
         }
     }
     bool ptr_to_int(const Expr* e) const {
@@ -1804,9 +2245,80 @@ struct ConstEval {
                                                     e->ival > 0 ? "increment" : "decrement",
                                                     static_cast<long long>(old), Types::str(e->ty).c_str()));
     }
+    u32 taint = 0;
+    int deepest = 0;
+    bool memoized = false, memo_drop = false, aliased = false;
+    bool adopted = false;
+    const Var* target = nullptr;
+    const bool in_pattern = p->in_pattern_;
+    u8 mode() const {
+        return u8(p->ce_wrap_ | p->ce_strict_ << 1 | p->rt_folding_ << 2 | p->c_constexpr_init_ << 3 | u8(cxx) << 4);
+    }
+    static bool memo_type(const Type* t) { return t->is_arith() && scalar_width(t->size); }
+    [[gnu::noinline]] static bool memo_kind(Func* f) {
+        bool yes = !f->va && !f->ty->variadic && f->params.size() <= memo_max_args && memo_type(f->ty->base)
+            && std::ranges::all_of(f->params, [](const Var* v) { return memo_type(v->ty); });
+        if (yes) f->ce_memo_yes = true;
+        else f->ce_memo_no = true;
+        return yes;
+    }
+    bool memoizable(Func* f) const {
+        if (steps < memo_min_steps) [[likely]] return false;
+        if (!f->ce_memo_yes && (f->ce_memo_no || !memo_kind(f))) return false;
+        if (u32& skip = f->rare.own().ce_skip) [[likely]] return --skip, false;
+        return !no_reads && !addr_ints && !identity && !aliased;
+    }
+    u64 memo_mark() const { return u64(heap_live) << 32 | taint; }
+    static usize memo_hash(const Func* f, const i64* v, usize n) {
+        u64 h = reinterpret_cast<uptr>(f) >> 4;
+        for (usize i = 0; i < n; ++i) h = (h ^ u64(v[i])) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+        return usize(h);
+    }
+    bool memo_find(Func* f, const i64* v, usize n, i64* out) {
+        Vec<Parser::CeMemo>& memo = p->ce_memo_;
+        if (!memo.empty()) {
+            const Parser::CeMemo& m = memo[memo_hash(f, v, n) & (memo.size() - 1)];
+            if (m.f == f && m.gen >= p->ce_memo_floor_ && (m.mode | u8(p->ce_wrap_)) == mode() && depth + int(m.depth) <= eval_max_call_depth
+                && std::equal(v, v + n, m.args)) {
+                Func::Rare& r = f->rare.own();
+                r.ce_credit = min(r.ce_credit + 16, 1024);
+                deepest = std::max(deepest, depth + int(m.depth));
+                return ++steps, *out = m.value, true;
+            }
+        }
+        if (Func::Rare& r = f->rare.own(); --r.ce_credit < -1024) r.ce_credit = 0, r.ce_skip = 1u << (16 + min<int>(r.ce_backoff++, 12));
+        return false;
+    }
+    void memo_store(Func* f, const i64* v, usize n, i64 value, int used) {
+        Vec<Parser::CeMemo>& memo = p->ce_memo_;
+        if (memo.empty()) memo.resize(memo_min_slots);
+        else if (p->ce_memo_lost_ > memo.size() && memo.size() < memo_max_slots) {
+            Vec<Parser::CeMemo> old = std::move(memo);
+            memo = {};
+            memo.resize(4 * old.size());
+            for (const Parser::CeMemo& m : old)
+                if (m.f && m.gen >= p->ce_memo_floor_) memo[memo_hash(m.f, m.args, m.f->params.size()) & (memo.size() - 1)] = m;
+            p->ce_memo_lost_ = 0;
+        }
+        Parser::CeMemo& m = memo[memo_hash(f, v, n) & (memo.size() - 1)];
+        p->ce_memo_lost_ += m.f && m.gen >= p->ce_memo_floor_;
+        m = {f, {}, value, hit_gen, u16(used), mode()};
+        std::copy_n(v, n, m.args);
+        memoized = true;
+    }
     Func* constexpr_impl(Func* impl) {
         if (impl->constexpr_kind != 1) return impl;
         if (trace) stop(cur ? cur->loc : SrcLoc{}, "call to non-constexpr function '" + Types::signature(impl) + "'");
+        return hard_fail(), nullptr;
+    }
+    struct VCall {
+        Func *f = nullptr, *impl = nullptr;
+        i64 cid = 0, delta = 0;
+    };
+    Vec<VCall> vcalls{};
+    [[gnu::noinline]] Func* pure_call(Func* f) {
+        if (!user_ub()) return nullptr;
+        if (trace) stop(here(), "call to pure virtual function '" + Types::signature(f) + "'");
         return hard_fail(), nullptr;
     }
     Func* devirtualize(Func* f, Args vals) {
@@ -1815,6 +2327,9 @@ struct ConstEval {
         i64& self = vals[f->hidden - 1];
         i64 cid = load(self + base->sd->cid_offset, Types::int_type);
         if (!ok) return nullptr;
+        if (vcalls.empty()) vcalls.resize(eval_hit_slots);
+        VCall& hit = vcalls[eval_hit_slot(f) ^ (usize(cid) & (eval_hit_slots - 1))];
+        if (hit.f == f && hit.cid == cid) return self += hit.delta, hit.impl;
         bool known = cid >= 1 && u64(cid) <= p->poly_classes_.size();
         if (cid < -1 || (known && p->poly_classes_[cid - 1]->sd->poly_repeat)) [[unlikely]] {
             Type* c = known ? p->poly_classes_[cid - 1] : nullptr;
@@ -1827,7 +2342,7 @@ struct ConstEval {
                 if (id == cid) {
                     u32 io = 0;
                     Func* impl = p->subobject_overrider(c, at, f, &io);
-                    if (!impl || impl->is_pure) return nullptr;
+                    if (!impl || impl->is_pure) return impl ? pure_call(impl) : nullptr;
                     self += i64(io) - i64(at);
                     return constexpr_impl(impl);
                 }
@@ -1837,47 +2352,54 @@ struct ConstEval {
         Type* c = p->poly_classes_[cid - 1];
         if (c->sd->class_id != cid || (c->sd != base->sd && !p->is_base_of(base, c, nullptr))) return nullptr;
         Func* impl = p->final_overrider(c, f);
-        if (!impl || impl->is_pure) return nullptr;
+        if (!impl || impl->is_pure) return impl ? pure_call(impl) : nullptr;
         u32 off_f = 0, off_i = 0;
         if (c->sd != base->sd) p->is_base_of(base, c, &off_f);
         if (c->sd != impl->cls->sd) p->is_base_of(impl->cls, c, &off_i);
-        self += i64(off_i) - i64(off_f);
-        return constexpr_impl(impl);
+        i64 delta = i64(off_i) - i64(off_f);
+        self += delta;
+        if ((impl = constexpr_impl(impl))) hit = {f, impl, cid, delta};
+        return impl;
     }
     void reclaim(usize start, Type* rt, i64 result) {
-        if (mem.size() <= start) return;
+        usize size = mem.size();
+        if (size <= start) return;
         auto inside = [&](i64 p) {
             u64 blk = blk_of(p);
-            return blk >= start && blk < mem.size();
+            return blk >= start && blk < size;
         };
         if (rt->is_aggregate()) {
             u64 blk = blk_of(result), off = u32(result);
-            if (blk >= mem.size() || inside(result)) return;
-            const u8* bytes = data(blk);
-            for (u64 at = off; at + target_ptr_size <= min<u64>(mem[blk].size, off + rt->size); at += target_ptr_size) {
-                i64 word = get_ptr(bytes + at);
-                if (inside(word)) {
-                    escaped = std::max(escaped, i64(start));
-                    break;
-                }
-            }
+            if (blk >= size || inside(result)) return;
+            if (!mem[blk].borrowed)
+                for (u64 at = off, by = pointer_step(rt->size); at + target_ptr_size <= min<u64>(mem[blk].size, off + rt->size); at += by)
+                    if (i64 word = get_ptr(data(blk) + at); inside(word)) hold(blk_of(word), u32(blk) + 1);
         } else if (rt->kind != TypeKind::Void && !rt->is_arith() && inside(result)) {
-            escaped = std::max(escaped, i64(start));
+            hold(blk_of(result), 0);
         }
-        if (keep_floor > start) {
-            for (usize b = start; b < mem.size(); ++b)
-                if (!mem[b].lasting && !mem[b].dead) mem[b].opaque = mem[b].dead = true, mem[b].ended = 0;
-            if (escaped >= i64(start)) escaped = i64(start) - 1;
-            return;
-        }
-        if (escaped >= i64(start)) [[unlikely]] {
-            for (usize b = start; b < mem.size(); ++b)
-                if (mem[b].ended != 2) mem[b].opaque = mem[b].dead = true, mem[b].ended = 0;
-            escaped = i64(start) - 1;
-            return;
-        }
-        top = mem[start].off;
+        if (keep_floor > start || held_top > start) [[unlikely]] return reclaim_some(start);
+        stack.rewind(mem[start].p);
         mem.resize(start);
+    }
+    [[gnu::noinline]] void reclaim_some(usize start) {
+        usize size = mem.size(), cut = size;
+        u32 holder = ~0u;
+        for (usize b = size; b-- > start && !(mem[b].lasting && mem[b].ended != 2);) {
+            holder = min(holder, mem[b].holder);
+            if (holder > b) cut = b;
+        }
+        bool lasting = keep_floor > start;
+        u8* low = nullptr;
+        for (usize b = start; b < size; ++b) {
+            Blk& B = mem[b];
+            if (B.lasting) continue;
+            if (!low && !B.borrowed) low = B.p;
+            if (b < cut && !(lasting && B.dead)) B.opaque = B.dead = true, B.ended = 0;
+        }
+        if (low) stack.rewind(low);
+        mem.resize(cut);
+        keep_floor = min(keep_floor, cut);
+        held_top = min(held_top, cut);
     }
 
     static bool replaced_alloc(const Func* f) {
@@ -1890,6 +2412,7 @@ struct ConstEval {
         if (depth >= eval_max_call_depth)
             return limit("calls nested 512 deep (the limit is fixed: -fconstexpr-depth= has no effect)"), 0;
         if (stack_low()) return limit("the compiler's stack"), 0;
+        deepest = std::max(deepest, depth + 1);
         bool replaced = replaced_alloc(f);
         if (f->constexpr_kind == 1 && !replaced && (!f->is_ctor || p->ce_strict_)) {
             if (trace) stop(callee_loc(e, f), "call to non-constexpr function '" + Types::signature(f) + "'");
@@ -1901,13 +2424,13 @@ struct ConstEval {
             bool va_tail = f->va && i + 1 == na && ok, sv_hard = hard;
             long sv_steps = steps;
             i64 v = eval(args[i]);
-            if (va_tail && !ok) ok = true, hard = sv_hard, steps = sv_steps, v = 0;
+            if (va_tail && !ok) ++taint, ok = true, hard = sv_hard, steps = sv_steps, v = 0;
             argstack.push_back(v);
         }
         i64 r = 0;
         if (e->lv_comma && ok && user_ub() && argstack.size() >= base + 2) [[unlikely]]
             if (!s128_fits(e, f, argstack[argstack.size() - 2], argstack.back())) return argstack.resize(base), 0;
-        if (f64 d; ok && na >= 2 && f->runtime && user_ub() && interner().name(f->name) == "__ftl_u128_from_f64"
+        if (f64 d; ok && na >= 2 && f->runtime && native_id(f) == NatFromF64 && user_ub()
             && !fp_fits_int(d = dbl(argstack[base + na - 2]), 128, !argstack.back())) [[unlikely]]
             return argstack.resize(base), undefined(e, cfmt("%g is out of the range of a 128-bit integer", d));
         if (e->ival) [[unlikely]]
@@ -1931,27 +2454,35 @@ struct ConstEval {
         return r;
     }
     [[gnu::noinline]] bool s128_fits(Expr* e, Func* f, i64 pa, i64 pb) {
+        Nat k = native_id(f);
+        if (k >= NatShl && k <= NatAshr) {
+            if (u32(pb) < 128) return true;
+            return undefined(e, i32(pb) < 0 ? cfmt("shift count %d is negative", i32(pb))
+                                            : cfmt("shift count %d is not less than the width 128", i32(pb))), false;
+        }
         auto val = [&](i64 q) {
             u64 lo = u64(load(q, Types::ulong_type)), hi = u64(load(q + 8, Types::ulong_type));
             return static_cast<__int128>(u128(hi) << 64 | lo);
         };
+        const __int128 least = static_cast<__int128>(u128(1) << 127);
+        if (k == NatNeg) {
+            if (val(pb) != least || !ok) return ok;
+            return undefined(e, "signed overflow: __int128 negation does not fit"), false;
+        }
         __int128 a = val(pa), b = val(pb), r;
         if (!ok) return false;
-        StringView n = interner().name(f->name);
-        bool div = n.ends_with("_sdiv") || n.ends_with("_srem");
-        bool o = div ? b == -1 && a == static_cast<__int128>(u128(1) << 127)
-            : n.ends_with("_add") ? __builtin_add_overflow(a, b, &r)
-            : n.ends_with("_sub") ? __builtin_sub_overflow(a, b, &r)
-                                  : __builtin_mul_overflow(a, b, &r);
+        bool div = k == NatSdiv || k == NatSrem;
+        bool o = div ? b == -1 && a == least
+            : k == NatAdd ? __builtin_add_overflow(a, b, &r)
+            : k == NatSub ? __builtin_sub_overflow(a, b, &r)
+                          : __builtin_mul_overflow(a, b, &r);
         if (!o) return true;
-        const char* what = div ? "division" : n.ends_with("_add") ? "addition"
-            : n.ends_with("_sub") ? "subtraction" : "multiplication";
-        if (trace) stop(e->loc, cfmt("signed overflow: __int128 %s does not fit", what));
-        return hard_fail();
+        const char* what = div ? "division" : k == NatAdd ? "addition" : k == NatSub ? "subtraction" : "multiplication";
+        return undefined(e, cfmt("signed overflow: __int128 %s does not fit", what)), false;
     }
     [[gnu::noinline]] Func* fnptr_target(Func* d, usize base) {
         usize at = base + d->fp_id;
-        if (at >= argstack.size() || !interner().name(d->name).starts_with("__ftl_fnptr_call<")) return nullptr;
+        if (at >= argstack.size() || native_id(d) != NatFnptr) return nullptr;
         i64 id = argstack[at];
         if (u64 b = blk_of(id); b < mem.size())
             for (auto& [fid, fb] : fn_blocks)
@@ -1959,6 +2490,10 @@ struct ConstEval {
                     id = fid;
                     break;
                 }
+        if (!id && user_ub()) {
+            if (trace) stop(here(), "call through a null function pointer");
+            return hard_fail(), nullptr;
+        }
         Func* t = p->func_of_id(id);
         if (!t || t->dispatcher) return nullptr;
         argstack.erase(argstack.begin() + at);
@@ -1976,9 +2511,9 @@ struct ConstEval {
         i64 nv;
         if ((f->runtime || !f->body) && !f->ce_plain && native(f, vals(), &nv)) return nv;
         if (!ok) return 0;
-        if (!f->body && f->dispatch_of && !(f = devirtualize(f->dispatch_of, vals()))) return fail(), 0;
+        if (!f->body && f->dispatch_of() && !(f = devirtualize(f->dispatch_of(), vals()))) return fail(), 0;
         if (!f->body && f->constexpr_kind == 1 && !p->defining_.empty()) return fail(), 0;
-        if (!f->body) p->parse_lazy_for_eval(f);
+        if (!f->body) parse_body(f);
         usize nargs = argstack.size() - base;
         if (!f->body && !f->runtime && f->constexpr_kind >= 2) [[unlikely]] {
             if (trace) stop(here(), "'" + Types::signature(f) + "' used before its definition");
@@ -1986,6 +2521,10 @@ struct ConstEval {
         }
         if (!f->body || f->params.size() != nargs) return fail(), 0;
         if (f->body_errors) [[unlikely]] return fail(), 0;
+        bool memo = memoizable(f);
+        if (memo && memo_find(f, argstack.data() + base, nargs, &nv)) return nv;
+        const u64 taint0 = memo_mark();
+        int deepest0 = exchange(deepest, depth);
         usize saved_base = env_base, frame = env.size(), start = mem.size(), saved_start = frame_start;
         env_base = frame;
         frame_start = start;
@@ -2019,6 +2558,8 @@ struct ConstEval {
         i64 r = ret;
         env.resize(frame);
         env_base = saved_base;
+        int used = deepest - depth;
+        deepest = std::max(deepest, deepest0);
         if (!ok) return 0;
         Type* rt = f->ty->base;
         i64 slot = nargs ? argstack[base] : 0;
@@ -2026,13 +2567,15 @@ struct ConstEval {
         if (rt->is_aggregate()) return nargs ? slot : (fail(), 0);
         if (rt->kind == TypeKind::Void) return 0;
         if (fl != Ret) return off_end = true, fail(), 0;
-        return rt->is_float() ? fval(dbl(r), rt) : rt->is_integer() ? wrap(r, rt) : r;
+        r = rt->is_float() ? fval(dbl(r), rt) : rt->is_integer() ? wrap(r, rt) : r;
+        if (memo && memo_mark() == taint0 && !addr_ints && !identity && !aliased) memo_store(f, argstack.data() + base, nargs, r, used);
+        return r;
     }
 
     static bool contains(Stmt* s, Stmt* target) {
         if (!s) return false;
         if (s == target) return true;
-        if (s->kind == StmtKind::Switch || !(s->body || s->items || s->init || s->else_stmt())) return false;
+        if (s->kind == StmtKind::Switch || !(s->body || !s->clist().empty() || s->init || s->else_stmt())) return false;
         if (contains(s->body, target) || contains(s->else_stmt(), target) || contains(s->init, target)) return true;
         return any_of(s->clist(), [&](Stmt* c) { return contains(c, target); });
     }
@@ -2049,6 +2592,119 @@ struct ConstEval {
             if (f != Next || !ok) return f;
         }
         return Next;
+    }
+    Flow exec_from(Stmt* s, usize from, usize sub = 0) {
+        const Vec<Stmt*>& items = s->clist();
+        for (usize k = from; k < items.size(); ++k) {
+            Flow f = sub ? exec_from(items[k], exchange(sub, 0)) : exec(items[k]);
+            if (!ok || f == Ret) return f;
+            if (f != Next) return end_scope(s), f;
+        }
+        return end_scope(s), Next;
+    }
+    struct Switch {
+        struct Range { u64 lo, span; u32 at; };
+        bool direct = false;
+        i64 low = 0, dflt = -1;
+        Vec<u32> dense{};
+        UnorderedMap<i64, u32> sparse{};
+        Vec<Range> ranges{};
+        Vec<Pair<u32, u32>> sites{};
+        Vec<Stmt*> bare{};
+        i64 find(i64 v, u64 uv, u64 mask) const {
+            if (u64 k = u64(v) - u64(low); k < dense.size()) {
+                if (dense[k] != ~0u) return dense[k];
+            } else if (!sparse.empty())
+                if (auto it = sparse.find(v); it != sparse.end()) return it->second;
+            for (usize k = ranges.size(); k-- > 0;)
+                if (((uv - ranges[k].lo) & mask) <= ranges[k].span) return ranges[k].at;
+            return dflt;
+        }
+    };
+    std::unique_ptr<UnorderedMap<const Stmt*, Switch>> switches;
+    const Stmt* last_switch = nullptr;
+    static bool bare_decls(const Stmt* block, Vec<Stmt*>& out, bool cases = false) {
+        for (usize k = block->clist().size(); k-- > 0;) {
+            Stmt* c = block->clist()[k];
+            if (c->kind == StmtKind::Case) cases = true;
+            else if (c->kind == StmtKind::Block) cases = bare_decls(c, out, cases && !c->is_default) || cases;
+            else if (cases && c->kind == StmtKind::Decl && c->var && !c->var->global && !c->var->at_ptr && !elided(c->var)
+                     && !c->var->in_return_slot && c->var->ty->size <= 256 && (!c->expr || c->expr->kind == ExprKind::Int) && c->clist().empty())
+                out.push_back(c);
+        }
+        return cases;
+    }
+    void declare_bare(Stmt* d) {
+        u32 b = decl_block(d->var);
+        if (ok) uninit_check(b, d);
+    }
+    [[gnu::noinline]] static void index_switch(Switch& sw, const Stmt* s, u64 mask) {
+        if (!s->body || s->body->kind != StmtKind::Block) return;
+        const Vec<Stmt*>&items = s->body->clist(), &cases = s->clist();
+        for (usize k = 0; k < items.size() && sw.sites.size() < cases.size(); ++k) {
+            auto next = [&] { return sw.sites.size() < cases.size() ? cases[sw.sites.size()] : nullptr; };
+            if (items[k] == next()) sw.sites.push_back({u32(k + 1), 0});
+            else if (items[k]->kind == StmtKind::Block)
+                for (usize j = 0; j < items[k]->clist().size(); ++j)
+                    if (items[k]->clist()[j] == next()) sw.sites.push_back({u32(k), u32(j + 1)});
+        }
+        if (sw.sites.size() < cases.size()) return;
+        auto key = [&](const Stmt* c) { return mask == ~0ull ? c->case_value : i64{i32(c->case_value)}; };
+        i64 lo = INT64_MAX, hi = INT64_MIN;
+        usize n = 0;
+        for (const Stmt* c : cases)
+            if (!c->is_default && !c->expr) lo = min(lo, key(c)), hi = std::max(hi, key(c)), ++n;
+        bool dense = n && u64(hi) - u64(lo) < 4 * n + 16;
+        if (dense) sw.low = lo, sw.dense.assign(usize(hi - lo) + 1, ~0u);
+        for (usize k = 0; k < cases.size(); ++k) {
+            const Stmt* c = cases[k];
+            if (c->is_default) {
+                if (sw.dflt < 0) sw.dflt = i64(k);
+            } else if (c->expr) {
+                u64 from = u64(c->case_value) & mask;
+                sw.ranges.push_back({from, (u64(c->expr->ival) - from) & mask, u32(k)});
+            } else if (dense) sw.dense[usize(key(c) - lo)] = u32(k);
+            else sw.sparse[key(c)] = u32(k);
+        }
+        sw.direct = true;
+    }
+    [[gnu::noinline]] Flow exec_switch(Stmt* s) {
+        i64 v = eval(s->expr);
+        if (!ok) return Next;
+        u64 mask = s->expr->ty->size == 8 ? ~0ull : 0xffffffffull;
+        u64 uv = u64(v) & mask;
+        auto holds = [mask, uv](const Stmt* c) {
+            u64 lo = u64(c->case_value) & mask;
+            return !c->expr ? lo == uv : ((uv - lo) & mask) <= ((u64(c->expr->ival) - lo) & mask);
+        };
+        Switch* sw = nullptr;
+        if (switches)
+            if (auto it = switches->find(s); it != switches->end()) sw = &it->second;
+        if (!sw && last_switch == s) {
+            if (!switches) switches = std::make_unique<UnorderedMap<const Stmt*, Switch>>();
+            sw = &(*switches)[s];
+            if (s->body && s->body->kind == StmtKind::Block) bare_decls(s->body, sw->bare);
+            index_switch(*sw, s, mask);
+        }
+        last_switch = s;
+        if (sw && sw->direct) {
+            for (Stmt* d : sw->bare) declare_bare(d);
+            if (!ok) return Next;
+            i64 k = sw->find(mask == ~0ull ? v : i32(v), uv, mask);
+            if (k < 0) return Next;
+            if (++steps > max_steps) return step_limit(), Next;
+            auto [item, sub] = sw->sites[usize(k)];
+            Flow f = exec_from(s->body, item, sub);
+            return f == Brk ? Next : f;
+        }
+        Stmt* target = nullptr;
+        for (Stmt* c : s->clist())
+            if (c->is_default ? !target : holds(c)) target = c;
+        if (!target) return Next;
+        seek = target;
+        Flow f = exec(s->body);
+        if (seek) return fail(), Next;
+        return f == Brk ? Next : f;
     }
     Flow exec(Stmt* s) {
         if (!ok || !s) return Next;
@@ -2112,12 +2768,12 @@ struct ConstEval {
                     uninit_check(b, s);
                     if (x && x->kind == ExprKind::InitList) {
                         init_list(ptr_of(b, 0), v->ty, x);
+                        if (ok) seal(b, v);
                         return end();
                     }
                     if (x && x->kind == ExprKind::Str && v->ty->kind == TypeKind::Array) {
                         const String& str = (*p->prog_.strings)[x->ival];
-                        for (usize k = 0; k < str.size() && k < v->ty->size; ++k)
-                            store(ptr_of(b, i64(k)), Types::char_type, str[k]);
+                        put_text(ptr_of(b, 0), str, v->ty->size);
                         return Next;
                     }
                 }
@@ -2151,24 +2807,7 @@ struct ConstEval {
                 if (trace && !frames.empty() && ok) frames.back().loop = outer_loop, frames.back().iter = outer_iter;
                 return Next;
             }
-            case StmtKind::Switch: {
-                i64 v = eval(s->expr);
-                if (!ok) return Next;
-                u64 mask = s->expr->ty->size == 8 ? ~0ull : 0xffffffffull;
-                u64 uv = u64(v) & mask;
-                auto holds = [mask, uv](const Stmt* c) {
-                    u64 lo = u64(c->case_value) & mask;
-                    return !c->expr ? lo == uv : ((uv - lo) & mask) <= ((u64(c->expr->ival) - lo) & mask);
-                };
-                Stmt* target = nullptr;
-                for (Stmt* c : s->clist())
-                    if (c->is_default ? !target : holds(c)) target = c;
-                if (!target) return Next;
-                seek = target;
-                Flow f = exec(s->body);
-                if (seek) return fail(), Next;
-                return f == Brk ? Next : f;
-            }
+            case StmtKind::Switch: return exec_switch(s);
             case StmtKind::Break: return Brk;
             case StmtKind::Continue: return Cont;
             case StmtKind::Try:
@@ -2196,9 +2835,10 @@ bool Parser::int_binop(Expr* e, i64* out) {
 }
 
 bool Parser::const_eval(Expr* e, i64* out, bool fp) {
-    ce_hard_ = ce_off_end_ = false;
+    ce_hard_ = ce_off_end_ = ce_unread_ = false;
     ce_last_ = {0, e, nullptr, nullptr};
     if ((!cxx() && !c_constexpr_) || (fp && !e->ty->is_float())) return false;
+    if (e->kind == ExprKind::Int && e->ty->is_integer()) return *out = ConstEval::wrap(e->ival, e->ty), true;
     ConstEval ev{this};
     i64 v = ev.eval(e);
     ev.no_leak(e->loc);
@@ -2219,10 +2859,11 @@ static bool reads_object(const Expr* e) {
 }
 
 Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
-    bool no_reads = mode == ConstVal::Ice && (!cxx() || (fn_ && fn_->c_runtime));
+    bool no_reads = mode >= ConstVal::Ice && (!cxx() || (fn_ && fn_->c_runtime));
     if (no_reads && reads_object(e)) return {};
     ConstEval ev{this};
     ev.no_reads = no_reads;
+    ev.open_bcp = mode == ConstVal::Arm;
     bool lvalue = mode == ConstVal::Address;
     bool sv = exchange(ce_no_ptr_int_, false);
     i64 v = lvalue ? ev.addr(e) : ev.eval(e);
@@ -2276,7 +2917,7 @@ bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* 
     ce_last_ = {2, init, nullptr, v};
     if (!cxx()) return false;
     Vec<u32> ptrs;
-    bool relocatable = (&out == &v->data || relocs_out) && pointer_offsets(v->ty, 0, ptrs);
+    bool relocatable = (&out == &v->data() || relocs_out) && pointer_offsets(v->ty, 0, ptrs);
     if (!relocatable && !plain_data(v->ty)) return false;
     if constexpr (target_ptr_size == 4)
         if (!relocatable && (ptrs.clear(), !pointer_offsets(v->ty, 0, ptrs))) return false;
@@ -2289,7 +2930,7 @@ bool Parser::const_eval_into(Var* v, Expr* init, Vec<u8>& out, Vec<Var::Reloc>* 
     Vec<Var::Reloc> relocs;
     if (!image_relocs(ev, b, v->ty, v, ptrs, out, relocs)) return false;
     if (relocs_out) *relocs_out = std::move(relocs);
-    else if (relocatable) v->relocs = std::move(relocs);
+    else if (relocatable) v->relocs() = std::move(relocs);
     return true;
 }
 
@@ -2406,6 +3047,81 @@ void Parser::explain_const_failure() {
     String st = "call stack:";
     for (const String& l : ev.why_stack) st += "\n  " + l;
     diag_note_at(SrcLoc{}, "{}", st);
+}
+
+bool Parser::unknown_var(const Var* v) const {
+    if (v->global)
+        return !(v->fold_only && ce_wrap_)
+            && (!(v->is_const || v->const_init || v->const_agg || v->ty->kind == TypeKind::Ref)
+                || v->cdata().size() < v->ty->size || (!v->has_init && !v->const_agg));
+    return v->name && !v->is_temp && !v->alias && !v->at_ptr && !v->in_return_slot && !v->const_init && !v->const_agg
+        && v->ty->is_scalar();
+}
+
+bool Parser::parsed_calls(const Expr* e, int& budget) {
+    if (!e) return true;
+    if (--budget < 0) return false;
+    if (e->kind == ExprKind::Call && !parsed_body(e->fn, budget)) return false;
+    if (!parsed_calls(e->a, budget) || !parsed_calls(e->b, budget) || !parsed_calls(e->third(), budget)
+        || !parsed_calls(e->body_stmt(), budget))
+        return false;
+    return std::ranges::all_of(e->cargs(), [&](const Expr* a) { return parsed_calls(a, budget); });
+}
+
+bool Parser::parsed_calls(const Stmt* s, int& budget) {
+    if (!s) return true;
+    if (--budget < 0) return false;
+    return parsed_calls(s->expr, budget) && parsed_calls(s->init, budget) && parsed_calls(s->body, budget)
+        && parsed_calls(s->else_stmt(), budget) && parsed_calls(s->step_expr(), budget)
+        && std::ranges::all_of(s->clist(), [&](const Stmt* c) { return parsed_calls(c, budget); });
+}
+
+bool Parser::parsed_body(Func* f, int& budget) {
+    if (!f || f->dispatcher) return false;
+    if (f->runtime && !f->tmpl_inst) return true;
+    if (!f->body) return false;
+    if (!parsed_bodies_.insert(f).second) return true;
+    if (parsed_calls(f->body, budget)) return true;
+    parsed_bodies_.clear();
+    return false;
+}
+
+Parser::Doomed Parser::doomed(const Expr* e, const Var* self, bool addr, int& budget) {
+    if (--budget < 0) return Doomed::Unsure;
+    auto each = [&](auto... x) {
+        Doomed r = Doomed::No;
+        (void)((r = doomed(x, self, false, budget), r == Doomed::No) && ...);
+        return r;
+    };
+    if (e->kind >= ExprKind::Add && e->kind <= ExprKind::Ge) return each(e->a, e->b);
+    switch (e->kind) {
+        case ExprKind::Var:
+            if (e->var == self) return Doomed::Unsure;
+            return !addr && !e->ty->is_aggregate() && unknown_var(e->var) ? Doomed::Yes : Doomed::No;
+        case ExprKind::AddrOf: case ExprKind::Member: return doomed(e->a, self, true, budget);
+        case ExprKind::Deref:  case ExprKind::Cast:   case ExprKind::Neg:   case ExprKind::BitNot:
+        case ExprKind::LogNot: case ExprKind::LogAnd: case ExprKind::LogOr: case ExprKind::Cond: return each(e->a);
+        case ExprKind::Comma:
+            if (Doomed r = each(e->a); r != Doomed::No) return r;
+            return doomed(e->b, self, addr, budget);
+        case ExprKind::Assign: return each(e->b);
+        case ExprKind::Call:
+            if (!e->fn || e->fn->va) return Doomed::Unsure;
+            [[fallthrough]];
+        case ExprKind::InitList:
+            for (const Expr* a : e->cargs())
+                if (Doomed r = each(a); r != Doomed::No) return r;
+            return Doomed::No;
+        case ExprKind::Int:
+        case ExprKind::Float:
+        case ExprKind::Str: return Doomed::No;
+        default: return Doomed::Unsure;
+    }
+}
+
+bool Parser::never_constant(const Expr* e, const Var* self) {
+    int nodes = 256, bodies = 4096;
+    return cxx() && doomed(e, self, false, nodes) == Doomed::Yes && parsed_calls(e, bodies);
 }
 
 void Parser::parse_lazy_for_eval(Func* f) {

@@ -870,6 +870,17 @@ static int __ftl_vscan_at(const char* f, char* ap, long start) {
       int k = 0, c = __ftl_peekc();
       while (k < width && c >= 0) {
         if (in[c] == neg) break;
+        if (!wide && !ap_out) {
+          const char* src = (__ftl_isrc ? __ftl_isrc : __ftl_ibuf) + __ftl_ipos;
+          long avail = __ftl_ilen - __ftl_ipos;
+          int limit = avail < width - k ? (int)avail : width - k, m = 1;
+          while (m < limit && src[m] && in[(unsigned char)src[m]] != neg) m++;
+          if (p) memcpy(p + k, src, m);
+          __ftl_ipos += m;
+          k += m;
+          if (k < width) c = __ftl_peekc();
+          continue;
+        }
         if (wide && c >= 0x80) { if (ap_out) free(p); return errno = 84, n; }
         if (ap_out && k + 1 >= cap) p = (char*)realloc(p, (unsigned long)(cap *= 2) << wide * 2);
         if (p && wide) ((int*)p)[k] = c;

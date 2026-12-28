@@ -12,7 +12,7 @@ static bool i32_range(const Inst* v) {
         || (v->is_const() && fits_i32(v->imm));
 }
 
-static bool entered_below(Block* from, const Inst* start, const Inst* bound, bool is_unsigned) {
+bool entered_below(Block* from, const Inst* start, const Inst* bound, bool is_unsigned) {
     Op lt = is_unsigned ? Op::Ult : Op::Slt, gt = is_unsigned ? Op::Ugt : Op::Sgt;
     Op ge = is_unsigned ? Op::Uge : Op::Sge, le = is_unsigned ? Op::Ule : Op::Sle;
     return entry_decides(from, true, [&](const Inst* c, bool taken) -> int {
@@ -257,6 +257,12 @@ class Unroller {
         h->preds.set(pre_idx, g);
         h->preds.push_back(m);
         for (usize k = 0; k < hphis.size(); ++k) add_operand(hphis[k], carried[k]);
+        if (f_.profiled) {
+            const u64 all = h->count;
+            split_loop_count(f_, g, first_h, m, h, factor);
+            for (Block* x : body)
+                if (x != h && all) x->count = to_count(f64(x->count) * (f64(h->count) / f64(all)));
+        }
         usize ei = pred_index(exit, j);
         exit->preds.push_back(m);
         for (Inst* phi : exit->phis()) add_operand(phi, vm.get(phi->ops[ei]));
@@ -399,6 +405,7 @@ class Unroller {
         b->preds.set(pre_idx, g);
         m->succs = {b, exit};
         b->preds.set(b->preds.size() - 1, m);
+        split_loop_count(f_, g, v, m, b, factor);
         for (usize k = 0; k < phis.size(); ++k) add_operand(phis[k], carried[k]);
         for (Inst* phi : exit->phis()) {
             Inst* x = phi->ops[exit_idx];
@@ -509,8 +516,10 @@ class FullUnroller {
             __int128 d = down ? __int128(start) - bound : __int128(bound) - start, s = down ? -__int128(step) : step;
             __int128 n = d > 0 ? (d + s - 1) / s : 0;
             n = max<__int128>(n, 1);
-            __int128 last = __int128(start) + n * step, top = iv->ty == Ty::I32 ? INT32_MAX : INT64_MAX;
-            if (last > top || last < (is_unsigned ? 0 : -top - 1)) return 0;
+            __int128 top = iv->ty == Ty::I32 ? INT32_MAX : INT64_MAX, low = is_unsigned ? 0 : -top - 1;
+            __int128 first = __int128(start) + step + offset, last = __int128(start) + n * step;
+            if (last > top || last < low || first > top || first < low || last + offset > top || last + offset < low)
+                return 0;
             return n <= max(max_budget_trip, asked) ? i64(n) : 0;
         }
     };
@@ -856,7 +865,7 @@ class FullUnroller {
         if (t->op != Op::CondBr || t->block != c.latch || c.latch->succs[0] == c.latch->succs[1]) return false;
         bool exits_on_true = c.latch->succs[1] == h;
         c.exit = c.latch->succs[exits_on_true ? 0 : 1];
-        c.asked = t->imm;
+        c.asked = i32(t->imm);
         Inst* cmp = t->ops[0];
         auto const_bound = [](const Inst* x) {
             return (x->op == Op::Slt || x->op == Op::Ult) && x->ops[1]->is_const();
@@ -944,7 +953,7 @@ class FullUnroller {
         else if (!set_bound(c, bop, bk)
                  || (shift && c.is_unsigned && (c.bound - shift < 0 || (c.down && shift < 0))))
             return false;
-        c.bound -= shift;
+        c.bound -= shift, c.offset = shift;
         c.in.assign(f_.blocks.size() + 1, 0);
         loop_body(h, {c.latch}, c.body, c.in);
         if (var_bound && (!var_bound->block || c.in[var_bound->block->id])) return false;
@@ -1089,7 +1098,7 @@ class FullUnroller {
             bool one_block = false;
             for (Block* s : exit->succs) one_block |= s == c.pre || (c.pre->preds.size() == 1 && c.pre->preds[0] == s);
             if (trip > nested_cap_) return 0;
-            if (target_has_x86_vector_ops && trip >= 8 && body.size() == 1 && !skip && !c.walk
+            if (target_has_vec128_int && trip >= 8 && body.size() == 1 && !skip && !c.walk
                 && vectorize_byte_row(f_, h))
                 return 1;
             if (trip > 8 && !one_block) return 0;
@@ -1257,6 +1266,9 @@ class FullUnroller {
                 }
             }
             clone_region(f_, body, bmap, vmap, h);
+            if (f_.profiled)
+                for (Block* x : body)
+                    if (x->count) bmap[x]->count = max<u64>(x->count / u64(trip), 1);
             for (Block* x : body)
                 for (usize k = 0; k < x->succs.size(); ++k)
                     if (x->succs[k] == h) bmap[x]->succs.set(k, nullptr);
@@ -1829,7 +1841,7 @@ bool rebase_latch_counters(Function& f) {
     return changed;
 }
 
-static constexpr i64 fill_call_min = 8;
+static constexpr i64 fill_call_min = 8, copy_call_min = 4;
 bool fill_loops_as_memset(Function& f, Function* memset_fn, Function* memmove_fn) {
     if (&f == memset_fn || &f == memmove_fn) return false;
     bool changed = false;
@@ -1908,7 +1920,7 @@ bool fill_loops_as_memset(Function& f, Function* memset_fn, Function* memmove_fn
         }
         Inst* t = c.pre->terminator();
         t->set_op(Op::CondBr);
-        set_operands(t, {pb.make(Op::Uge, Ty::I32, {n, pb.constant(Ty::I64, fill_call_min)})});
+        set_operands(t, {pb.make(Op::Uge, Ty::I32, {n, pb.constant(Ty::I64, src ? copy_call_min : fill_call_min)})});
         Block* m = f.new_block();
         Block* from = c.pre;
         if (src) {

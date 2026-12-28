@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #include "front/parser_impl.h"
+#include "ir/neon_vops.h"
 #include "ir/x86_vops.h"
 
 namespace Ftl {
@@ -110,7 +111,7 @@ Expr* Parser::var_ref(Var* v, SrcLoc loc) {
     v->referenced |= !unevaluated() && !in_requires_;
     if (v->unused_cand) v->dflt_pos = u32(pos_ - 1);
     if (v->ty->kind == TypeKind::Ref) return ref_var_use(v, loc);
-    if (u8 cv = cxx() && v->ty->kind != TypeKind::Func && !v->ty->vla
+    if (u8 cv = cxx() && v->ty->kind != TypeKind::Func && !v->ty->vla()
             ? u8(((v->cv & Var::obj_const) ? Type::cv_const : 0) | ((v->cv & Var::obj_vol) ? Type::cv_volatile : 0))
             : 0)
         return var_node(v, Types::qual(v->ty, cv), loc);
@@ -242,7 +243,7 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
         && !(decltype_depth_ && no_odr_use_fn_ == fn_))
         e->b = exc_cleanup();
     const auto& ps = f->ty->params;
-    bool user = !f->runtime && !f->cls && f->loc.line && !args.empty() && !library_instance(f);
+    bool written = !f->runtime && !library_instance(f), user = written && !f->cls && f->loc.line && !args.empty();
     for (usize i = 0; f->runtime && cxx() && i < args.size() && i < ps.size(); ++i)
         if (args[i]->ty->is_class() && ps[i]->is_ptr() && ps[i]->base->kind == TypeKind::Int && !ps[i]->base->chr)
             if (Expr* w = user_conversion(args[i], ptr(Types::qual(wchar_type, ps[i]->pcv)), false)) args[i] = w;
@@ -258,14 +259,15 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     for (usize i = 0; i < args.size(); ++i) {
         if (!cxx() && i < ps.size())
             if (Expr* u = union_from(args[i], ps[i], true)) args[i] = u;
-        if (i < ps.size() && ps[i]->kind == TypeKind::Ptr && cxx() && user)
+        if (!written || i >= ps.size())
+            ;
+        else if (ps[i]->kind == TypeKind::Ptr && cxx() && user)
             check_qual_drop(args[i], ps[i]);
-        else if (i < ps.size() && ps[i]->kind == TypeKind::Ptr && f->cls && !f->runtime && !library_instance(f))
+        else if (ps[i]->kind == TypeKind::Ptr && f->cls)
             warn_write_strings(args[i], ps[i]);
-        else if (i < ps.size() && ps[i]->is_enum && cxx() && !f->runtime && !library_instance(f))
+        else if (ps[i]->is_enum && cxx())
             check_enum_conv(args[i], ps[i]);
-        else if (i < ps.size() && args[i]->ty->is_enum && (ps[i]->is_arith() || is_sf(unref(ps[i]))) && cxx() && !f->runtime
-                 && !library_instance(f))
+        else if (args[i]->ty->is_enum && (ps[i]->is_arith() || is_sf(unref(ps[i]))) && cxx())
             check_scoped_from(args[i], ps[i]);
         if (i < ps.size() && user && (knr_fns_.empty() || !knr_fns_.contains(f->name)))
             check_implicit_conv(args[i], ps[i]);
@@ -332,8 +334,8 @@ Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*
 
 Var* Parser::constant_object(Type* t, Vec<u8> img, Vec<Var::Reloc> relocs, SrcLoc loc) {
     Var* g = new_global("__ftl_cxl" + std::to_string(constexpr_images_++), t);
-    g->data = std::move(img);
-    g->relocs = std::move(relocs);
+    g->data() = std::move(img);
+    g->relocs() = std::move(relocs);
     g->has_init = true;
     g->const_agg = g->is_const = true;
     g->ro_image = true;
@@ -801,13 +803,38 @@ bool Parser::distinct_pointees(Type* a, Type* b) {
     return !same_type(a, b);
 }
 
+#if defined(__clang__)
+template <class F>
+u64 flag_mask(F set) {
+    TypeFlags f{};
+    f.kind = TypeKind{};
+    set(f);
+    u64 w;
+    std::memcpy(&w, &f, sizeof w);
+    return w;
+}
+const u64 enum_flag = flag_mask([](TypeFlags& f) { f.is_enum = true; });
+const u64 same_type_flags = flag_mask([](TypeFlags& f) {
+    f.kind = TypeKind{0xff}, f.pcv = 3, f.mref = 3, f.alt = 3, f.chr = 7, f.bitw = 0xffff;
+});
+#else
+template <class F>
+consteval u64 flag_mask(F set) {
+    TypeFlags f{};
+    f.kind = TypeKind{};
+    set(f);
+    return std::bit_cast<u64>(f);
+}
+constexpr u64 enum_flag = flag_mask([](TypeFlags& f) { f.is_enum = true; });
+constexpr u64 same_type_flags = flag_mask([](TypeFlags& f) {
+    f.kind = TypeKind{0xff}, f.pcv = 3, f.mref = 3, f.alt = 3, f.chr = 7, f.bitw = 0xffff;
+});
+#endif
 bool Parser::same_type(Type* a, Type* b) {
     if (a == b) return true;
     a = Types::unqual(a), b = Types::unqual(b);
     if (a == b) return true;
-    if (a->pcv != b->pcv || a->mref != b->mref) return false;
-    if (a->is_enum || b->is_enum || a->chr != b->chr || a->alt != b->alt || a->bitw != b->bitw) return false;
-    if (a->kind != b->kind) return false;
+    if (u64 x = a->word(), y = b->word(); ((x ^ y) & same_type_flags) | ((x | y) & enum_flag)) return false;
     if (a->mem_of != b->mem_of) {
         if (!a->mem_of || !b->mem_of || a->mem_of->sd != b->mem_of->sd) return false;
         if (a->kind != TypeKind::Ptr && !same_type_cv(a->base, b->base)) return false;
@@ -1167,7 +1194,7 @@ Expr* Parser::neon_shuffle(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcL
         Var* g = new_global("__ftl_vperm" + std::to_string(global_serial_++), x->ty);
         for (i64 k = 0; k < s; ++k) {
             i64 i = idx[k / es] - from;
-            g->data[usize(k)] = i < 0 || i >= n ? char(-1) : char(i * es + k % es);
+            g->data()[usize(k)] = i < 0 || i >= n ? char(-1) : char(i * es + k % es);
         }
         g->has_init = true;
         g->is_const = true;
@@ -1181,9 +1208,90 @@ Expr* Parser::neon_shuffle(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcL
     return done();
 }
 
+static bool one_shuffle(const Vec<i64>& idx, i64 n, i64 es, bool fp, i64& enc, i64& ops) {
+    using namespace IR;
+    const i64 per = 16 / es, blocks = n / per;
+    auto all = [&](auto want) {
+        for (i64 k = 0; k < n; ++k)
+            if (idx[k] >= 0 && idx[k] != want(k)) return false;
+        return true;
+    };
+    const int li = es == 1 ? 0 : es == 2 ? 1 : es == 4 ? 2 : 3;
+    for (ops = 0; ops < 4; ++ops) {
+        const i64 a = ops & 1 ? n : 0, b = ops & 2 ? n : 0;
+        for (int hi = 0; hi < 2; ++hi)
+            if (all([&](i64 k) { return k / per * per + k % per / 2 + (hi ? per / 2 : 0) + (k & 1 ? b : a); })) {
+                static const u8 lo[4] = {0x60, 0x61, 0x62, 0x6C}, up[4] = {0x68, 0x69, 0x6A, 0x6D};
+                enc = fp && li >= 2 ? (hi ? 0x15 : 0x14) | (li == 2 ? 3 << vop_prefix_shift : 0) : (hi ? up : lo)[li];
+                return true;
+            }
+        if (li >= 2) {
+            i64 imm = 0;
+            bool ok = true;
+            for (i64 k = 0; k < n && ok; ++k) {
+                if (idx[k] < 0) continue;
+                const i64 j = k % per, i = idx[k] - (j < per / 2 ? a : b) - k / per * per;
+                ok = i >= 0 && i < per;
+                if (li == 3) imm |= (i & 1) << k;
+                else if (k < per || idx[j] < 0) imm |= (i & 3) << 2 * j;
+                else ok &= (imm >> 2 * j & 3) == i;
+            }
+            if (ok) {
+                if (li == 2 && a == b && !fp) enc = 0x70 | vop_unary | vop_has_imm | imm << vop_imm_shift;
+                else enc = 0xC6 | (li == 2 ? 3 << vop_prefix_shift : 0) | vop_has_imm | imm << vop_imm_shift;
+                return true;
+            }
+        }
+        for (i64 by = 1; by < per; ++by)
+            if (all([&](i64 k) { return k % per + by < per ? k + by + b : k + by - per + a; })) {
+                enc = 0x0F | 2 << vop_map_shift | vop_has_imm | by * es << vop_imm_shift;
+                return true;
+            }
+    }
+    ops = 2;
+    if (es >= 4) {
+        i64 imm = 0;
+        bool ok = true;
+        for (i64 k = 0; k < n; ++k) {
+            ok &= idx[k] < 0 || idx[k] % n == k;
+            if (idx[k] >= n) imm |= es == 4 ? i64{1} << k : i64{3} << 2 * k;
+        }
+        if (ok) {
+            enc = 0x02 | 2 << vop_map_shift | vop_has_imm | imm << vop_imm_shift | vop_vex;
+            return true;
+        }
+    }
+    if (blocks == 2) {
+        i64 from[2] = {-1, -1};
+        bool ok = true;
+        for (i64 k = 0; k < n && ok; ++k) {
+            if (idx[k] < 0) continue;
+            i64& f = from[k / per];
+            ok = idx[k] % per == k % per && (f < 0 || f == idx[k] / per);
+            f = idx[k] / per;
+        }
+        if (ok) {
+            for (i64& f : from) f = max(f, i64{0});
+            enc = 0x46 | 2 << vop_map_shift | vop_has_imm | (from[0] | from[1] << 4) << vop_imm_shift;
+            return true;
+        }
+        if (es == 8 && std::ranges::all_of(idx, [&](i64 i) { return i < n; })) {
+            i64 imm = 0;
+            for (i64 k = 0; k < n; ++k) imm |= (idx[k] < 0 ? 0 : idx[k]) << 2 * k;
+            enc = 0x00 | 2 << vop_map_shift | vop_w | vop_unary | vop_has_imm | imm << vop_imm_shift;
+            ops = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
 Expr* Parser::vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, SrcLoc loc) {
     using namespace IR;
-    if constexpr (target_has_neon_ops) return neon_shuffle(x, y, idx, elem, loc);
+    if constexpr (target_has_neon) {
+        if (Expr* e = neon_shuffle(x, y, idx, elem, loc)) return e;
+        return neon_shuffle(x, y, idx, elem->size, loc);
+    }
     i64 s = x->ty->size, es = elem->size, n = s / es;
     u64 isa = vec_isa();
     bool z = (isa & Avx512) && es >= 2 && (s == 64 || (s == 32 && es == 2)), two = false;
@@ -1192,19 +1300,20 @@ Expr* Parser::vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, Sr
     for (usize k = 0; p32 && k < idx.size(); ++k)
         p32 = idx[k] < 0 || idx[k] % n * es / 16 == i64(k) * es / 16;
     for (i64 i : idx) two |= i >= n;
-    if (!target_has_x86_vector_ops || !is_vec(x->ty) || (!z && !b16 && !d32 && !p32)
+    bool lanes32 = !z && s == 32 && es <= 2 && (isa & Avx2);
+    if (!target_has_x86_vector_ops || !is_vec(x->ty) || (!z && !b16 && !d32 && !p32 && !lanes32)
         || !runtime_func("__builtin_ftl_vop"))
         return nullptr;
     i64 len = s == 64 ? vop_evex | vop_l512 | vop_d512 | vop_x512 | vop_y512
         : s == 32     ? vop_l256 | vop_d256 | vop_x256 | vop_y256 | (z ? vop_evex : 0)
                       : 0;
-    i64 bytes = z ? es : b16 ? 1 : 4, per = es / bytes;
+    i64 bytes = z ? es : b16 || lanes32 ? 1 : 4, per = es / bytes;
     Expr* seq = nullptr;
     auto table = [&](auto lane) {
         Var* g = new_global("__ftl_vperm" + std::to_string(global_serial_++), x->ty);
         for (i64 k = 0; k < s / bytes; ++k) {
             i64 v = lane(k);
-            std::memcpy(g->data.data() + k * bytes, &v, usize(bytes));
+            std::memcpy(g->data().data() + k * bytes, &v, usize(bytes));
         }
         g->has_init = true;
         g->is_const = true;
@@ -1215,6 +1324,39 @@ Expr* Parser::vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, Sr
                                                        addr_of(var_ref(a, loc)), addr_of(var_ref(b, loc))}, loc));
     };
     auto at = [&](i64 k) { return idx[k] < 0 ? 0 : idx[k]; };
+    if (i64 enc = 0, ops = 0; !z && s <= 32 && (isa & Avx2) && one_shuffle(idx, n, es, elem->is_float(), enc, ops)) {
+        Var* out = new_temp(x->ty, loc);
+        Var* a = ops & 1 ? y : x;
+        Var* b = ops & 2 ? y : x;
+        op(enc, out, a, b);
+        return comma(seq, var_ref(out, loc));
+    }
+    if (lanes32) {
+        Var* out = nullptr;
+        for (int part = 0; part < 4; ++part) {
+            const bool cross = part & 1, from = part & 2;
+            auto lane = [&](i64 k) {
+                const i64 i = idx[usize(k / es)], byte = i % n * es + k % es;
+                const bool here = i >= 0 && (i >= n) == from && ((byte ^ k) & 16) == (cross ? 16 : 0);
+                return here ? byte & 15 : i64{0x80};
+            };
+            bool any = false;
+            for (i64 k = 0; k < s; ++k) any |= lane(k) != 0x80;
+            if (!any) continue;
+            Var* m = table(lane);
+            Var *src = from ? y : x, *t = new_temp(x->ty, loc);
+            if (cross) {
+                Var* turned = new_temp(x->ty, loc);
+                op(0x46 | 2 << vop_map_shift | vop_has_imm | 1 << vop_imm_shift, turned, src, src);
+                src = turned;
+            }
+            op(1 << vop_map_shift, t, src, m);
+            if (out) op(0xEB, out, out, t);
+            else out = t;
+        }
+        if (!out) return nullptr;
+        return comma(seq, var_ref(out, loc));
+    }
     auto from_y = [&](i64 k) { return at(k / per) >= n; };
     auto pick = [&](bool want_y) {
         return table([&](i64 k) {
@@ -1227,11 +1369,36 @@ Expr* Parser::vec_shuffle_op(Var* x, Var* y, const Vec<i64>& idx, Type* elem, Sr
         : z && es == 2         ? 0x8D | 1 << vop_map_shift | vop_w
                                : 0x36 | 1 << vop_map_shift | (z ? (es == 8 ? vop_w : 0) : vop_vex);
     auto permute = [&](Var* d, Var* src, Var* ix) { b16 || p32 ? op(perm, d, src, ix) : op(perm, d, ix, src); };
-    Var* out = new_temp(x->ty, loc);
-    permute(out, x, pick(false));
+    auto side = [&](bool want_y) {
+        Var* src = want_y ? y : x;
+        if (d32 && two) {
+            Vec<i64> part;
+            bool in_place = true;
+            for (i64 k = 0; k < n; ++k) {
+                part.push_back(idx[k] >= 0 && (idx[k] >= n) == want_y ? idx[k] % n : -1);
+                in_place &= part[k] < 0 || part[k] == k;
+            }
+            if (in_place) return src;
+            if (i64 enc = 0, ops = 0; one_shuffle(part, n, es, elem->is_float(), enc, ops)) {
+                Var* d = new_temp(x->ty, loc);
+                op(enc, d, src, src);
+                return d;
+            }
+        }
+        Var* d = new_temp(x->ty, loc);
+        permute(d, src, pick(want_y));
+        return d;
+    };
+    Var* out = side(false);
     if (two) {
-        Var* hi = new_temp(x->ty, loc);
-        permute(hi, y, pick(true));
+        Var* hi = side(true);
+        if (d32) {
+            Var* d = new_temp(x->ty, loc);
+            i64 mask = 0;
+            for (i64 k = 0; k < 8; ++k) mask |= i64{from_y(k)} << k;
+            op(0x02 | 2 << vop_map_shift | vop_has_imm | mask << vop_imm_shift | vop_vex, d, out, hi);
+            return comma(seq, var_ref(d, loc));
+        }
         if (b16) {
             op(0xEB, out, out, hi);
         } else if (!z) {
@@ -1266,6 +1433,7 @@ Expr* Parser::vec_convert(Expr* v, Type* to, SrcLoc loc) {
 
 Expr* Parser::vec_convert_op(Var* x, Var* out, Type* fl, Type* tl, SrcLoc loc) {
     using namespace IR;
+    if constexpr (target_has_neon) return neon_convert(x, out, fl, tl, loc);
     i64 s = x->ty->size, r = out->ty->size, fs = fl->size, ts = tl->size, lo = min(s, r), w = max(s, r);
     u64 isa = vec_isa();
     bool ffp = fl->is_float(), tfp = tl->is_float();
@@ -1363,8 +1531,13 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     return res;
 }
 
+#if defined(FTL_ARCH_A64)
+#include "arch/a64/sema_neon.h"
+#endif
+
 Expr* Parser::vec_sse(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& seq, SrcLoc loc) {
     using namespace IR;
+    if constexpr (target_has_neon) return vec_neon(op, vt, rt, a, b, seq, loc);
     Type* e = nullptr;
     i64 vn = 0;
     vec_shape(vt, e, vn);
@@ -1379,6 +1552,26 @@ Expr* Parser::vec_sse(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& se
     i64 w = vt->size == 64 && (isa & Avx512) ? 64
         : vt->size >= 32 && (isa & (fp ? Avx : Avx2))                        ? 32
                                                                               : 16;
+    if (count && li == 0 && !fp && !sanitize.checks) {
+        auto as = [&](Var* v, Type* t) { return deref(cast(addr_of(var_ref(v, loc)), ptr(t)), loc); };
+        auto like = [&](Type* t) {
+            return is_cxx_gvec(vt) ? cxx_gvec(t, vt->size, loc) : gnu_vector(t, vt->size, loc);
+        };
+        auto by = [&] { return cast(var_ref(b, loc), int_type); };
+        auto byte = [&](ExprKind k, i64 x) {
+            return cast(bin(k, uint_type, int_lit(x, uint_type, loc), by()), uchar_type);
+        };
+        Type *words = like(ushort_type), *bytes = like(uchar_type);
+        Var *wide = new_temp(words, loc), *out = new_temp(bytes, loc);
+        auto set = [&](Var* v, Expr* x) { seq = comma(seq, bin(ExprKind::Assign, v->ty, var_ref(v, loc), x)); };
+        set(wide, vec_binary(op, as(a, words), cast(by(), ushort_type), loc));
+        set(out, vec_binary(ExprKind::BitAnd, as(wide, bytes), byte(op, 0xFF), loc));
+        if (arith) {
+            set(out, vec_binary(ExprKind::BitXor, var_ref(out, loc), byte(op, 0x80), loc));
+            set(out, vec_binary(ExprKind::Sub, var_ref(out, loc), byte(op, 0x80), loc));
+        }
+        return comma(seq, as(out, vt));
+    }
     i64 enc = -1;
     static const u8 add[4] = {0xFC, 0xFD, 0xFE, 0xD4}, sub[4] = {0xF8, 0xF9, 0xFA, 0xFB},
                     eq[4] = {0x74, 0x75, 0x76, 0}, gt[4] = {0x64, 0x65, 0x66, 0}, shl[4] = {0, 0xF1, 0xF2, 0xF3},
@@ -1501,10 +1694,9 @@ Expr* Parser::vec_sse(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& se
             Var* m = splat(int_lit(0xFF, long_type, loc), vt, 2);
             vop(0xD5, out, a, b);
             vop(0xDB, out, out, m);
-            shift(0x71, 2, 8, t1, a);
+            vop(0xDF, t1, m, a);
             shift(0x71, 2, 8, t2, b);
             vop(0xD5, t1, t1, t2);
-            shift(0x71, 6, 8, t1, t1);
             vop(0xEB, out, out, t1);
         }
         return comma(seq, var_ref(out, loc));
@@ -1569,9 +1761,9 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
             if (Expr* u = user_operator(op_name(op), {l, r}, loc)) return u;
         return cast(vec_binary(op, cast(l, v), cast(r, v), loc), l->ty);
     }
-    if (l->ty->bf_of || r->ty->bf_of) [[unlikely]] {
-        if (l->ty->bf_of) l = cast(l, l->ty->bf_of);
-        if (r->ty->bf_of) r = cast(r, r->ty->bf_of);
+    if (l->ty->bf_of() || r->ty->bf_of()) [[unlikely]] {
+        if (l->ty->bf_of()) l = cast(l, l->ty->bf_of());
+        if (r->ty->bf_of()) r = cast(r, r->ty->bf_of());
     }
     if ((is_i128(l->ty) || is_i128(r->ty)) && !is_cplx(l->ty) && !is_cplx(r->ty)) {
         auto addr = [](const Type* t) { return t->is_ptr() || t->kind == TypeKind::Array; };
@@ -1641,13 +1833,16 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
                 return op == ExprKind::Eq ? rv
                                           : bin(ExprKind::Eq, cmp_type(), condition(rv), int_lit(0, int_type));
         }
+        bool plain = exchange(no_rewrite_, false);
         auto rewritten_from_three_way = [&](Expr* c) {
+            Override once(no_rewrite_, ordering_kind(c->ty) < 0);
             if (ordering_kind(c->ty) == 2 && (op == ExprKind::Gt || op == ExprKind::Ge))
                 return partial_order_test(c, op == ExprKind::Ge);
             if (ordering_kind(c->ty) < 0) return binary(op, c, int_lit(0, int_type, loc), loc);
             return bin(op, cmp_type(), cast(c, int_type), int_lit(0, int_type));
         };
         auto reversed_three_way = [&](Expr* c) {
+            Override once(no_rewrite_, ordering_kind(c->ty) < 0);
             if (ordering_kind(c->ty) == 2 && (op == ExprKind::Lt || op == ExprKind::Le)) return partial_order_test(c, op == ExprKind::Le);
             return ordering_kind(c->ty) < 0 ? binary(op, int_lit(0, int_type), c, loc)
                                                                   : bin(op, cmp_type(), int_lit(0, int_type), cast(c, int_type));
@@ -1682,7 +1877,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
             };
             return user_function_named(s) || has(l->ty) || has(r->ty);
         };
-        if (op >= ExprKind::Eq && op <= ExprKind::Ge
+        if (op >= ExprKind::Eq && op <= ExprKind::Ge && !plain
             && (!in_runtime() || (!sfinae_ && rewritable()) || dflt(l->ty) || dflt(r->ty))
             && (user(l->ty) || user(r->ty)) && !alone())
             if (int k = comparison_pick(op, l, r, loc, &built); k >= 0)
@@ -1694,7 +1889,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
                         fatal(loc, "'operator==' used as a rewritten candidate returns '{}', not 'bool'", Types::display(c->ty));
                     return op == ExprKind::Eq ? c : bin(ExprKind::Eq, cmp_type(), condition(c), int_lit(0, int_type));
                 }
-        if (rel && (is_class_like(l->ty) || is_class_like(r->ty))) {
+        if (rel && !plain && (is_class_like(l->ty) || is_class_like(r->ty))) {
             Expr* u = user_operator(op_name(op), {l, r}, loc, true);
             Expr* c = u ? nullptr : user_operator("operator<=>", {l, r}, loc, true);
             if (u) return u;
@@ -1749,7 +1944,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
         static const u32 sym_cmp3 = interner().intern("operator<=>");
         bool enums = (l->ty->is_enum || r->ty->is_enum) && !same_type(Types::unqual(l->ty), Types::unqual(r->ty))
             && user_function_named(sym_cmp3);
-        if ((cls || enums) && rel) {
+        if ((cls || enums) && rel && !plain) {
             if (Expr* c = user_operator("operator<=>", {l, r}, loc)) return rewritten_from_three_way(c);
             if (Expr* c = user_operator("operator<=>", {r, l}, loc)) return reversed_three_way(c);
         }
@@ -1785,7 +1980,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
 Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     if (view_on_) [[unlikely]]
         note_operator(op, l, r, loc);
-    auto builtin_scalar = [](const Type* t) { return (t->is_arith() || t->kind == TypeKind::Ptr) && !t->is_enum && !t->bf_of; };
+    auto builtin_scalar = [](const Type* t) { return (t->is_arith() || t->kind == TypeKind::Ptr) && !t->is_enum && !t->bf_of(); };
     if (!builtin_scalar(l->ty) || !builtin_scalar(r->ty))
         if (Expr* x = binary_class_operands(op, l, r, loc)) return x;
     if (op == ExprKind::LogAnd || op == ExprKind::LogOr) return bin(op, cmp_type(), condition(l), condition(r));
@@ -2003,6 +2198,36 @@ Expr* Parser::static_member_template_ref(const Vec<TemplateDef*>& tds, const Vec
     return nullptr;
 }
 
+bool Parser::restrict_param(const Type* pt, u32 name, u32 dflt) const {
+    if ((!pt->is_ptr() && pt->kind != TypeKind::Ref) || (pt->kind == TypeKind::Ref && pt->copy_in)
+        || pt->base->kind == TypeKind::Func)
+        return false;
+    usize end = dflt ? dflt - 1 : pos_;
+    while (end > 0 && toks_[end - 1].kind == Tok::RBrack)
+        for (int d = 0; end-- > 0;)
+            if (toks_[end].kind == Tok::RBrack) ++d;
+            else if (toks_[end].kind == Tok::LBrack && --d == 0) break;
+    return end > 0 && toks_[end - 1].kind == Tok::Ident && toks_[end - 1].sym == name
+        && (toks_[end - 1].suffix & SufRestrictName);
+}
+
+void Parser::rare_param(Var* v, const Type* pt, u32 name, u32 dflt) {
+    if ((param_rare_ & param_restrict_forms) && name) v->restrict_ptr = restrict_param(pt, name, dflt);
+    if (u32 extent = param_rare_ & ~param_restrict_forms) prog_.param_extents[v] = extent;
+    param_rare_ &= param_restrict_forms;
+}
+
+bool Parser::static_extent(usize end, u32 name) const {
+    usize at = end;
+    while (end > 0 && toks_[end - 1].kind == Tok::RBrack)
+        for (int d = 0; end-- > 0;)
+            if (toks_[end].kind == Tok::RBrack) ++d;
+            else if (toks_[end].kind == Tok::LBrack && --d == 0) break;
+    if (end == at || end == 0 || toks_[end - 1].kind != Tok::Ident || toks_[end - 1].sym != name) return false;
+    for (++end; toks_[end].kind == Tok::KwConst || toks_[end].kind == Tok::KwVolatile;) ++end;
+    return toks_[end].kind == Tok::KwStatic;
+}
+
 bool Parser::c_declares_const(usize k, bool spec_const) const {
     bool stars = false, pc = false;
     for (; toks_[k].kind == Tok::Star || toks_[k].kind == Tok::LParen; ) {
@@ -2044,7 +2269,8 @@ Type* Parser::qualified_type(Type* base, bool atomic) {
         t->ptr_cache = nullptr;
         t->quals = nullptr;
         if (!t->cv) t->unq = nullptr;
-        (atomic ? t->atomic : t->vol) = true;
+        if (atomic) t->atomic = true;
+        else t->vol = true;
     } else if (t->size != base->size) {
         t->size = base->size, t->align = base->align;
     }
@@ -2109,6 +2335,8 @@ Expr* Parser::atomic_struct_copy(Expr* l, Expr* r) {
 
 Type* Parser::unqualified_type(Type* t, bool atomic) {
     if (!(atomic ? t->atomic : t->vol)) return t;
+    if (atomic && t->vol)
+        if (Type* u = unqualified_type(t, false); u != t) return unqualified_type(u, true);
     for (const auto& kv : atomic ? atomic_types_ : volatile_types_)
         if (kv.second == t) return kv.first;
     return t;
@@ -2149,7 +2377,7 @@ Expr* Parser::atomic_rmw(ExprKind op, Expr* l, Expr* r, bool old, SrcLoc loc) {
     if (!one_insn) return atomic_cas_loop(op, l, r, old, loc);
     Var* p = new_temp(ptr(t), loc);
     Expr* seq = assign(var_ref(p, loc), addr_of(l));
-    Var* v = new_temp(t->is_ptr() ? long_type : t, loc);
+    Var* v = new_temp(t->is_ptr() ? long_type : unqualified_type(t, true), loc);
     seq = comma(seq, assign(var_ref(v, loc), cast(rvalue(r), v->ty)));
     Expr* x = cast(var_ref(v, loc), long_type);
     if (t->is_ptr())
@@ -2224,7 +2452,7 @@ Expr* Parser::fold_max0(Expr* v, SrcLoc loc) {
 
 Expr* Parser::ub_index(Expr* base, Expr* idx, SrcLoc loc) {
     Type* at = base->ty;
-    if (at->kind != TypeKind::Array || at->count <= 0 || at->vla || !fn_ || fn_->constexpr_kind >= 2 || in_runtime()
+    if (at->kind != TypeKind::Array || at->count <= 0 || at->vla() || !fn_ || fn_->constexpr_kind >= 2 || in_runtime()
         || !idx->ty->is_integer() || idx->kind == ExprKind::Int)
         return idx;
     if (base->kind == ExprKind::Member && base->a->ty->is_struct() && base->a->ty->sd) {
@@ -2244,7 +2472,7 @@ Expr* Parser::ub_index(Expr* base, Expr* idx, SrcLoc loc) {
 
 Expr* Parser::size_expr(Type* t) {
     if (!has_vla(t)) return int_lit(t->size, ulong_type);
-    Expr* n = t->vla ? cast(t->vla, ulong_type) : int_lit(t->count, ulong_type);
+    Expr* n = t->vla() ? cast(t->vla(), ulong_type) : int_lit(t->count, ulong_type);
     return bin(ExprKind::Mul, ulong_type, n, size_expr(t->base));
 }
 
@@ -2376,11 +2604,9 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
             Var* il = new_temp(r->ty, r->loc);
             Type* et = l->ty->base;
             Expr* set = bin(ExprKind::Assign, il->ty, var_ref(il, r->loc), r);
-            Expr* b = member(var_ref(il, r->loc), 0, ptr(et));
-            Expr* e = binary(
-                ExprKind::Add, member(var_ref(il, r->loc), 0, ptr(et)), member(var_ref(il, r->loc), 8, long_type),
-                r->loc
-            );
+            Type* pt = ptr(Types::qual(et, Type::cv_const));
+            Expr* b = member(var_ref(il, r->loc), 0, pt);
+            Expr* e = binary(ExprKind::Add, member(var_ref(il, r->loc), 0, pt), member(var_ref(il, r->loc), 8, long_type), r->loc);
             return comma(comma(set, lib_call(HookId::lib_range_assign, {l, b, e}, r->loc)), l);
         }
         if (r->ty->is_class())

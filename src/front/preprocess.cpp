@@ -40,6 +40,9 @@ struct Macro {
     bool variadic = false;
     bool has_va_opt = false;
     bool has_paste = false;
+    bool has_hash = false;
+    bool plain = false;
+    u32 reused = 0;
     u32 serial = 0;
     Vec<u32> params;
     Vec<Token> body;
@@ -50,7 +53,7 @@ struct MacroTable {
     struct Source {
         const u8* end;
         u32 nsym, str_base, lazy_base, nstr, nlazy;
-        bool spellings;
+        bool spellings, trusted;
     };
     struct Lazy {
         const u8* at;
@@ -133,25 +136,6 @@ struct MacroTable {
         return map;
     }
 };
-struct MacroArgs {
-    Vec<Vec<Token>> v;
-    usize n = 0;
-    usize size() const { return n; }
-    bool empty() const { return n == 0; }
-    Vec<Token>& operator[](usize k) { return v[k]; }
-    Vec<Token>& back() { return v[n - 1]; }
-    void add() {
-        if (n == v.size()) v.emplace_back();
-        else v[n].clear();
-        ++n;
-    }
-    void resize(usize k) {
-        while (n < k) add();
-        n = k;
-    }
-    void clear() { n = 0; }
-};
-
 void MacroTable::add_text(StringView text, LexResult& l, UnorderedSet<u32>& names) {
     text_at = text.data(), text_lx = &l;
     Vec<Lazy> add;
@@ -185,7 +169,7 @@ Macro* MacroTable::decode_text(u32 sym, const char* at) {
     rl.run();
     Macro m;
     usize k = 3;
-    static const u32 sym_va = interner().intern("__VA_ARGS__");
+    static const u32 sym_va = static_name("__VA_ARGS__");
     if (ln[8 + interner().name(sym).size()] == '(') {
         m.function_like = true;
         for (++k; v[k].kind != Tok::RParen; ++k)
@@ -564,6 +548,24 @@ const HeaderInt* find_header_int(StringView name) {
         {"AT_PHNUM", 5}, {"AT_PAGESZ", 6}, {"AT_BASE", 7}, {"AT_FLAGS", 8}, {"AT_ENTRY", 9}, {"AT_UID", 11},
         {"AT_EUID", 12}, {"AT_GID", 13}, {"AT_EGID", 14}, {"AT_PLATFORM", 15}, {"AT_HWCAP", 16}, {"AT_CLKTCK", 17},
         {"AT_SECURE", 23}, {"AT_RANDOM", 25}, {"AT_HWCAP2", 26}, {"AT_EXECFN", 31}, {"AT_SYSINFO_EHDR", 33},
+#if defined(FTL_ARCH_A64)
+        {"HWCAP_FP", 1LL << 0}, {"HWCAP_ASIMD", 1LL << 1}, {"HWCAP_EVTSTRM", 1LL << 2}, {"HWCAP_AES", 1LL << 3},
+        {"HWCAP_PMULL", 1LL << 4}, {"HWCAP_SHA1", 1LL << 5}, {"HWCAP_SHA2", 1LL << 6}, {"HWCAP_CRC32", 1LL << 7},
+        {"HWCAP_ATOMICS", 1LL << 8}, {"HWCAP_FPHP", 1LL << 9}, {"HWCAP_ASIMDHP", 1LL << 10},
+        {"HWCAP_CPUID", 1LL << 11}, {"HWCAP_ASIMDRDM", 1LL << 12}, {"HWCAP_JSCVT", 1LL << 13},
+        {"HWCAP_FCMA", 1LL << 14}, {"HWCAP_LRCPC", 1LL << 15}, {"HWCAP_DCPOP", 1LL << 16}, {"HWCAP_SHA3", 1LL << 17},
+        {"HWCAP_SM3", 1LL << 18}, {"HWCAP_SM4", 1LL << 19}, {"HWCAP_ASIMDDP", 1LL << 20},
+        {"HWCAP_SHA512", 1LL << 21}, {"HWCAP_SVE", 1LL << 22}, {"HWCAP_ASIMDFHM", 1LL << 23},
+        {"HWCAP_DIT", 1LL << 24}, {"HWCAP_USCAT", 1LL << 25}, {"HWCAP_ILRCPC", 1LL << 26},
+        {"HWCAP_FLAGM", 1LL << 27}, {"HWCAP_SSBS", 1LL << 28}, {"HWCAP_SB", 1LL << 29}, {"HWCAP_PACA", 1LL << 30},
+        {"HWCAP_PACG", 1LL << 31}, {"HWCAP2_DCPODP", 1LL << 0}, {"HWCAP2_SVE2", 1LL << 1},
+        {"HWCAP2_SVEAES", 1LL << 2}, {"HWCAP2_SVEPMULL", 1LL << 3}, {"HWCAP2_SVEBITPERM", 1LL << 4},
+        {"HWCAP2_SVESHA3", 1LL << 5}, {"HWCAP2_SVESM4", 1LL << 6}, {"HWCAP2_FLAGM2", 1LL << 7},
+        {"HWCAP2_FRINT", 1LL << 8}, {"HWCAP2_SVEI8MM", 1LL << 9}, {"HWCAP2_SVEF32MM", 1LL << 10},
+        {"HWCAP2_SVEF64MM", 1LL << 11}, {"HWCAP2_SVEBF16", 1LL << 12}, {"HWCAP2_I8MM", 1LL << 13},
+        {"HWCAP2_BF16", 1LL << 14}, {"HWCAP2_DGH", 1LL << 15}, {"HWCAP2_RNG", 1LL << 16}, {"HWCAP2_BTI", 1LL << 17},
+        {"HWCAP2_MTE", 1LL << 18},
+#endif
         {"AT_MINSIGSTKSZ", 51}, {"MREMAP_MAYMOVE", 1}, {"MREMAP_FIXED", 2}, {"RLIMIT_CPU", 0}, {"RLIMIT_FSIZE", 1},
         {"RLIMIT_DATA", 2}, {"RLIMIT_STACK", 3}, {"RLIMIT_CORE", 4}, {"RLIMIT_NOFILE", 7}, {"RLIMIT_AS", 9},
         {"RLIMIT_RSS", 5}, {"RLIMIT_NPROC", 6}, {"RLIMIT_MEMLOCK", 8}, {"RLIMIT_LOCKS", 10}, {"RLIMIT_SIGPENDING", 11},
@@ -751,11 +753,6 @@ const HeaderInt* find_header_int(StringView name) {
     for (u16 i = idx.head[bucket(name.data())]; i; i = idx.next[i - 1])
         if (name == entry(i - 1).n) return &entry(i - 1);
     return nullptr;
-}
-
-i64 logical_line(u32 line) {
-    const LineMapEntry* e = line_map_find(lex_options.line_map, line);
-    return e ? i64(line) - e->first + e->orig_line : line;
 }
 
 namespace {
@@ -970,6 +967,13 @@ bool pp_header_gated_name(StringView n) {
     }();
     return n.starts_with("atomic_") || names.contains(String(n));
 }
+bool pp_library_defined_name(StringView n) {
+    //@names-reported
+    static constexpr StringView starts[] = {"M_", "PRI", "SCN", "_mm", "_MM_", "_CMP_", "_SIDD_", "_cvt", "__ftl_", "__FTL_",
+                                            "pthread_cleanup_", "alloca", "_setjmp", "_longjmp"};
+    //@end
+    return any_of(starts, [&](StringView p) { return n.starts_with(p); });
+}
 
 bool pp_header_name(StringView n) {
     if (n.size() < 3 || !((n[0] >= 'A' && n[0] <= 'Z') || n[0] == '_')) return false;
@@ -990,7 +994,74 @@ struct TokenSpan {
     TokenSpan(const Token* b, usize c) : p(b), n(c) {}
     const Token& operator[](usize i) const { return p[i]; }
     usize size() const { return n; }
+    bool empty() const { return n == 0; }
+    const Token* begin() const { return p; }
+    const Token* end() const { return p + n; }
 };
+struct TokenList : TokenSpan {
+    using TokenSpan::TokenSpan;
+};
+struct MacroArgs {
+    Vec<TokenList> v;
+    Vec<Token> own, tail;
+    Vec<Vec<Token>> pre;
+    void clear() { v.clear(), own.clear(); }
+    void add(const Token* p, usize n) { v.push_back(TokenList(p, n)); }
+    void resize(usize k) {
+        while (v.size() < k) add(nullptr, 0);
+        while (v.size() > k) v.pop_back();
+    }
+    usize size() const { return v.size(); }
+    bool empty() const { return v.empty(); }
+    TokenList& operator[](usize k) { return v[k]; }
+    TokenList& back() { return v.back(); }
+};
+
+#ifdef __SSE2__
+struct TokenPlace {
+    __m128i at, keep = _mm_set_epi32(-1, 0, 0, int(0xff00ffff));
+    explicit TokenPlace(const Token& t) : at(_mm_set_epi32(0, int(t.col), int(t.line), 0)) {}
+    void put(Token* d, const Token& t) const {
+        __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&t));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm_or_si128(_mm_and_si128(x, keep), at));
+        d->ival = t.ival;
+    }
+};
+inline void put_token(Token* d, const Token& t) {
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm_loadu_si128(reinterpret_cast<const __m128i*>(&t)));
+    d->ival = t.ival;
+}
+inline void put_token(Token* d, const Token& t, bool space) {
+    __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&t));
+    x = _mm_andnot_si128(_mm_cvtsi32_si128(int(0xff000000)), x);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(d), _mm_or_si128(x, _mm_cvtsi32_si128(int(u32(space) << 24))));
+    d->ival = t.ival;
+}
+#else
+struct TokenPlace {
+    u32 line, col;
+    explicit TokenPlace(const Token& t) : line(t.line), col(t.col) {}
+    void put(Token* d, const Token& t) const {
+        *d = t;
+        d->line = line, d->col = col, d->line_start = false;
+    }
+};
+inline void put_token(Token* d, const Token& t) { *d = t; }
+inline void put_token(Token* d, const Token& t, bool space) {
+    *d = t;
+    d->space = space;
+}
+#endif
+inline void append_tokens(Vec<Token>& v, const Token* p, usize n, bool lead) {
+    if (n > 12) {
+        usize first = v.size();
+        v.insert(v.end(), p, p + n);
+        if (lead) v[first].space = true;
+        return;
+    }
+    put_token(&v.emplace_back(), *p, lead || p->space);
+    for (const Token* e = p + n; ++p < e;) put_token(&v.emplace_back(), *p);
+}
 
 static void spell_char(String& r, char c, char quote) {
     if (c == quote || c == '\\') {
@@ -1057,6 +1128,8 @@ String spell_text(const LexResult& lx, const Token& t) {
     }
 }
 
+constexpr bool is_keyword(Tok k) { return k >= Tok::KwInt && k <= Tok::KwNoexcept; }
+
 struct Preprocessor {
     TokenSpan in;
     UnorderedMap<u32, u32> alt_spellings;
@@ -1092,7 +1165,7 @@ struct Preprocessor {
     MacroArgs& take_args() {
         if (arg_depth == arg_frames.size()) arg_frames.push_back(std::make_unique<MacroArgs>());
         MacroArgs& a = *arg_frames[arg_depth++];
-        a.n = 0;
+        a.clear();
         return a;
     }
     void give_args() { --arg_depth; }
@@ -1132,7 +1205,6 @@ struct Preprocessor {
     bool args_from_source = false;
     u32 kw_marker = 0;
     u32 macro_serial = 0;
-    static bool is_keyword(Tok k) { return k >= Tok::KwInt && k <= Tok::KwNoexcept; }
     static u32 name_sym(const Token& t) {
         if (t.kind == Tok::Ident) return t.sym;
         return is_keyword(t.kind) ? u32(t.kind) - kw_base : ~0u;
@@ -1151,8 +1223,13 @@ struct Preprocessor {
     };
     Vec<LineState> line_states;
     Vec<Pair<u32, Pair<bool, Macro>>> pushed_macros;
-    static StringView map_file(u32 line) {
-        const LineMapEntry* e = line_map_find(lex_options.line_map, line);
+    const Vec<LineMapEntry>* line_map() const { return trial ? &program_files->map : lex_options.line_map; }
+    i64 logical_line(u32 line) const {
+        const LineMapEntry* e = line_map_find(line_map(), line);
+        return e ? i64(line) - e->first + e->orig_line : line;
+    }
+    StringView map_file(u32 line) const {
+        const LineMapEntry* e = line_map_find(line_map(), line);
         const char* df = diag_file();
         return e && !(df && e->file == df) ? StringView(e->file) : StringView();
     }
@@ -1166,8 +1243,8 @@ struct Preprocessor {
     u32 use_line(const Token& t) const {
         if (t.line <= expansion_line) return expansion_line;
         if (!program_files) return t.line;
-        const LineMapEntry* e = line_map_find(lex_options.line_map, t.line);
-        return e == line_map_find(lex_options.line_map, expansion_line) ? t.line : expansion_line;
+        const LineMapEntry* e = line_map_find(line_map(), t.line);
+        return e == line_map_find(line_map(), expansion_line) ? t.line : expansion_line;
     }
     bool exc_coro_body = false;
     bool exc_lib_body = false;
@@ -1198,7 +1275,7 @@ struct Preprocessor {
         if (!t) {
             if (!macros.predefined) predefine_core();
             predefine_flags();
-            if (!lx.deferred_macros.empty() && in.size()) {
+            if (!lx.deferred_macros.empty() && !in.empty()) {
                 macros.text_line = lx.deferred_line;
                 macros.add_text(lx.deferred_macros, lx, user_macros);
             }
@@ -1259,7 +1336,7 @@ struct Preprocessor {
         return v[binary];
     }
     const HeaderInt* limit(u32 sym) const {
-        static const u32 eval = interner().intern("FLT_EVAL_METHOD");
+        static const u32 eval = static_name("FLT_EVAL_METHOD");
         if (sym == eval && !lex_options.cxx && !std::ranges::contains(lx.includes, "float.h")) return nullptr;
         const HeaderInt* c = pp_limit(sym);
         if (!c) return c;
@@ -1338,12 +1415,12 @@ struct Preprocessor {
         macros[interner().intern(n)] = std::move(m);
     }
     void gnu_source(u32 name) {
-        static const u32 want = interner().intern("_GNU_SOURCE");
+        static const u32 want = static_name("_GNU_SOURCE");
         if (name == want && !lex_options.cxx && std::ranges::contains(lx.includes, "string.h"))
             text_macros("strerror_r __ftl_strerror_gnu\n", true);
     }
     void floatn_limits(u32 name) {
-        static const u32 want = interner().intern("__STDC_WANT_IEC_60559_TYPES_EXT__");
+        static const u32 want = static_name("__STDC_WANT_IEC_60559_TYPES_EXT__");
         if (name != want || lex_options.cxx || !std::ranges::contains(lx.includes, "float.h")) return;
         String text;
         static const char* const fields[][2] = {{"MANT_DIG", "MANT_DIG"}, {"DIG", "DIG"}, {"MIN_EXP", "MIN_EXP"},
@@ -1390,6 +1467,7 @@ struct Preprocessor {
         for (const Token& t : raw) {
             if (t.kind == Tok::Eof) break;
             if (t.line_start) {
+                if (note) unit_change(t.sym);
                 m = &macros[t.sym];
                 *m = Macro{};
                 if (note) note_macro(t.sym);
@@ -1650,7 +1728,18 @@ struct Preprocessor {
     }
 
     String spell(const Token& t) const { return spell_text(lx, t); }
+    static constexpr Array<u8, 256> escape_size = [] {
+        Array<u8, 256> a{};
+        for (usize c = 0; c < 256; ++c) a[c] = c == '"' || c == '\\' || (c >= 7 && c <= 13) ? 1 : c < 0x20 || c == 0x7f ? 3 : 0;
+        return a;
+    }();
     usize spelled_size(const Token& t) {
+        if (t.kind == Tok::StrLit && !t.spelling) {
+            const String& s = lx.strings[t.str];
+            usize n = s.size() + (t.suffix & SufWide ? 3 : t.suffix & SufStr8 ? 4 : 2);
+            for (char c : s) n += escape_size[u8(c)];
+            return n;
+        }
         if (t.kind == Tok::PluginLit) return lx.lits[t.str].spelling.size();
         if (t.kind == Tok::Ident) return t.spelling ? lx.strings[t.spelling - 1].size() : interner().name(t.sym).size();
         if (is_keyword(t.kind)) return interner().name(u32(t.kind) - kw_base).size();
@@ -1669,15 +1758,55 @@ struct Preprocessor {
         }
         return spell(t).size();
     }
-    bool gap(const Token& a, const Token& b) { return b.line != a.line || b.col > a.col + spelled_size(a); }
-    static bool udl_suffix_of(const Vec<Token>& arg, usize k) {
+    usize spell_size(const Token& t) {
+        if (!t.spelling && t.kind == Tok::Ident) return interner().name(t.sym).size();
+        if (!t.spelling && !t.suffix && t.kind >= Tok::LParen && t.kind < Tok::Hash) return std::strlen(token_name(t.kind));
+        return t.kind == Tok::StrLit && !t.spelling ? spelled_size(t) : spell(t).size();
+    }
+    bool gap(const Token& a, const Token& b) {
+        if (b.line == a.line && b.col <= a.col + (a.kind == Tok::Ident || (a.kind >= Tok::LParen && a.kind <= Tok::Hash) ? 1
+                                                  : a.kind == Tok::StrLit && !a.spelling ? lx.strings[a.str].size() + 2 : 0))
+            return false;
+        return b.line != a.line || b.col > a.col + spelled_size(a) + global_std_text(b).size();
+    }
+    static constexpr usize udl_operator_size = 10;
+    bool gap_before(const TokenSpan& seq, usize k) {
+        const Token &a = seq[k - 1], &b = seq[k];
+        if (!udl_suffix_of(seq, k - 1)) return gap(a, b);
+        usize name = interner().name(a.sym).size(), suffix = name - min(name, udl_operator_size);
+        return b.line != a.line || b.col > a.col + spelled_size(seq[k - 2]) + suffix + global_std_text(b).size();
+    }
+    static bool udl_suffix_of(const TokenSpan& arg, usize k) {
         if (k == 0 || arg[k].kind != Tok::Ident || arg[k].line != arg[k - 1].line || arg[k].col != arg[k - 1].col)
             return false;
         Tok p = arg[k - 1].kind;
         return (p == Tok::StrLit || p == Tok::CharLit || p == Tok::IntLit || p == Tok::FloatLit)
             && interner().name(arg[k].sym).starts_with("operator\"\"");
     }
-    Token stringify(const Vec<Token>& arg, const Token& at) {
+    template <class Out>
+    void add_spelling(Out& s, const Token& t) const {
+        if (!t.spelling && t.kind == Tok::Ident) s += interner().name(t.sym);
+        else if (!t.spelling && !t.suffix && t.kind >= Tok::LParen && t.kind < Tok::Hash) s += StringView(token_name(t.kind));
+        else if (t.kind == Tok::PPNumber || (t.spelling && (t.kind == Tok::StrLit || t.kind == Tok::CharLit || t.kind == Tok::FloatLit)))
+            s += StringView(lx.strings[t.kind == Tok::PPNumber ? t.str : t.spelling - 1]);
+        else s += StringView(spell(t));
+    }
+    struct Spelling {
+        char buf[120];
+        usize n = 0;
+        String big;
+        void operator+=(StringView t) {
+            if (big.empty() && n + t.size() <= sizeof buf) {
+                std::memcpy(buf + n, t.data(), t.size());
+                n += t.size();
+                return;
+            }
+            if (big.empty()) big.assign(buf, n);
+            big += t;
+        }
+        StringView view() const { return big.empty() ? StringView(buf, n) : StringView(big); }
+    };
+    Token stringify(const TokenSpan& arg, const Token& at) {
         String s;
         for (usize k = 0; k < arg.size(); ++k) {
             bool suffix = udl_suffix_of(arg, k);
@@ -1688,7 +1817,8 @@ struct Preprocessor {
                 s += lx.lits[arg[k].str].spelling;
                 k += lx.lits[arg[k].str].ntok;
             } else {
-                s += spell(arg[k]);
+                s += global_std_text(arg[k]);
+                add_spelling(s, arg[k]);
             }
         }
         Token t = at;
@@ -1757,7 +1887,9 @@ struct Preprocessor {
                 return t;
             }
         }
-        String s = spell(a) + spell(b);
+        Spelling both;
+        add_spelling(both, a), add_spelling(both, b);
+        StringView s = both.view();
         Token t = a;
         t.spelling = 0;
         if (ucn_ident(a) || ucn_ident(b) || (!s.empty() && u8(s[0]) >= 0x80)) {
@@ -1767,9 +1899,9 @@ struct Preprocessor {
                 t.kind = Tok::Ident;
                 t.sym = toks[0].sym;
                 t.suffix &= u8(~SufPainted);
-                if (s.find('\\') != String::npos) {
+                if (s.find('\\') != StringView::npos) {
                     t.spelling = u32(lx.strings.size()) + 1;
-                    lx.strings.push_back(std::move(s));
+                    lx.strings.push_back(String(s));
                 }
                 lx.pasted_syms.push_back(t.sym);
                 return t;
@@ -1788,7 +1920,7 @@ struct Preprocessor {
             t.kind = Tok::PPNumber;
             t.suffix = 0;
             t.str = u32(lx.strings.size());
-            lx.strings.push_back(std::move(s));
+            lx.strings.push_back(String(s));
         } else if (s == "##" || s == "%:%:") {
             t.kind = Tok::Hash;
             t.suffix = s[0] == '#' ? SufHashHash : u8(SufHashHash) | SufDigraph;
@@ -1813,7 +1945,7 @@ struct Preprocessor {
         }
         return true;
     }
-    [[gnu::noinline]] Token pasted_other(const Token& a, const Token& b, const String& s) {
+    [[gnu::noinline]] Token pasted_other(const Token& a, const Token& b, StringView s) {
         Vec<Token> toks;
         if (!s.empty()) lex_code(s, a.loc(), lx, toks);
         bool two = toks.size() == 2 && lex_options.cxx && (s == "<=>" || s == "->*" || s == ".*");
@@ -2007,9 +2139,13 @@ struct Preprocessor {
     i64 query_value(StringView q, const String& arg, bool angled) const {
         i64 r = 0;
         if (q.starts_with("__has_include")) {
-            if (program_files
-                && program_files->has_include(program_files->resolver, cur_file, arg, angled, q.ends_with("_next")))
-                return 1;
+            if (program_files) {
+                static Mutex mu;
+                std::unique_lock<Mutex> lock(mu, std::defer_lock);
+                if (trial) lock.lock();
+                if (program_files->has_include(program_files->resolver, cur_file, arg, angled, q.ends_with("_next")))
+                    return 1;
+            }
             r = builtin_header(arg, lex_options.cxx) && arg != "strstream";
         } else if (q == "__has_c_attribute" || q == "__has_cpp_attribute") {
             usize colons = arg.find("::");
@@ -2032,6 +2168,7 @@ struct Preprocessor {
                     if (a == n) r = val;
             }
         } else if (q == "__has_ftlc_plugin") {
+            end_trial();
             r = Plugin::find(arg) != nullptr;
         } else if (q == "__has_builtin") {
             static const char* const lacks[] = {"__builtin_shufflevector", "__builtin_convertvector",
@@ -2106,7 +2243,7 @@ struct Preprocessor {
     bool eval_condition() {
         ce_at = in[i - 1].loc();
         ce_check = strict_directives && !map_file(ce_at.line).starts_with("/usr/");
-        Vec<Token> raw;
+        Vec<Token>& raw = take_seq();
         while (!at_line_end()) {
             const Token& t = in[i];
             if (t.kind == Tok::Ident && t.sym == sym_defined) {
@@ -2125,8 +2262,9 @@ struct Preprocessor {
                 raw.push_back(v);
                 continue;
             }
-            static const u32 sym_has_embed = interner().intern("__has_embed");
+            static const u32 sym_has_embed = static_name("__has_embed");
             if (program_files && t.kind == Tok::Ident && t.sym == sym_has_embed && in[i + 1].kind == Tok::LParen) {
+                end_trial();
                 i += 2;
                 bool angle;
                 String name = header_operand(&angle);
@@ -2179,8 +2317,10 @@ struct Preprocessor {
             ++i;
         }
         in_condition = true;
-        cond_toks = expand_tokens(raw);
+        cond_toks.clear();
+        expand_into(raw, cond_toks);
         in_condition = false;
+        give_seq();
         if (!lx.lits.empty())
             for (const Token& x : cond_toks)
                 if (x.kind == Tok::PluginLit)
@@ -2221,15 +2361,27 @@ struct Preprocessor {
     }
 
     Vec<SrcLoc> open_ifs;
+    Vec<u8> had_else;
+    bool group_else = false;
+    void open_if(SrcLoc loc) {
+        open_ifs.push_back(loc);
+        had_else.resize(open_ifs.size());
+        had_else.back() = group_else;
+    }
+    void next_branch(StringView d, SrcLoc loc) {
+        if (group_else && strict_directives) fatal(loc, "#{} after #else", d);
+        group_else |= d == "else";
+    }
     void end_of_input_in_group(SrcLoc open) const {
         if (strict_directives) fatal(open, "unterminated conditional directive (no matching #endif)");
     }
     bool skip_group(SrcLoc open, bool to_endif = false) {
-        static const u32 s_if = interner().intern("if"), s_ifdef = interner().intern("ifdef"),
-                         s_ifndef = interner().intern("ifndef"), s_endif = interner().intern("endif"),
-                         s_else = interner().intern("else"), s_elif = interner().intern("elif"),
-                         s_elifdef = interner().intern("elifdef"), s_elifndef = interner().intern("elifndef");
+        static const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
+                         s_ifndef = static_name("ifndef"), s_endif = static_name("endif"),
+                         s_else = static_name("else"), s_elif = static_name("elif"),
+                         s_elifdef = static_name("elifdef"), s_elifndef = static_name("elifndef");
         int depth = 0;
+        u64 nested_else = 0;
         while (in[i].kind != Tok::Eof) {
             const Token* t = &in[i];
             while (t->kind != Tok::Eof && !(t->kind == Tok::Hash && t->line_start)) ++t;
@@ -2241,13 +2393,20 @@ struct Preprocessor {
             if (!open_reads.empty() && (n == s_if || n == s_ifdef || n == s_ifndef || n == s_elif || n == s_elifdef || n == s_elifndef))
                 note_tests(i + 1, n != s_if && n != s_elif);
             if (n == s_if || n == s_ifdef || n == s_ifndef) {
-                ++depth;
+                if (++depth <= 64) nested_else &= ~(u64(1) << (depth - 1));
             } else if (n == s_endif) {
                 if (depth-- == 0) {
                     skip_line();
                     return false;
                 }
-            } else if (depth > 0 || to_endif || (n != s_else && n != s_elif && n != s_elifdef && n != s_elifndef)) {
+            } else if (n != s_else && n != s_elif && n != s_elifdef && n != s_elifndef) {
+            } else if (depth > 0) {
+                if (strict_directives && depth <= 64) {
+                    u64 bit = u64(1) << (depth - 1);
+                    if (nested_else & bit) fatal(in[i].loc(), "#{} after #else", interner().name(n));
+                    if (n == s_else) nested_else |= bit;
+                }
+            } else if (next_branch(interner().name(n), in[i].loc()); to_endif) {
             } else if (n == s_else) {
                 skip_line();
                 return true;
@@ -2296,6 +2455,7 @@ struct Preprocessor {
         return name;
     }
     void embed(SrcLoc loc) {
+        end_trial();
         if (in_args) fatal(loc, "#embed among a macro's arguments is not supported by FTLC yet");
         if (at_line_end()
             || (in[i].kind != Tok::StrLit && !(program_files && (in[i].kind == Tok::Lt || in[i].kind == Tok::Ident))))
@@ -2346,9 +2506,9 @@ struct Preprocessor {
             fatal(loc, "cannot #embed the device '{}' without limit(N)", path);
         if (FILE* f = found ? std::fopen(path.c_str(), "rb") : nullptr) {
             char buf[65536];
-            usize want = limit >= 0 && !S_ISREG(st.st_mode) ? usize(limit) : ~usize{0};
+            usize want = limit >= 0 && (!S_ISREG(st.st_mode) || !Track::on()) ? usize(limit) : ~usize{0};
             if (S_ISREG(st.st_mode) && st.st_size > 0)
-                bytes.resize_and_overwrite(usize(st.st_size),
+                bytes.resize_and_overwrite(min(usize(st.st_size), want),
                                            [&](char* to, usize n) { return std::fread(to, 1, n, f); });
             for (usize n; bytes.size() < want
                  && (n = std::fread(buf, 1, min(sizeof buf, want - bytes.size()), f)) > 0;)
@@ -2392,11 +2552,11 @@ struct Preprocessor {
     }
 
     static bool has_query(u32 sym) {
-        static const u32 queries[] = {interner().intern("__has_include"), interner().intern("__has_include_next"),
-            interner().intern("__has_c_attribute"), interner().intern("__has_cpp_attribute"),
-            interner().intern("__has_builtin"), interner().intern("__has_attribute"),
-            interner().intern("__has_feature"), interner().intern("__has_extension"), interner().intern("__has_embed"),
-            interner().intern("__has_ftlc_plugin")};
+        static const u32 queries[] = {static_name("__has_include"), static_name("__has_include_next"),
+            static_name("__has_c_attribute"), static_name("__has_cpp_attribute"),
+            static_name("__has_builtin"), static_name("__has_attribute"),
+            static_name("__has_feature"), static_name("__has_extension"), static_name("__has_embed"),
+            static_name("__has_ftlc_plugin")};
         return std::ranges::contains(queries, sym);
     }
     Vec<u8> builtin_named;
@@ -2425,6 +2585,7 @@ struct Preprocessor {
         return sym;
     }
     String directive_text() {
+        end_trial();
         String msg;
         auto stray_after = [&](usize k, u32 to) {
             StringView ln;
@@ -2460,7 +2621,8 @@ struct Preprocessor {
         while (!msg.empty() && msg.back() == ' ') msg.pop_back();
         return msg;
     }
-    [[gnu::noinline]] void pp_message(SrcLoc loc, int level, String msg) {
+    [[gnu::noinline]] void pp_message(SrcLoc loc, int level, String msg) const {
+        end_trial();
         if (level == 2) {
             error(loc, "{}", msg);
             return;
@@ -2508,8 +2670,8 @@ struct Preprocessor {
     }
     bool pp_message_pragma() {
         usize at = i;
-        static const u32 sym_gcc = interner().intern("GCC"), sym_message = interner().intern("message"),
-                         sym_warning = interner().intern("warning"), sym_error = interner().intern("error");
+        static const u32 sym_gcc = static_name("GCC"), sym_message = static_name("message"),
+                         sym_warning = static_name("warning"), sym_error = static_name("error");
         bool gcc = in[i].sym == sym_gcc && !in[i + 1].line_start && in[i + 1].kind == Tok::Ident;
         u32 what = in[gcc ? i + 1 : i].sym;
         if (!((what == sym_message && !gcc) || (gcc && (what == sym_warning || what == sym_error)))) return false;
@@ -2615,10 +2777,21 @@ struct Preprocessor {
             while (in[body_end].kind != Tok::Eof && !in[body_end].line_start) ++body_end;
             m.body.assign(&in[i], &in[i] + (body_end - i));
             i = body_end;
-            for (usize k = 1; k < m.body.size(); ++k) m.body[k].space = gap(m.body[k - 1], m.body[k]);
+            for (usize k = 1; k < m.body.size(); ++k) m.body[k].space = gap_before(m.body, k);
+            if (strict_directives && m.function_like) {
+                static const u32 sym_asm = static_name("__ASSEMBLER__"), sym_va_opt = static_name("__VA_OPT__");
+                for (usize k = 0; k < m.body.size(); ++k) {
+                    if (m.body[k].kind != Tok::Hash) continue;
+                    if (hash_hash_at(m.body, k)) ++k;
+                    else if ((k + 1 == m.body.size()
+                              || (name_sym(m.body[k + 1]) != sym_va_opt && !contains(m.params, name_sym(m.body[k + 1]))))
+                             && !macros.find(sym_asm))
+                        fatal(m.body[k].loc(), "'#' is not followed by a macro parameter");
+                }
+            }
             if (strict_directives && m.body.size() > 1) {
                 usize last = m.body.size() - 2, hh = hash_hash_at(m.body, 0) ? 0 : hash_hash_at(m.body, last) ? last : ~usize{0};
-                static const u32 sym_asm = interner().intern("__ASSEMBLER__");
+                static const u32 sym_asm = static_name("__ASSEMBLER__");
                 if (hh != ~usize{0} && !macros.find(sym_asm))
                     warning(Warn::InvalidPaste, m.body[hh].loc(), "'##' cannot appear at either end of a macro expansion");
             }
@@ -2629,12 +2802,17 @@ struct Preprocessor {
                         t.kind = Tok::Ident;
                     }
             static const u32 exc_coro_syms[] = {S_throw, S_try,
-                                                interner().intern("co_await"), interner().intern("co_yield"),
-                                                interner().intern("co_return"), S_contract_assert,
+                                                static_name("co_await"), static_name("co_yield"),
+                                                static_name("co_return"), S_contract_assert,
                                                 S_pre, S_post};
+            static const u64 exc_coro_bits = [] {
+                u64 b = 0;
+                for (u32 w : exc_coro_syms) b |= u64{1} << (w & 63);
+                return b;
+            }();
             for (const Token& t : m.body)
                 if (t.kind == Tok::Ident && !exc_lib_body) {
-                    if (!exc_coro_body)
+                    if (!exc_coro_body && (exc_coro_bits >> (t.sym & 63) & 1))
                         for (u32 w : std::span(exc_coro_syms).first(lex_options.cxx ? exc_cxx_words : exc_c_words))
                             exc_coro_body |= t.sym == w;
                     if (lex_options.cxx && exc_library_word(t.sym)) exc_coro_body = exc_lib_body = true;
@@ -2663,13 +2841,17 @@ struct Preprocessor {
         } else if (d == "ifdef" || d == "ifndef") {
             bool defined = is_defined(directive_name(d, loc));
             skip_line();
-            if (defined == (d == "ifdef") || skip_group(loc)) open_ifs.push_back(loc);
+            group_else = false;
+            if (defined == (d == "ifdef") || skip_group(loc)) open_if(loc);
         } else if (d == "if") {
-            if (eval_condition() || skip_group(loc)) open_ifs.push_back(loc);
+            group_else = false;
+            if (eval_condition() || skip_group(loc)) open_if(loc);
         } else if (d == "else" || d == "elif" || d == "elifdef" || d == "elifndef") {
             if (open_ifs.empty() && strict_directives)
                 fatal(loc, "#{} without #if", d);
             SrcLoc open = open_ifs.empty() ? loc : open_ifs.back();
+            group_else = !open_ifs.empty() && had_else[open_ifs.size() - 1];
+            next_branch(d, loc);
             if (!open_ifs.empty()) open_ifs.pop_back();
             skip_line();
             skip_group(open, true);
@@ -2698,7 +2880,7 @@ struct Preprocessor {
         } else if (d == "pragma" && !at_line_end() && in[i].kind == Tok::Ident && pp_message_pragma()) {
             skip_line();
         } else if (d == "pragma") {
-            static const u32 sym_once = interner().intern("once");
+            static const u32 sym_once = static_name("once");
             if (program_files && !at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_once)
                 once[program_files->id[cur_file]] = 1;
             auto pragma_operator = [&](Token t, String text) {
@@ -2716,7 +2898,7 @@ struct Preprocessor {
                 t.kind = Tok::RParen;
                 dst->push_back(t);
             };
-            static const u32 sym_gcc = interner().intern("GCC"), sym_unroll = interner().intern("unroll");
+            static const u32 sym_gcc = static_name("GCC"), sym_unroll = static_name("unroll");
             if (!at_line_end() && in[i].kind == Tok::Ident && (interner().name(in[i].sym) == "pack" || interner().name(in[i].sym) == "ms_struct")) {
                 String text;
                 for (; !at_line_end(); ++i) text += spell(in[i]);
@@ -2785,15 +2967,41 @@ struct Preprocessor {
         expand_into(seq, res);
         return res;
     }
-    bool expand_into(const Vec<Token>& seq, Vec<Token>& res, bool* tail = nullptr) {
+    bool may_expand(const Token& t) const {
+        return t.kind == Tok::Ident ? is_macro_or_builtin(t.sym) : kw_macros && is_keyword(t.kind);
+    }
+    struct Names {
+        const u8* may;
+        usize n;
+        u32 also;
+        bool keywords;
+        explicit Names(const Preprocessor& p)
+            : may(p.maybe_macro.data()), n(p.use_filter ? p.maybe_macro.size() : 0),
+              also(p.in_condition ? p.sym_defined : ~0u), keywords(p.kw_macros) {}
+        [[gnu::always_inline]] bool has(const Token& t) const {
+            return t.kind == Tok::Ident ? !n || (t.sym < n && may[t.sym]) || t.sym == also : keywords && is_keyword(t.kind);
+        }
+    };
+    bool expand_token(const Token& t, const TokenList& seq, usize& k) {
+        return t.kind == Tok::Ident ? try_expand_from(t, seq, k) : try_expand_keyword(t, seq, k);
+    }
+    bool expand_into(const TokenList& seq, Vec<Token>& res, bool* tail = nullptr) {
         Vec<Token>* saved = dst;
         dst = &res;
+        if (incomplete_dst == dst) incomplete_dst = nullptr;
         usize start = res.size(), had = start;
         bool carry = false, lead_empty = false;
         for (usize k = 0; k < seq.size(); ++k) {
+            const Names names(*this);
+            if (!names.has(seq[k])) {
+                put_token(&res.emplace_back(), seq[k], carry || seq[k].space);
+                carry = false;
+                while (++k < seq.size() && !names.has(seq[k])) put_token(&res.emplace_back(), seq[k]);
+                had = res.size();
+                if (k == seq.size()) break;
+            }
             const Token& t = seq[k];
-            if ((t.kind == Tok::Ident && is_macro_or_builtin(t.sym) && try_expand_from(t, seq, k))
-                || (kw_macros && is_keyword(t.kind) && try_expand_keyword(t, seq, k))) {
+            if (expand_token(t, seq, k)) {
                 if (res.size() == had) {
                     if (had == start && !lead_empty) lead_empty = true;
                     else carry |= t.space;
@@ -2804,8 +3012,8 @@ struct Preprocessor {
                 had = res.size();
                 continue;
             }
-            res.push_back(t);
-            if (carry) res.back().space = true, carry = false;
+            append_tokens(res, &t, 1, carry);
+            carry = false;
             had = res.size();
         }
         dst = saved;
@@ -2825,17 +3033,22 @@ struct Preprocessor {
     }
     static constexpr usize info_max_params = 127;
     static constexpr int pre_max_params = 64;
+    static constexpr usize plain_max_params = 16;
     void prepare(Macro& m) {
         if (m.params.size() >= info_max_params) return;
-        static const u32 sym_va_opt = interner().intern("__VA_OPT__");
+        static const u32 sym_va_opt = static_name("__VA_OPT__");
         m.info.resize(m.body.size());
+        u32 seen = 0;
         for (usize j = 0; j < m.body.size(); ++j) {
             const Token& t = m.body[j];
             int pi = t.kind == Tok::Ident ? param_index(m, t) : -1;
             m.info[j] = u8(pi + 1) | (t.kind == Tok::Hash && hash_hash_at(m.body, j) ? 0x80 : 0);
             m.has_paste |= (m.info[j] & 0x80) != 0;
             m.has_va_opt |= t.kind == Tok::Ident && t.sym == sym_va_opt;
+            m.has_hash |= t.kind == Tok::Hash;
+            if (pi >= 0 && pi < int(plain_max_params)) (seen >> pi & 1 ? m.reused : seen) |= 1u << pi;
         }
+        m.plain = !m.has_paste && !m.has_va_opt && m.params.size() <= plain_max_params;
     }
 
     void expand(const Token& at, const Macro& m, u32 name, MacroArgs& args) {
@@ -2846,15 +3059,16 @@ struct Preprocessor {
         if (m.function_like) {
             usize n = args.size() <= 1 && (args.empty() || args[0].empty()) ? m.params.empty() ? 0 : 1 : args.size();
             usize need = m.params.size() - (m.variadic ? 1 : 0);
-            StringView mn = interner().name(name);
-            if (n < need)
-                fatal(at.loc(), "macro '%.*s' requires %zu argument%s, but only %zu given", int(mn.size()), mn.data(),
-                      need, need == 1 ? "" : "s", n);
-            if (n > need && !m.variadic)
+            if (n != need && (n < need || !m.variadic)) [[unlikely]] {
+                StringView mn = interner().name(name);
+                if (n < need)
+                    fatal(at.loc(), "macro '%.*s' requires %zu argument%s, but only %zu given", int(mn.size()), mn.data(),
+                          need, need == 1 ? "" : "s", n);
                 fatal(at.loc(), "macro '%.*s' passed %zu arguments, but takes just %zu", int(mn.size()), mn.data(), n,
                       need);
+            }
         }
-        static const u32 sym_strict = interner().intern("__STRICT_ANSI__");
+        static const u32 sym_strict = static_name("__STRICT_ANSI__");
         const bool va_absent = m.variadic && args.size() < m.params.size()
             && !(m.params.size() == 1 && macros.contains(sym_strict));
         bool va_lead_space = false;
@@ -2868,28 +3082,36 @@ struct Preprocessor {
             usize fixed = m.params.size() - 1;
             if (args.size() > fixed + 1) {
                 bool orig = arg_commas.size() + 1 == args.size();
+                Vec<Token>& all = args.tail;
+                usize n = args.size() - fixed - 1;
+                for (usize k = fixed; k < args.size(); ++k) n += args[k].size();
+                all.clear();
+                all.reserve(n);
+                all.insert(all.end(), args[fixed].begin(), args[fixed].end());
                 for (usize k = fixed + 1; k < args.size(); ++k) {
                     Token comma = at;
                     comma.kind = Tok::Comma;
                     comma.space = false;
-                    if (orig && arg_commas[k - 1].space && !args[fixed].empty()) {
+                    if (orig && arg_commas[k - 1].space && !all.empty()) {
                         comma.space = true;
                         comma.line = arg_commas[k - 1].line;
                         comma.col = arg_commas[k - 1].col;
-                    } else if (!args[fixed].empty()) {
-                        const Token& last = args[fixed].back();
+                    } else if (!all.empty()) {
+                        const Token& last = all.back();
                         comma.line = last.line;
-                        comma.col = u32(last.col + spell(last).size());
+                        comma.col = u32(last.col + spell_size(last));
                     } else if (orig) {
                         comma.line = arg_commas[k - 1].line;
                         comma.col = arg_commas[k - 1].col;
                     }
                     comma.suffix = 0;
-                    if (!args[k].empty())
-                        args[k][0].space = args[k][0].space || (orig && args_from_source && gap(arg_commas[k - 1], args[k][0]));
-                    args[fixed].push_back(comma);
-                    args[fixed].insert(args[fixed].end(), args[k].begin(), args[k].end());
+                    all.push_back(comma);
+                    if (args[k].empty()) continue;
+                    usize first = all.size();
+                    all.insert(all.end(), args[k].begin(), args[k].end());
+                    if (orig && args_from_source && !all[first].space) all[first].space = gap(arg_commas[k - 1], all[first]);
                 }
+                args[fixed] = TokenList(all);
                 args.resize(fixed + 1);
             }
         }
@@ -2908,37 +3130,36 @@ struct Preprocessor {
                 tail_space = false;
                 return;
             }
-        push_active(name);
-        if (!m.function_like && !m.has_paste && m.info.size() == m.body.size()) {
-            const Vec<Token>& b = m.body;
+        if (m.body.empty()) {
             open_dst = nullptr;
-            bool tail = false;
-            for (usize k = 0; k < b.size(); ++k) {
-                Token t = b[k];
-                if (k == 0) t.space = at.space;
-                t.line = at.line;
-                t.col = at.col;
-                t.line_start = false;
-                if (tail) t.space = true, tail = false;
-                usize had = dst->size();
-                if ((t.kind == Tok::Ident && is_macro_or_builtin(t.sym) && try_expand_from(t, b, k))
-                    || (kw_macros && is_keyword(t.kind) && try_expand_keyword(t, b, k))) {
-                    if (k + 1 < b.size()) open_dst = nullptr;
-                    tail = (dst->size() == had && t.space && k > 0) || tail_space;
-                    continue;
-                }
-                dst->push_back(t);
-                open_dst = k + 1 == b.size() ? dst : nullptr;
-                open_at = dst->size() - 1;
-            }
-            tail_space = tail;
+            tail_space = false;
+            return;
+        }
+        if (!m.function_like && m.body.size() == 1 && !may_expand(m.body[0])) {
+            Token& t = dst->emplace_back();
+            TokenPlace(at).put(&t, m.body[0]);
+            if (t.space != at.space) t.space = at.space;
+            open_dst = dst;
+            open_at = dst->size() - 1;
+            tail_space = false;
+            return;
+        }
+        push_active(name);
+        if (m.plain && m.function_like) {
+            expand_plain(at, m, name, args);
             pop_active(name);
             return;
         }
-        MacroArgs& pre = take_args();
+        if (!m.function_like && !m.has_paste && m.info.size() == m.body.size()) {
+            tail_space = rescan<false>(m.body, at);
+            pop_active(name);
+            return;
+        }
+        Vec<Vec<Token>>& pre = args.pre;
         u64 pre_done = 0, pre_lead = 0, pre_tail = 0;
         auto pre_expand = [&](usize u) {
-            while (pre.size() <= u) pre.add();
+            if (pre.size() <= u) pre.resize(u + 1);
+            pre[u].clear();
             bool tail = false;
             if (expand_into(args[u], pre[u], &tail)) pre_lead |= u64{1} << u;
             if (tail) pre_tail |= u64{1} << u;
@@ -3034,7 +3255,7 @@ struct Preprocessor {
                 if (seq[k].kind == Tok::Eof) seq.erase(seq.begin() + k);
         };
         if (m.variadic) {
-            static const u32 sym_va_opt = interner().intern("__VA_OPT__");
+            static const u32 sym_va_opt = static_name("__VA_OPT__");
             bool has = m.has_va_opt;
             if (m.info.size() != m.body.size() || m.body.empty())
                 for (const Token& t : m.body) has |= t.kind == Tok::Ident && t.sym == sym_va_opt;
@@ -3066,6 +3287,7 @@ struct Preprocessor {
                         bool str = !va_opt.empty() && va_opt.back().kind == Tok::Hash
                             && !(va_opt.size() >= 2 && va_opt[va_opt.size() - 2].kind == Tok::Hash);
                         if (str) {
+                            bool space = va_opt.back().space;
                             va_opt.pop_back();
                             Vec<Token> content;
                             if (present) {
@@ -3076,6 +3298,7 @@ struct Preprocessor {
                                 carry = c, gnu_comma = g;
                             }
                             va_opt.push_back(stringify(content, at));
+                            va_opt.back().space = space;
                         } else if (present && e > j + 2) {
                             usize first = va_opt.size();
                             va_opt.insert(
@@ -3107,41 +3330,103 @@ struct Preprocessor {
         Vec<Token>& seq = take_seq();
         subst(*bp, bp == &m.body && m.info.size() == bp->size(), seq);
         bool body_tail = carry || va_tail;
-        if (!seq.empty()) seq[0].space = at.space;
-        carry = false;
+        carry = rescan<true>(seq, at);
+        tail_space = carry || body_tail;
+        pop_active(name);
+        give_seq();
+    }
+    struct Substituted { u32 at, n; bool lead_empty, tail_space, space; };
+    void expand_plain(const Token& at, const Macro& m, u32 name, MacroArgs& args) {
+        Vec<Token>& seq = take_seq();
+        const Token* b = m.body.data();
+        const u8* info = m.info.data();
+        const usize n = m.body.size();
+        Substituted done[plain_max_params];
+        u32 have = 0;
+        bool carry = false;
+        for (usize j = 0; j < n; ++j) {
+            usize first = seq.size();
+            if (!info[j]) {
+                if (b[j].kind == Tok::Hash && j + 1 < n && info[j + 1]) {
+                    seq.push_back(stringify(args[info[j + 1] - 1u], at));
+                    seq.back().space = b[j++].space;
+                    continue;
+                }
+                usize e = j + 1;
+                while (e < n && !info[e] && !(m.has_hash && b[e].kind == Tok::Hash)) ++e;
+                append_tokens(seq, b + j, e - j, carry);
+                carry = false;
+                j = e - 1;
+                continue;
+            }
+            u32 u = info[j] - 1u;
+            Substituted s;
+            if (have >> u & 1) {
+                s = done[u];
+                seq.resize(first + s.n);
+                if (s.n) std::memcpy(seq.data() + first, seq.data() + s.at, s.n * sizeof(Token));
+            } else {
+                pop_active(name);
+                s.lead_empty = expand_into(args[u], seq, &s.tail_space);
+                push_active(name);
+                s.at = u32(first), s.n = u32(seq.size() - first);
+                s.space = s.n && seq[first].space;
+                if (m.reused >> u & 1) done[u] = s, have |= 1u << u;
+            }
+            if (s.n) {
+                bool space = b[j].space || carry || (s.lead_empty && s.space);
+                if (seq[first].space != space) seq[first].space = space;
+                carry = s.tail_space;
+            } else {
+                carry |= b[j].space || s.tail_space;
+            }
+        }
+        tail_space = rescan<true>(seq, at) || carry;
+        give_seq();
+    }
+    template <bool Built>
+    bool rescan(const TokenList& s, const Token& at) {
+        TokenPlace place(at);
+        bool carry = false;
         open_dst = nullptr;
-        for (usize k = 0; k < seq.size(); ++k) {
-            Token t = seq[k];
-            t.line = at.line;
-            t.col = at.col;
-            t.line_start = false;
+        for (usize k = 0; k < s.n; ++k) {
+            const Names names(*this);
+            if (!names.has(s[k])) {
+                Vec<Token>& out = *dst;
+                usize first = out.size(), e = k;
+                do place.put(&out.emplace_back(), s[e]);
+                while (++e < s.n && !names.has(s[e]));
+                if (bool space = carry || (k == 0 ? at.space : out[first].space); space != out[first].space)
+                    out[first].space = space;
+                carry = false;
+                open_dst = e == s.n ? dst : nullptr;
+                open_at = dst->size() - 1;
+                if (e == s.n) break;
+                k = e;
+            }
+            Token t;
+            place.put(&t, s[k]);
+            if (k == 0) t.space = at.space;
             if (carry) t.space = true, carry = false;
             usize had = dst->size();
-            if ((t.kind == Tok::Ident && is_macro_or_builtin(t.sym) && try_expand_from(t, seq, k))
-                || (kw_macros && is_keyword(t.kind) && try_expand_keyword(t, seq, k))) {
+            if (expand_token(t, s, k)) {
                 carry = (dst->size() == had && t.space && k > 0) || tail_space;
-                if (k + 1 < seq.size()) open_dst = nullptr;
+                if (k + 1 < s.n) open_dst = nullptr;
                 continue;
             }
             dst->push_back(t);
-            if (incomplete_dst == dst && incomplete_at + 1 == dst->size()) {
-                for (++k; k < seq.size(); ++k) {
-                    Token u = seq[k];
-                    u.line = at.line;
-                    u.col = at.col;
-                    u.line_start = false;
-                    dst->push_back(u);
+            if (Built && incomplete_dst == dst && incomplete_at + 1 == dst->size()) {
+                for (++k; k < s.n; ++k) {
+                    place.put(&t, s[k]);
+                    dst->push_back(t);
                 }
                 open_dst = nullptr;
                 break;
             }
-            open_dst = k + 1 == seq.size() ? dst : nullptr;
+            open_dst = k + 1 == s.n ? dst : nullptr;
             open_at = dst->size() - 1;
         }
-        tail_space = carry || body_tail;
-        pop_active(name);
-        give_args();
-        give_seq();
+        return carry;
     }
 
     void push_pop_macro(bool push, StringView name) {
@@ -3284,21 +3569,12 @@ struct Preprocessor {
         return true;
     }
     template <class Seq>
-    bool try_expand_from(const Token& t, const Seq& seq, usize& k) {
-        // Apple's math.h makes macros of what is also std::isfinite.
-        if (lex_options.objc && k && seq[k - 1].kind == Tok::ColonColon) {
-            static const u32 kept[] = {interner().intern("isfinite"), interner().intern("isnan"), interner().intern("isinf"),
-                                       interner().intern("signbit"), interner().intern("isnormal"), interner().intern("fpclassify")};
-            if (std::ranges::contains(kept, t.sym)) return false;
-        }
-        static const u32 sym_ndebug = interner().intern("NDEBUG");
-        tail_space = false;
-        if (in_condition && t.sym == sym_defined && t.kind == Tok::Ident) [[unlikely]]
-            return defined_from(t, seq, k);
-        if (t.sym == builtin_syms[BPragma] && t.kind == Tok::Ident) [[unlikely]]
+    [[gnu::noinline]] bool expand_builtin(const Token& t, const Seq& seq, usize& k, Macro*& it) {
+        static const u32 sym_ndebug = static_name("NDEBUG");
+        if (t.sym == builtin_syms[BPragma] && t.kind == Tok::Ident) [[unlikely]] {
+            it = nullptr;
             return pragma_push_pop(seq, k);
-        if (!needs_expansion_check(t.sym)) return false;
-        if (t.kind == Tok::Ident && (t.suffix & SufPainted)) return false;
+        }
         if ((t.sym == builtin_syms[BHasCAttr] || t.sym == builtin_syms[BHasCppAttr] || t.sym == builtin_syms[BHasAttr]
              || t.sym == builtin_syms[BHasBuiltin])
             && t.kind == Tok::Ident && k + 3 < seq.size()
@@ -3317,7 +3593,6 @@ struct Preprocessor {
                 return true;
             }
         }
-        Macro* it = macros.find(t.sym);
         bool builtin_assert = false;
         if (it && t.sym == builtin_syms[BAssert] && !it->function_like && it->body.size() == 1
             && it->body[0].kind == Tok::Ident && it->body[0].sym == builtin_syms[BAssert])
@@ -3350,6 +3625,7 @@ struct Preprocessor {
                 return true;
             }
             if (t.sym == builtin_syms[BDate] || t.sym == builtin_syms[BTime]) {
+                end_trial();
                 std::time_t now;
                 const char* sde = std::getenv("SOURCE_DATE_EPOCH");
                 if (sde) {
@@ -3387,7 +3663,7 @@ struct Preprocessor {
                 const LineState* st = line_states.empty() ? nullptr : line_state(file);
                 name = st && !st->name.empty() ? st->name : !file.empty() ? file : df && *df ? String(df) : "input.c";
             } else {
-                for (const auto& [first, unit] : unit_base_files)
+                for (const auto& [first, unit] : trial ? trial_base : unit_base_files)
                     if (first <= at) name = unit;
                 if (name.empty()) name = df && *df ? String(df) : "input.c";
             }
@@ -3411,7 +3687,7 @@ struct Preprocessor {
                 for (usize i = k + 2; i < r; ++i) {
                     arg.push_back(seq[i]);
                     if constexpr (std::is_same_v<Seq, TokenSpan>)
-                        if (i > k + 2) arg.back().space = gap(seq[i - 1], seq[i]);
+                        if (i > k + 2) arg.back().space = gap_before(seq, i);
                 }
                 Token a = t;
                 a.suffix |= SufPainted;
@@ -3450,6 +3726,25 @@ struct Preprocessor {
             }
             return true;
         }
+        return false;
+    }
+    template <class Seq>
+    bool try_expand_from(const Token& t, const Seq& seq, usize& k) {
+        // Apple's math.h makes macros of what is also std::isfinite.
+        if (lex_options.objc && k && seq[k - 1].kind == Tok::ColonColon) {
+            static const u32 kept[] = {interner().intern("isfinite"), interner().intern("isnan"), interner().intern("isinf"),
+                                       interner().intern("signbit"), interner().intern("isnormal"), interner().intern("fpclassify")};
+            if (std::ranges::contains(kept, t.sym)) return false;
+        }
+        tail_space = false;
+        if (in_condition && t.sym == sym_defined && t.kind == Tok::Ident) [[unlikely]]
+            return defined_from(t, seq, k);
+        if (!needs_expansion_check(t.sym)) return false;
+        if (t.suffix & SufPainted && t.kind == Tok::Ident && t.sym != builtin_syms[BPragma]) return false;
+        Macro* it = macros.find(t.sym);
+        if (!use_filter || maybe_macro[t.sym] & 2)
+            if (expand_builtin(t, seq, k, it)) return true;
+        if (!it) return false;
         if (is_active(t.sym)) {
             if (t.kind != Tok::Ident) return false;
             Token u = t;
@@ -3473,7 +3768,7 @@ struct Preprocessor {
         if (m.function_like) {
             usize name_at = k;
             k += 2;
-            collect_args(seq, k, args);
+            collect_args(seq, k, args, m.variadic);
             --k;
             if constexpr (std::is_same_v<Seq, TokenSpan>) {
                 if (!args_closed) {
@@ -3502,13 +3797,13 @@ struct Preprocessor {
             for (; depth > 0 && j < seq.size() && seq[j].kind != Tok::Eof; ++j) {
                 call.push_back(seq[j]);
                 if constexpr (std::is_same_v<Seq, TokenSpan>)
-                    call.back().space = gap(seq[j - 1], seq[j]);
+                    call.back().space = gap_before(seq, j);
                 depth += (seq[j].kind == Tok::LParen) - (seq[j].kind == Tok::RParen);
             }
             if (depth == 0) {
                 dst->resize(at);
                 usize h = 0;
-                if (try_expand_from(call[0], call, h)) {
+                if (try_expand_from(call[0], TokenList(call), h)) {
                     for (++h; h < call.size(); ++h) dst->push_back(call[h]);
                     k = j - 1;
                     return true;
@@ -3540,17 +3835,20 @@ struct Preprocessor {
     Vec<Token>* open_dst = nullptr;
     usize open_at = 0;
     template <class Seq>
-    void collect_args(const Seq& seq, usize& k, MacroArgs& args) {
+    void collect_args(const Seq& seq, usize& k, MacroArgs& args, bool commas = false) {
+        constexpr bool source = std::is_same_v<Seq, TokenSpan>;
         int depth = 0;
-        args.add();
         arg_commas.clear();
         args_closed = false;
-        args_from_source = std::is_same_v<Seq, TokenSpan>;
+        args_from_source = source;
+        Vec<Token>& own = args.own;
+        usize first = source ? 0 : k;
         for (; k < seq.size(); ++k) {
-            Tok kind = seq[k].kind;
+            const Token& t = seq[k];
+            Tok kind = t.kind;
             if (kind == Tok::Eof) break;
-            if constexpr (std::is_same_v<Seq, TokenSpan>)
-                if (kind == Tok::Hash && seq[k].line_start && &seq[k] == &in[k]) {
+            if constexpr (source)
+                if (kind == Tok::Hash && t.line_start && &t == &in[k]) {
                     usize was = i;
                     i = k;
                     in_args = true;
@@ -3569,19 +3867,28 @@ struct Preprocessor {
                 break;
             }
             if (kind == Tok::Comma && depth == 0) {
-                Token c = seq[k];
-                if constexpr (std::is_same_v<Seq, TokenSpan>)
-                    if (k > 0) c.space = gap(seq[k - 1], seq[k]);
-                arg_commas.push_back(c);
-                args.add();
+                if (commas) {
+                    arg_commas.push_back(t);
+                    if constexpr (source)
+                        if (k > 0) arg_commas.back().space = gap_before(seq, k);
+                }
+                if constexpr (source) args.add(nullptr, own.size() - first), first = own.size();
+                else args.add(seq.p + first, k - first), first = k + 1;
                 continue;
             }
-            args.back().push_back(seq[k]);
-            if constexpr (std::is_same_v<Seq, TokenSpan>) {
-                if (args.back().size() > 1) args.back().back().space = gap(seq[k - 1], seq[k]);
+            if constexpr (source) {
+                bool space = own.size() > first ? gap_before(seq, k) : t.space;
+                put_token(&own.emplace_back(), t, space);
                 if (!poisoned.empty() && kind == Tok::Ident) [[unlikely]]
-                    poisoned_use(seq[k]);
+                    poisoned_use(t);
             }
+        }
+        if constexpr (source) {
+            args.add(nullptr, own.size() - first);
+            const Token* p = own.data();
+            for (TokenList& a : args.v) a.p = p, p += a.n;
+        } else {
+            args.add(seq.p + first, (args_closed ? k - 1 : k) - first);
         }
         if (args.size() == 1 && args[0].empty()) args.clear();
     }
@@ -3590,6 +3897,34 @@ struct Preprocessor {
         for (usize k = from; k < dst->size(); ++k)
             if (name_sym((*dst)[k]) != ~0u) (*dst)[k].suffix &= u8(~SufPainted);
         painted = false;
+    }
+    u32 *marks = nullptr, *mark_end = nullptr, *mark_cap = nullptr;
+    usize noted = 0;
+    Vec<u32>* mark_store = nullptr;
+    enum : u8 { RunPass, RunIdent, RunStop, RunHash, RunKeyword, RunMark, RunMarkKeyword };
+    static constexpr Array<u8, 256> run_class = [] {
+        Array<u8, 256> a{};
+        for (usize k = 0; k < 256; ++k)
+            if (is_keyword(static_cast<Tok>(k))) a[k] = RunKeyword;
+        a[u8(Tok::Ident)] = RunIdent, a[u8(Tok::Eof)] = RunStop, a[u8(Tok::Hash)] = RunHash;
+        for (Tok k : finish_checked) a[u8(k)] = is_keyword(k) ? RunMarkKeyword : RunMark;
+        return a;
+    }();
+    void note_output(usize to, usize room) {
+        while (mark_end != marks && mark_end[-1] >= to) --mark_end;
+        const Token* t = dst->data();
+        usize k = min(noted, to);
+        if (usize n = to - k + room; usize(mark_cap - mark_end) < n) {
+            if (!mark_store) return void(marks = nullptr);
+            usize have = usize(mark_end - marks);
+            mark_store->resize(max(2 * mark_store->size(), have + n));
+            marks = mark_store->data(), mark_end = marks + have, mark_cap = marks + mark_store->size();
+        }
+        for (; k < to; ++k) {
+            u8 c = run_class[u8(t[k].kind)];
+            if (c >= RunMark || (c == RunIdent && t[k].sym == builtin_syms[BPragma])) *mark_end++ = u32(k);
+        }
+        noted = to;
     }
     template <bool Kw>
     bool run_tokens() {
@@ -3622,7 +3957,29 @@ struct Preprocessor {
                 }
             }
             usize j = i + 1;
-            if (use_filter) {
+            if (use_filter && marks) note_output(dst->size(), in.size() - i);
+            if (use_filter && marks) {
+                const Token* u = in.p + i;
+                const u8* mm = maybe_macro.data();
+                const usize mn = maybe_macro.size(), shift = dst->size() - i;
+                u32* mk = mark_end;
+                if (u8 c = run_class[u8(u->kind)]; c >= RunMark || (c == RunIdent && u->sym == builtin_syms[BPragma]))
+                    *mk++ = u32(i + shift);
+                for (++u;; ++u) {
+                    if (u->kind == Tok::Ident) {
+                        if (u->sym < mn && mm[u->sym]) break;
+                        continue;
+                    }
+                    u8 c = run_class[u8(u->kind)];
+                    if (c == RunPass) [[likely]] continue;
+                    if (c == RunStop || (c == RunHash && u->line_start) || (Kw && (c == RunKeyword || c == RunMarkKeyword)))
+                        break;
+                    if (c >= RunMark) *mk++ = u32(usize(u - in.p) + shift);
+                }
+                mark_end = mk;
+                j = usize(u - in.p);
+                noted = j + shift;
+            } else if (use_filter) {
                 const Token* u = in.p + j;
                 const u8* mm = maybe_macro.data();
                 usize mn = maybe_macro.size();
@@ -3672,7 +4029,7 @@ struct Preprocessor {
                 Vec<Token> v;
                 if (twin != f && text.empty()) {
                     TokenSpan t = file_span(twin);
-                    u32 from = first_line_of(twin);
+                    u32 from = tokens_line(twin);
                     v.assign(t.p, t.p + t.n);
                     for (Token& x : v) x.line = x.line - from + line;
                 } else {
@@ -3692,6 +4049,8 @@ struct Preprocessor {
         usize n = program_files->tok_begin.size() - 1;
         return f < n ? program_files->first_line[f] : program_files->late_files[f - n].second;
     }
+    Vec<u32> read_at;
+    u32 tokens_line(u32 f) const { return f < read_at.size() && read_at[f] ? read_at[f] : first_line_of(f); }
     TokenSpan reading(u32 f) {
         TokenSpan s = file_span(f);
         if (program_files->units.empty()) return s;
@@ -3700,11 +4059,19 @@ struct Preprocessor {
         u32 end = f < n ? program_files->first_line[f + 1] : program_files->late_end[f - n];
         u32 base = program_files->next_line;
         program_files->next_line += end - first;
-        own.assign(s.p, s.p + s.n);
-        static const u32 sym_support = interner().intern("__ftl_support");
+        u32 from = tokens_line(f);
+        if (from != first || !lx.plugin_uses.empty() || trial) {
+            own.assign(s.p, s.p + s.n);
+            s = TokenSpan(own);
+        } else {
+            if (read_at.size() <= f) read_at.resize(f + 1, 0);
+            read_at[f] = base;
+        }
+        static const u32 sym_support = static_name("__ftl_support");
         bool support = false;
-        for (Token& t : own) {
-            t.line += base - first;
+        for (usize k = 0; k < s.n; ++k) {
+            Token& t = const_cast<Token&>(s.p[k]);
+            t.line += base - from;
             if (t.kind == Tok::Ident && t.sym == sym_support) support = !support;
             if (t.kind == Tok::StrLit) {
                 String text = lx.strings[t.str];
@@ -3724,15 +4091,16 @@ struct Preprocessor {
         }
         program_files->line_alias.push_back({base, first});
         if (share)
-            program_files->line_reads.push_back({base, open_reads.empty() ? 0 : open_reads.back().n}),
+            program_files->line_reads.push_back({base, plain_n ? exchange(plain_n, 0) : open_reads.empty() ? 0 : open_reads.back().n}),
                 unit_files.insert(program_files->id[f]);
         Vec<u8>& ml = *program_files->main_lines;
-        ml.resize(base, 0);
-        ml.resize(program_files->next_line, share && !unit_langs ? 0 : 2);
+        u32 ml_from = trial ? lines_from : 0;
+        ml.resize(base - ml_from, 0);
+        ml.resize(program_files->next_line - ml_from, share && !unit_langs ? 0 : 2);
         if (f == program_files->units[unit_at].root)
-            std::fill(ml.begin() + base + (program_files->units[unit_at].main_line - first),
+            std::fill(ml.begin() + (base - ml_from) + (program_files->units[unit_at].main_line - first),
                       ml.end() - (share && !unit_langs ? 2 : 0), u8{1});
-        return TokenSpan(own);
+        return s;
     }
     Vec<Pair<u32, SrcLoc>> copied_strings;
     void order_unit_strings(usize base, u32 strings_from) {
@@ -3760,10 +4128,11 @@ struct Preprocessor {
         Vec<String> moved(n);
         for (usize j = 0; j < n; ++j) moved[to[j] - strings_from] = std::move(lx.strings[strings_from + j]);
         for (usize j = 0; j < n; ++j) lx.strings[strings_from + j] = std::move(moved[j]);
-        for (usize k = base; k < dst->size(); ++k) {
-            Token& t = (*dst)[k];
-            if ((t.kind == Tok::StrLit || t.kind == Tok::PPNumber || t.kind == Tok::EmbedLit) && t.str >= strings_from) t.str = to[t.str - strings_from];
+        for (Token *p = dst->data() + base, *e = dst->data() + dst->size(); p < e; ++p) {
+            Token& t = *p;
             if (t.spelling > strings_from) t.spelling = to[t.spelling - 1 - strings_from] + 1;
+            if (t.kind != Tok::StrLit && t.kind != Tok::PPNumber && t.kind != Tok::EmbedLit) continue;
+            if (t.str >= strings_from) t.str = to[t.str - strings_from];
         }
     }
     void start_program_files(ProgramFiles* pf) {
@@ -3773,7 +4142,11 @@ struct Preprocessor {
         once.assign(pf->first_line.size(), 0);
         guards.assign(pf->first_line.size(), ~u32{0});
         pf->order.clear(), pf->out_at.clear();
-        if (!pf->units.empty()) return begin_unit();
+        if (!pf->units.empty()) {
+            apart = !trial && units_apart();
+            if (!trial && !apart) begin_unit();
+            return;
+        }
         in = file_span(0);
         next_rank(0);
     }
@@ -3786,9 +4159,13 @@ struct Preprocessor {
         ns_open.clear(), ns_scanned = dst->size();
         expansion_line = 0;
         line_states.clear(), open_ifs.clear();
-        unit_base_files.push_back({program_files->next_line, u.base});
-        program_files->unit_lines.push_back(program_files->next_line);
-        diag_set_unit_lines(&program_files->unit_lines);
+        if (trial) {
+            trial_base.assign(1, {program_files->next_line, u.base});
+        } else {
+            unit_base_files.push_back({program_files->next_line, u.base});
+            program_files->unit_lines.push_back(program_files->next_line);
+            diag_set_unit_lines(&program_files->unit_lines);
+        }
         macros.show_text(u.intrinsics);
         if (u.intrinsics && macros.text_at)
             for (const MacroTable::Lazy& e : macros.lazy)
@@ -3805,14 +4182,17 @@ struct Preprocessor {
         }
         next_rank(in[0].line);
     }
-    bool next_unit() {
-        if (!program_files || program_files->units.empty()) return false;
+    void end_unit() {
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
         restore(unit_saved);
         next_counter = 0, pushed_macros.clear(), user_macros.clear(), poisoned.clear();
+    }
+    bool next_unit() {
+        if (!program_files || program_files->units.empty()) return false;
+        end_unit();
         if (share) note_unit_reads();
         if (++unit_at == program_files->units.size()) return false;
-        static const u32 sym_tu_end = interner().intern("__ftl_tu_end");
+        static const u32 sym_tu_end = static_name("__ftl_tu_end");
         Token end = in[i];
         end.kind = Tok::Ident, end.sym = sym_tu_end, end.line_start = true, end.space = false;
         dst->push_back(end);
@@ -3828,10 +4208,10 @@ struct Preprocessor {
     }
     u32 guard_of(u32 f) {
         if (guards[f] != ~u32{0}) return guards[f];
-        static const u32 s_if = interner().intern("if"), s_ifdef = interner().intern("ifdef"),
-                         s_ifndef = interner().intern("ifndef"), s_endif = interner().intern("endif"),
-                         s_else = interner().intern("else"), s_elif = interner().intern("elif"),
-                         s_elifdef = interner().intern("elifdef"), s_elifndef = interner().intern("elifndef");
+        static const u32 s_if = static_name("if"), s_ifdef = static_name("ifdef"),
+                         s_ifndef = static_name("ifndef"), s_endif = static_name("endif"),
+                         s_else = static_name("else"), s_elif = static_name("elif"),
+                         s_elifdef = static_name("elifdef"), s_elifndef = static_name("elifndef");
         TokenSpan s = file_span(f);
         guards[f] = 0;
         usize lead = 0;
@@ -3866,6 +4246,7 @@ struct Preprocessor {
         include_file(loc, f, import);
     }
     void include_named(SrcLoc loc, const String& name, bool angle, bool next, bool import = false) {
+        end_trial();
         i32 f = program_files->late(program_files->resolver, cur_file, name, angle, next);
         if (f != ProgramFiles::Builtin) return include_file(loc, f, import);
         Vec<Token>& v = late_builtin.emplace_back();
@@ -3947,15 +4328,321 @@ struct Preprocessor {
         next_rank(i ? min(in[i].line, in[i - 1].line + 1) : in[i].line);
         return true;
     }
-    void run() {
+    void run_files() {
         do {
-            do {
-                if (kw_macros || !run_tokens<false>()) run_tokens<true>();
-            } while (pop_file());
-        } while (next_unit());
+            if (kw_macros || !run_tokens<false>()) run_tokens<true>();
+        } while (pop_file());
+    }
+    void run() {
+        if (apart) return run_units_apart();
+        do run_files();
+        while (next_unit());
         if (!open_ifs.empty()) end_of_input_in_group(open_ifs.back());
+        if (marks && use_filter) note_output(dst->size(), 0);
+        else marks = nullptr;
         dst->push_back(in[i]);
         if (unit_langs) switch_language(lib_cxx);
+    }
+    struct UnitOut {
+        Vec<Token> toks;
+        Vec<String> strings;
+        Vec<u32> string_to;
+        Token end;
+        usize copied = 0;
+        Vec<LineMapEntry> map;
+        Vec<Pair<u32, u32>> line_alias, taken, order;
+        Vec<u32> pushed, out_at, marks, pasted;
+        Vec<u8> main_lines;
+        Vec<LexResult::LineMark> line_marks;
+        Vec<SrcLoc> macro_at;
+        Vec<u64> weak;
+        Vec<Diagnostic> reports;
+        Vec<Pair<StringView, u64>> names;
+        Vec<u32> syms;
+        usize tok_at = 0, copied_at = 0, other_at = 0;
+        u32 lines = 0, line_shift = 0, first_name = 0;
+        bool ok = false, marked = false, coro = false, lib = false;
+    };
+    bool apart = false, trial = false;
+    usize apart_threads = 0;
+    u64 apart_work = 0;
+    u32 lines_from = 0, strings_at = 0, strings_own = 0, strings_from = 0;
+    usize map_own = 0;
+    Vec<Pair<u32, String>> trial_base;
+    static constexpr u32 not_copied = 1u << 31;
+    bool units_apart() {
+        usize n = program_files->units.size();
+        if (n < 2 || share || unit_langs || lex_options.cxx) return false;
+        for (const char* w : {"__VA_ARGS__", "__VA_OPT__", "FLT_EVAL_METHOD", "_GNU_SOURCE",
+                              "__STDC_WANT_IEC_60559_TYPES_EXT__", "__has_embed", "if", "ifdef", "ifndef", "endif", "else",
+                              "elif", "elifdef", "elifndef", "__has_include", "__has_include_next", "__has_c_attribute",
+                              "__has_cpp_attribute", "__has_builtin", "__has_attribute", "__has_feature",
+                              "__has_extension", "__has_ftlc_plugin", "GCC", "message", "warning", "error",
+                              "__ASSEMBLER__", "once", "unroll", "__STRICT_ANSI__", "NDEBUG", "__ftl_support",
+                              "__ftl_tu_end", "__ftl_assert_off", "define", "pragma", "co_await", "co_yield", "co_return",
+                              "_Pragma", "__LINE__"})
+            interner().intern(w);
+        static_cast<void>(is_predefined(0)), static_cast<void>(alt_token_spelling(0, Token{}));
+        if (lx.preprocessed || !lx.lits.empty() || in_parallel_job()) return false;
+        usize toks = n * 1024, largest = 0;
+        for (const ProgramFiles::UnitFiles& u : program_files->units)
+            toks += file_span(u.root).size(), largest = max(largest, file_span(u.root).size());
+        if (toks < largest + largest / 2) return false;
+        apart_work = toks * 4 * work_ns;
+        return (apart_threads = thread_count(n, apart_work)) > 1;
+    }
+    void use_marks(Vec<u32>& store) {
+        if (store.empty()) store.resize(4096);
+        mark_store = &store, noted = 0;
+        marks = mark_end = store.data(), mark_cap = marks + store.size();
+    }
+    void take_target(usize u) {
+        const auto& us = program_files->units;
+        u32 t = us[u].target;
+        if (u == 0 || us[u - 1].target != t) {
+            restore(target_saved);
+            cur_target = ~0u;
+            return;
+        }
+        if (t == cur_target || t == ~0u) return;
+        restore(target_saved);
+        cur_target = t;
+        const usize strings = lx.strings.size();
+        ProgramFiles* was = program_files;
+        ProgramFiles tmp = *was;
+        Vec<u8> ml;
+        Vec<Token> none;
+        tmp.main_lines = &ml;
+        program_files = &tmp, dst = &none, marks = nullptr, unit_at = u, expansion_line = 0;
+        saving_target = true;
+        in = reading(t), i = 0, cur_file = t;
+        if (kw_macros || !run_tokens<false>()) run_tokens<true>();
+        saving_target = false;
+        user_macros.clear();
+        lx.strings.resize(strings);
+        program_files = was;
+    }
+    void run_unit(usize u, UnitOut& o, Vec<u32>& mark_room) {
+        take_target(u);
+        unit_at = u;
+        if (trial) lx.strings.resize(strings_at);
+        const usize first_string = lx.strings.size();
+        copied_strings.clear();
+        dst = &o.toks, open_dst = incomplete_dst = nullptr, space_next = false;
+        if (trial) {
+            ProgramFiles& pf = *program_files;
+            pf.next_line = lines_from;
+            pf.map.erase(pf.map.begin() + isize(map_own), pf.map.end());
+            pf.line_alias.clear(), pf.taken.clear(), pf.order.clear(), pf.pushed.clear(), pf.out_at.clear();
+            pf.main_lines->clear();
+            lx.line_marks.clear(), lx.macro_at.clear(), lx.pasted_syms.clear(), lx.weak_vars.clear();
+            exc_coro_body = exc_lib_body = false;
+            macros.show_text(false);
+        }
+        usize ranks = program_files->order.size();
+        use_marks(mark_room);
+        begin_unit();
+        run_files();
+        end_unit();
+        if (use_filter) note_output(dst->size(), 0), o.marks.assign(marks, mark_end), o.marked = true;
+        o.end = in[i];
+        o.order.assign(program_files->order.begin() + isize(ranks), program_files->order.end());
+        rank_strings(o, u32(first_string));
+    }
+    void rank_strings(UnitOut& o, u32 from) {
+        Vec<Pair<u32, u32>> order = o.order;
+        auto by_line = [](const Pair<u32, u32>& a, const Pair<u32, u32>& b) { return a.first < b.first; };
+        stable_sort(order, by_line);
+        order.erase(std::unique(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first == b.first; }),
+                    order.end());
+        struct Key {
+            u32 rank, line, col, index;
+        };
+        Vec<Key> keys;
+        keys.reserve(copied_strings.size());
+        for (auto [index, at] : copied_strings) {
+            auto it = std::upper_bound(order.begin(), order.end(), at.line,
+                                       [](u32 l, const Pair<u32, u32>& p) { return l < p.first; });
+            keys.push_back({it == order.begin() ? 0 : it[-1].second + 1, at.line, at.col, index});
+        }
+        sort(keys, [](const Key& a, const Key& b) {
+            return a.rank != b.rank ? a.rank < b.rank : a.line != b.line ? a.line < b.line : a.col != b.col ? a.col < b.col : a.index < b.index;
+        });
+        o.string_to.assign(lx.strings.size() - from, ~0u);
+        u32 next = 0, other = not_copied;
+        for (const Key& k : keys) o.string_to[k.index - from] = next++;
+        for (u32& t : o.string_to)
+            if (t == ~0u) t = other++;
+        o.copied = keys.size();
+    }
+    bool try_unit(usize u, UnitOut& o, Vec<u32>& mark_room) {
+        jmp_buf here;
+        if (setjmp(here)) {
+            trial_jmp = nullptr, trial_reports = nullptr;
+            return false;
+        }
+        trial_jmp = &here, trial_reports = &o.reports;
+        run_unit(u, o, mark_room);
+        trial_jmp = nullptr, trial_reports = nullptr;
+        ProgramFiles& pf = *program_files;
+        if (o.toks.size() < o.toks.capacity() / 4) o.toks.shrink_to_fit();
+        o.lines = pf.next_line - lines_from;
+        o.strings.assign(std::make_move_iterator(lx.strings.begin() + isize(strings_at)), std::make_move_iterator(lx.strings.end()));
+        o.map.assign(std::make_move_iterator(pf.map.begin() + isize(map_own)), std::make_move_iterator(pf.map.end()));
+        o.line_alias.swap(pf.line_alias), o.taken.swap(pf.taken), o.pushed.swap(pf.pushed), o.out_at.swap(pf.out_at);
+        o.main_lines.swap(*pf.main_lines);
+        o.line_marks.swap(lx.line_marks), o.macro_at.swap(lx.macro_at), o.pasted.swap(lx.pasted_syms);
+        o.weak.assign(lx.weak_vars.begin(), lx.weak_vars.end());
+        o.coro = exc_coro_body, o.lib = exc_lib_body;
+        o.first_name = trial_names->base, o.names.swap(trial_names->names);
+        if (!o.names.empty()) builtin_named.clear();
+        return o.ok = lx.lits.empty();
+    }
+    void adopt_unit(UnitOut& o, const ProgramFiles::UnitFiles& u) {
+        ProgramFiles& pf = *program_files;
+        u32 dl = o.line_shift = pf.next_line - lines_from;
+        for (auto [n, h] : o.names) o.syms.push_back(interner().intern_hashed(n, h));
+        auto name = [&](u32 s) { return s < o.first_name || o.syms.empty() ? s : o.syms[s - o.first_name]; };
+        unit_base_files.push_back({pf.next_line, u.base});
+        pf.unit_lines.push_back(pf.next_line);
+        diag_set_unit_lines(&pf.unit_lines);
+        for (LineMapEntry& e : o.map) e.first += dl, pf.map.push_back(std::move(e));
+        for (auto [line, first] : o.line_alias) pf.line_alias.push_back({line + dl, first});
+        for (auto [line, file] : o.taken) pf.taken.push_back({line + dl, file});
+        for (auto [line, rank] : o.order) pf.order.push_back({line + dl, u32(pf.order.size())});
+        pf.pushed.insert(pf.pushed.end(), o.pushed.begin(), o.pushed.end());
+        for (u32 at : o.out_at) pf.out_at.push_back(u32(o.tok_at) + at);
+        pf.main_lines->resize(pf.next_line, 0);
+        pf.main_lines->insert(pf.main_lines->end(), o.main_lines.begin(), o.main_lines.end());
+        for (LexResult::LineMark& m : o.line_marks) m.from += dl, lx.line_marks.push_back(std::move(m));
+        for (SrcLoc at : o.macro_at) lx.macro_at.push_back({at.line + dl, at.col});
+        for (u32 s : o.pasted) lx.pasted_syms.push_back(name(s));
+        for (u64 w : o.weak) lx.weak_vars.insert(w >> 32 << 32 | name(u32(w)));
+        exc_coro_body |= o.coro, exc_lib_body |= o.lib;
+        pf.next_line += o.lines;
+        for (Diagnostic& g : o.reports) g.loc.line += dl, diag_report(std::move(g));
+    }
+    void run_units_apart() {
+        struct Worker {
+            LexResult lx;
+            ProgramFiles pf;
+            Vec<Token> none;
+            Vec<u8> main_lines;
+            Vec<u32> marks;
+            Preprocessor pp;
+            explicit Worker(const Preprocessor& m)
+                : pf(*m.program_files), pp(m.all, none, lx, std::make_shared<MacroTable>(m.macros)) {
+                lx.includes = m.lx.includes;
+                lx.strings.resize(m.strings_at);
+                std::copy(m.lx.strings.begin() + isize(m.strings_own), m.lx.strings.end(), lx.strings.begin() + isize(m.strings_own));
+                pf.main_lines = &main_lines;
+                pp.macros.text_lx = &lx;
+                pp.trial = true, pp.strict_directives = m.strict_directives;
+                pp.lines_from = m.lines_from, pp.strings_at = m.strings_at, pp.map_own = pf.map.size();
+                pp.start_program_files(&pf);
+            }
+        };
+        Vec<Token>& to = *dst;
+        const auto& units = program_files->units;
+        const usize n = units.size(), names_each = 2048, base = to.size();
+        lines_from = program_files->next_line, strings_at = u32(lx.strings.size());
+        Vec<UnitOut> outs(n);
+        u64 total = 0;
+        Vec<u32> order = largest_first(n, [&](usize u) { return u64(file_span(units[u].root).size()); }, total);
+        u32 names_at = interner().trial_room(apart_threads * names_each);
+        Atomic<usize> next{0}, seats{0}, lost{0};
+        parallel_team(apart_threads, apart_work, [&] {
+            usize seat = seats.fetch_add(1);
+            if (seat >= apart_threads) return;
+            TrialNames names{names_at + u32(seat * names_each), u32(names_each), {}};
+            trial_names = &names;
+            Unique<Worker> w;
+            for (usize k; lost.load() <= 4 + n / 8 && (k = next.fetch_add(1)) < n;) {
+                if (!w) w = std::make_unique<Worker>(*this);
+                UnitOut& o = outs[order[k]];
+                o.toks.reserve(8192);
+                if (!w->pp.try_unit(order[k], o, w->marks)) lost.fetch_add(1), static_cast<void>(w.release());
+                if (!names.names.empty() || !o.names.empty()) names.names.clear(), RawLexer::forget_names();
+            }
+            trial_names = nullptr;
+            if constexpr (skip_teardown) {
+                [[maybe_unused]] Worker* kept = w.release();
+            }
+        });
+        usize toks = base, copied = 0, others = 0, marked = 0;
+        bool all_marked = true;
+        Vec<u32> mark_room, in_turn;
+        for (usize u = 0; u < n; ++u) {
+            UnitOut& o = outs[u];
+            if (u) ++toks;
+            o.tok_at = toks;
+            if (o.ok) {
+                adopt_unit(o, units[u]);
+            } else {
+                usize at = program_files->out_at.size();
+                o = UnitOut{};
+                o.tok_at = toks;
+                run_unit(u, o, mark_room);
+                for (; at < program_files->out_at.size(); ++at) program_files->out_at[at] += u32(toks);
+            }
+            o.copied_at = copied, o.other_at = others;
+            if (!o.ok)
+                for (u32 t : o.string_to) in_turn.push_back(t + u32(t & not_copied ? others : copied));
+            toks += o.toks.size(), copied += o.copied, others += o.string_to.size() - o.copied, marked += o.marks.size();
+            all_marked &= o.marked;
+        }
+        const u32 first = strings_from, fixed = strings_at - first, other_from = first + u32(copied) + fixed;
+        Vec<String> read(std::make_move_iterator(lx.strings.begin() + isize(strings_at)), std::make_move_iterator(lx.strings.end()));
+        lx.strings.resize(strings_at);
+        Vec<String> own(std::make_move_iterator(lx.strings.begin() + isize(first)), std::make_move_iterator(lx.strings.end()));
+        lx.strings.resize(other_from + others);
+        std::move(own.begin(), own.end(), lx.strings.begin() + isize(first + copied));
+        to.reserve(toks + 1);
+        prefault(to.data() + base, (toks + 1 - base) * sizeof(Token));
+        to.resize(toks);
+        mark_store = nullptr;
+        marks = mark_end = all_marked ? static_cast<u32*>(std::malloc((marked + 1) * sizeof(u32))) : nullptr;
+        Vec<usize> marks_at(n);
+        for (usize u = 0; marks && u < n; ++u) marks_at[u] = usize(mark_end - marks), mark_end += outs[u].marks.size();
+        static const u32 sym_tu_end = static_name("__ftl_tu_end");
+        auto string_at = [&](u32 r) { return r & not_copied ? other_from + (r & ~not_copied) : first + r; };
+        for (usize k = 0; k < read.size(); ++k) lx.strings[string_at(in_turn[k])] = std::move(read[k]);
+        order = largest_first(n, [&](usize u) { return u64(outs[u].toks.size()); }, total);
+        parallel_for(order, total / 4 * work_ns, [&](u32 u) {
+            UnitOut& o = outs[u];
+            auto string_to = [&](u32 s) {
+                if (s < first) return s;
+                if (s < strings_at) return s + u32(copied);
+                if (!o.ok) return string_at(in_turn[s - strings_at]);
+                u32 r = o.string_to[s - strings_at];
+                return string_at(r + u32(r & not_copied ? o.other_at : o.copied_at));
+            };
+            for (usize k = 0; k < o.strings.size(); ++k) lx.strings[string_to(strings_at + u32(k))] = std::move(o.strings[k]);
+            Token* d = to.data() + o.tok_at;
+            if (u) {
+                Token t = outs[u - 1].end;
+                t.line += outs[u - 1].line_shift;
+                t.kind = Tok::Ident, t.sym = sym_tu_end, t.line_start = true, t.space = false;
+                d[-1] = t;
+            }
+            for (Token t : o.toks) {
+                if (t.line >= lines_from) t.line += o.line_shift;
+                if (t.kind == Tok::Ident) {
+                    if (t.sym >= o.first_name && !o.syms.empty()) t.sym = o.syms[t.sym - o.first_name];
+                } else if (t.kind == Tok::StrLit || t.kind == Tok::PPNumber || t.kind == Tok::EmbedLit) {
+                    t.str = string_to(t.str);
+                }
+                if (t.spelling) t.spelling = string_to(t.spelling - 1) + 1;
+                *d++ = t;
+            }
+            for (usize k = 0; marks && k < o.marks.size(); ++k) marks[marks_at[u] + k] = o.marks[k] + u32(o.tok_at);
+            Vec<Token>().swap(o.toks);
+        });
+        Token end = outs[n - 1].end;
+        end.line += outs[n - 1].line_shift;
+        to.push_back(end);
+        dst = &to;
+        if constexpr (skip_teardown) new (arena().alloc(sizeof(Vec<UnitOut>))) Vec<UnitOut>(std::move(outs));
     }
     const Vec<u8>* unit_langs = nullptr;
     usize unit = 0;
@@ -4031,7 +4718,7 @@ struct Preprocessor {
         auto it = reads.find(read);
         if (it == reads.end()) return;
         unit_reads.insert(read);
-        unit_read_of.try_emplace(read_file[read], read);
+        unit_read_of.note(read_file[read], read);
         ++replaying;
         for (u32 k = it->second.first; k < it->second.second; ++k) {
             const UnitChange& c = read_log[k];
@@ -4045,7 +4732,7 @@ struct Preprocessor {
                     continue;
                 }
                 unit_reads.insert(c.read);
-                unit_read_of.try_emplace(read_file[c.read], c.read);
+                unit_read_of.note(read_file[c.read], c.read);
             } else {
                 unit_change(c.sym);
                 set_def_read(c.sym, c.read);
@@ -4064,10 +4751,31 @@ struct Preprocessor {
         Vec<u32> ctx;
         Vec<Dep> deps;
         u32 n;
+        Vec<u32> own;
+    };
+    struct IdSet {
+        Vec<u64> bits;
+        bool contains(u32 id) const { return id / 64 < bits.size() && (bits[id / 64] >> (id & 63) & 1); }
+        void insert(u32 id) {
+            if (id / 64 >= bits.size()) bits.resize(id / 64 + 8, 0);
+            bits[id / 64] |= u64{1} << (id & 63);
+        }
+    };
+    struct UnitReads {
+        Vec<u32> read;
+        u32 of(u32 file) const { return file < read.size() ? read[file] : 0; }
+        u32& operator[](u32 file) {
+            if (file >= read.size()) read.resize(file + 64, 0);
+            return read[file];
+        }
+        void note(u32 file, u32 n) {
+            if (u32& r = (*this)[file]; !r) r = n;
+        }
+        void clear() { std::ranges::fill(read, 0); }
     };
     struct OpenRead {
-        UnorderedSet<u32> defined;
-        UnorderedSet<u32> expanded, included;
+        UnorderedSet<u32> defined, expanded;
+        IdSet included;
         Vec<Dep> deps;
         UnorderedMap<u64, Vec<String>> dep_keys;
         u32 n, log_from;
@@ -4075,6 +4783,7 @@ struct Preprocessor {
         Vec<u32> ctx;
         bool kept;
         i64 counter;
+        usize state_from = 0;
     };
     UnorderedMap<u32, Vec<FileRead>> file_reads;
     Vec<OpenRead> open_reads;
@@ -4091,7 +4800,9 @@ struct Preprocessor {
     UnorderedMap<u64, u32> used_at;
     UnorderedMap<u32, Vec<u32>> used_inside;
     UnorderedMap<u64, bool> same_value;
-    UnorderedMap<u32, u32> unit_read_of;
+    UnitReads unit_read_of;
+    Vec<Vec<u32>> read_order;
+    Vec<u32> walked_at;
     UnorderedSet<u32> unit_files, unit_reads_all;
     Vec<u8> pragma_once;
     Vec<u32> ns_open;
@@ -4149,7 +4860,7 @@ struct Preprocessor {
         }
     }
     void note_tests(usize j, bool def_only, bool ifndef = false) {
-        static const u32 s_define = interner().intern("define"), s_endif = interner().intern("endif");
+        static const u32 s_define = static_name("define"), s_endif = static_name("endif");
         if (ifndef && in[j].kind == Tok::Ident && value_of(in[j].sym) == "\x01" && in[j + 1].kind == Tok::Hash
             && in[j + 1].line_start && name_sym(in[j + 2]) == s_define && in[j + 3].kind == Tok::Ident
             && in[j + 3].sym == in[j].sym && in[j + 4].kind != Tok::LParen) {
@@ -4206,7 +4917,7 @@ struct Preprocessor {
     }
     bool deps_hold(const Vec<Dep>& deps, u32 n) const {
         return std::ranges::all_of(deps, [&](const Dep& d) {
-            bool cond = d.value.starts_with('\x06'), has = d.via && unit_read_of.contains(read_file[d.via]);
+            bool cond = d.value.starts_with('\x06'), has = d.via && unit_read_of.of(read_file[d.via]);
             if (cond ? !has : has && !branch_guarded(read_file[d.via])) return true;
             String v = d.sym == builtin_syms[BCounter] ? std::to_string(next_counter) : value_of(d.sym);
             StringView want = StringView(d.value).substr(cond);
@@ -4220,7 +4931,7 @@ struct Preprocessor {
         u32 id = program_files->id[file];
         if (pragma_once.size() <= id) pragma_once.resize(program_files->id_file.size(), 0);
         if (!pragma_once[id]) {
-            static const u32 s_pragma = interner().intern("pragma"), s_once = interner().intern("once");
+            static const u32 s_pragma = static_name("pragma"), s_once = static_name("once");
             TokenSpan s = file_span(file);
             pragma_once[id] = 1;
             for (usize k = 0; k + 2 < s.size(); ++k)
@@ -4230,15 +4941,29 @@ struct Preprocessor {
         }
         return pragma_once[id] == 2;
     }
+    u8 static_words(const Token* t, usize n) const {
+        u8 r = 0;
+        for (usize k = 0; k < n; ++k)
+            if (t[k].kind == Tok::KwConst || t[k].kind == Tok::KwConstexpr) return 0;
+            else if (t[k].kind == Tok::KwStatic) r = 1;
+            else if (r && (t[k].kind == Tok::Semi || t[k].kind == Tok::Assign)) r = 2;
+            else if (r && t[k].kind == Tok::LBrace) return 0;
+        return r;
+    }
     Vec<u8> file_state;
     u8 file_state_of(u32 file) {
         u32 id = program_files->id[file];
         if (file_state.size() <= id) file_state.resize(program_files->id_file.size(), 0);
-        if (file_state[id]) return file_state[id];
-        file_state[id] = 1;
         // Apple's headers are the same for every file: a static of theirs needs no copy per file.
-        if (lex_options.objc && diag_line_in_system_header(program_files->first_line[program_files->id_file[id]] + 1)) return 1;
-        TokenSpan s = file_span(file);
+        if (!file_state[id] && lex_options.objc && diag_line_in_system_header(program_files->first_line[program_files->id_file[id]] + 1))
+            file_state[id] = 1;
+        if (!file_state[id]) file_state[id] = token_state(file_span(file));
+        return file_state[id];
+    }
+    u8 token_state(TokenSpan s, bool* internal = nullptr) {
+        static const u32 s_define = interner().intern("define");
+        UnorderedMap<u32, u8> here;
+        bool unnamed = false;
         Vec<u8> braces;
         usize inside = 0, parens = 0;
         bool is_static = false, is_const = false, call = false, ns = false, in_static = false, first = true, init = false;
@@ -4246,10 +4971,21 @@ struct Preprocessor {
         for (usize k = 0; k < s.size(); ++k) {
             Tok t = s[k].kind;
             if (t == Tok::Hash && s[k].line_start) {
+                usize at = k;
                 while (k + 1 < s.size() && !s[k + 1].line_start) ++k;
+                if (k > at + 3 && s[at + 2].kind == Tok::Ident && s[at + 1].kind == Tok::Ident && s[at + 1].sym == s_define)
+                    if (u8 w = static_words(&s[at + 3], k - at - 2)) here[s[at + 2].sym] = w;
                 continue;
             }
-            if (t == Tok::KwNamespace && k + 1 < s.size() && s[k + 1].kind == Tok::LBrace) return file_state[id] = 3;
+            if (t == Tok::Ident && !inside) {
+                u8 w = 0;
+                if (auto h = here.find(s[k].sym); h != here.end()) w = h->second;
+                else if (const Macro* m = needs_expansion_check(s[k].sym) ? macros.find(s[k].sym) : nullptr)
+                    w = static_words(m->body.data(), m->body.size());
+                if (w == 2) return 2;
+                is_static |= w == 1;
+            }
+            if (t == Tok::KwNamespace && k + 1 < s.size() && s[k + 1].kind == Tok::LBrace) unnamed = true;
             if (t == Tok::KwNamespace || (t == Tok::KwExtern && first)) ns = true;
             else if (t == Tok::KwStatic) is_static = true;
             else if (t == Tok::KwConst || t == Tok::KwConstexpr) is_const = true;
@@ -4260,7 +4996,8 @@ struct Preprocessor {
             first = false;
             if (t == Tok::Assign && parens == 0) init = true;
             bool ends = t == Tok::Semi || (parens == 0 && (t == Tok::Assign || t == Tok::LBrace));
-            if (ends && is_static && !is_const && !(call && t == Tok::LBrace) && (!inside || in_static)) file_state[id] = 2;
+            if (internal && ends && is_static && call && t == Tok::LBrace && !inside) *internal = true;
+            if (ends && is_static && !is_const && !(call && t == Tok::LBrace) && (!inside || in_static)) return 2;
             if (t == Tok::LBrace) {
                 bool open = !inside && ns && !call;
                 if (!inside && !open) in_static = is_static && call;
@@ -4273,7 +5010,8 @@ struct Preprocessor {
                 fresh();
             }
         }
-        return file_state[id];
+        if (internal) *internal |= unnamed;
+        return unnamed ? 3 : 1;
     }
     Vec<u32> ns_context() {
         for (; ns_scanned < dst->size(); ++ns_scanned) {
@@ -4299,9 +5037,12 @@ struct Preprocessor {
     void note_plain() {
         if (open_reads.empty() || plain_from > dst->size()) return void(plain_from = dst->size());
         u32 n = open_reads.back().n;
-        for (; plain_from < dst->size(); ++plain_from) {
-            const Token& t = (*dst)[plain_from];
+        const Token *p = dst->data() + plain_from, *e = dst->data() + dst->size();
+        plain_from = dst->size();
+        for (; p < e; ++p) {
+            const Token& t = *p;
             if (t.kind != Tok::Ident) continue;
+            if (t.sym < plain_seen.size() && plain_seen[t.sym] == n) continue;
             if (t.sym >= plain_seen.size()) plain_seen.resize(t.sym + 1 + t.sym / 2, 0);
             if (exchange(plain_seen[t.sym], n) != n && !macros.contains(t.sym)) plain_in[t.sym].push_back(n);
         }
@@ -4329,7 +5070,7 @@ struct Preprocessor {
         Vec<u32> work{n};
         while (!work.empty()) {
             u32 m = take_back(work);
-            if (auto u = unit_read_of.find(read_file[m]); m != n && u != unit_read_of.end() && u->second != m) continue;
+            if (u32 u = unit_read_of.of(read_file[m]); m != n && u && u != m) continue;
             if (!unit_reads_all.insert(m).second) continue;
             if (auto it = reads_inside.find(m); it != reads_inside.end()) work.insert(work.end(), it->second.begin(), it->second.end());
         }
@@ -4337,14 +5078,27 @@ struct Preprocessor {
     void share_read(u32 n) {
         if (!open_reads.empty()) reads_inside[open_reads.back().n].push_back(n);
         have_read(n);
-        if (auto d = read_deps.find(n); d != read_deps.end())
+        if (auto d = open_reads.empty() ? read_deps.end() : read_deps.find(n); d != read_deps.end())
             for (const Dep& e : d->second) note_dep(e.sym, e.value, e.via ? e.via : n);
         bool top = cond_now() == 0;
         if (!open_reads.empty() && top) read_nested[open_reads.back().n].push_back(n);
+        ++share_stamp;
+        for (u32 m : nested_order(n)) {
+            u32 file = read_file[m];
+            if (file >= walked_at.size()) walked_at.resize(file + 64, 0);
+            if (u32& u = unit_read_of[file]; !u) u = m, walked_at[file] = share_stamp;
+            else if (walked_at[file] == share_stamp) u = m;
+            for (OpenRead& r : open_reads) r.included.insert(file);
+            if (top) once[file] = 1;
+        }
+    }
+    const Vec<u32>& nested_order(u32 n) {
+        if (n >= read_order.size()) read_order.resize(read_file.size());
+        Vec<u32>& post = read_order[n];
+        if (!post.empty()) return post;
         share_seen.resize(read_file.size());
         share_seen[n] = ++share_stamp;
         Vec<Pair<u32, usize>> path{{n, 0}};
-        Vec<u32> post;
         while (!path.empty()) {
             u32 m = path.back().first;
             auto it = read_nested.find(m);
@@ -4355,13 +5109,8 @@ struct Preprocessor {
             post.push_back(m);
             path.pop_back();
         }
-        UnorderedSet<u32> walked;
-        for (usize k = post.size(); k-- > 0;) {
-            if (auto [u, fresh] = unit_read_of.try_emplace(read_file[post[k]], post[k]); fresh) walked.insert(u->first);
-            else if (walked.contains(u->first)) u->second = post[k];
-            for (OpenRead& r : open_reads) r.included.insert(read_file[post[k]]);
-            if (top) once[read_file[post[k]]] = 1;
-        }
+        reverse(post);
+        return post;
     }
     Vec<u32> share_seen;
     u32 share_stamp = 0;
@@ -4382,6 +5131,15 @@ struct Preprocessor {
             g.sym = n.empty() ? 0 : interner().intern(n);
         }
         return g;
+    }
+    void read_before(u32 n) {
+        auto d = read_deps.find(n);
+        if (d == read_deps.end()) return;
+        for (OpenRead& r : open_reads)
+            if (r.kept && n < r.n)
+                r.kept = none_of(d->second, [&](const Dep& e) {
+                    return e.sym != read_guard_sym[n] && r.defined.contains(e.sym) && !deps_hold({e}, n);
+                });
     }
     bool shared_include(u32 file, u32 twin) {
         u32 id = program_files->id[file];
@@ -4404,7 +5162,8 @@ struct Preprocessor {
         if (!skip && (g || po || bg))
             if (auto it = file_reads.find(id); it != file_reads.end())
                 for (const FileRead& r : it->second)
-                    if (r.ctx == include_ctx && deps_hold(r.deps, r.n) && nested_hold(r.n) && plain_hold(r.n)) {
+                    if (r.ctx == include_ctx && deps_hold(r.deps, r.n) && nested_hold(r.n) && plain_hold(r.n)
+                        && own_hold(r.own)) {
                         same = r.n;
                         break;
                     }
@@ -4414,9 +5173,12 @@ struct Preprocessor {
                     std::fprintf(stderr, "pas partage read %u fichier %u garde %d once %d ctx %d deps %d nested %d plain %d\n", r.n, id, int(g), int(po), r.ctx == include_ctx, deps_hold(r.deps, r.n), nested_hold(r.n), plain_hold(r.n));
         u32 hit = g || po ? same : 0;
         u32 n = hit;
-        if (auto u = unit_read_of.find(id); !n && u != unit_read_of.end() && !reread) n = u->second;
+        if (!n && !reread) n = unit_read_of.of(id);
         u32 guard = g ? g : po ? ~0u : bg ? bg : ~0u;
         u8 had = once[id];
+        if (n && !hit) read_before(n);
+        if (skip && !(g || po || bg))
+            for (OpenRead& r : open_reads) r.kept = false;
         if (n) {
             reuse(n, guard);
             share_read(n);
@@ -4438,12 +5200,24 @@ struct Preprocessor {
         once[id] = had;
         return true;
     }
+    u32 plain_n = 0;
+    void plain_read(u32 file) {
+        if (file_state_of(file) == 1) return;
+        plain_n = u32(read_file.size());
+        read_file.push_back(program_files->id[file]);
+        read_parent.push_back(open_reads.empty() ? 0 : open_reads.back().n);
+        read_guard_sym.push_back(~0u);
+        unit_reads.insert(plain_n);
+        for (OpenRead& r : open_reads) r.kept = false;
+        have_read(plain_n);
+    }
     void open_read(u32 file) {
         ReadGuard& rg = read_guard_of(file);
         u32 g = rg.plain ? rg.sym : 0, bg = rg.plain ? 0 : rg.sym;
         bool po = once_only(file);
         usize c = cond_now();
-        if (no_new_read || !(g || po || (c == 0 && bg))) return;
+        if (no_new_read) return;
+        if (!(g || po || (c == 0 && bg))) return plain_read(file);
         note_plain();
         auto n = u32(read_file.size());
         read_file.push_back(program_files->id[file]),
@@ -4454,19 +5228,47 @@ struct Preprocessor {
         if (!open_reads.empty()) read_log.push_back({read_guard_sym[n], n, 3, {}});
         if (!open_reads.empty() && c == 0) read_nested[open_reads.back().n].push_back(n);
         open_reads.push_back({{}, {}, {}, {}, {}, n, u32(read_log.size()), frames.size() + 1, c, include_ctx, true, next_counter});
-        if (file_state_of(file) == 2
-            && none_of(open_reads, [&](const OpenRead& r) { return file_state[read_file[r.n]] == 3; }))
-            for (OpenRead& r : open_reads) r.kept = false;
+        open_reads.back().state_from = file_state_of(file) == 1 ? ~usize{0} : dst->size();
         u32 guard = g ? g : po ? 0 : bg;
         if (guard)
             for (OpenRead& r : open_reads) r.defined.insert(guard);
-        if (bg && is_defined(bg)) unit_read_of.try_emplace(id, n);
+        if (bg && is_defined(bg)) unit_read_of.note(id, n);
         else unit_read_of[id] = n;
         if (open_reads.size() > 1) reads_inside[open_reads[open_reads.size() - 2].n].push_back(n);
         have_read(n);
     }
+    UnorderedSet<u32> unshared;
+    UnorderedMap<u32, Vec<u32>> own_inside;
+    Vec<u32> own_of(u32 n) {
+        Vec<u32> own;
+        if (unshared.empty()) return own;
+        if (auto it = reads_inside.find(n); it != reads_inside.end())
+            for (u32 c : it->second) {
+                if (c < n && unshared.contains(c)) own.push_back(c);
+                if (auto s = own_inside.find(c); s != own_inside.end()) own.insert(own.end(), s->second.begin(), s->second.end());
+            }
+        sort(own);
+        own.erase(std::unique(own.begin(), own.end()), own.end());
+        return own;
+    }
+    bool own_hold(const Vec<u32>& own) {
+        return std::ranges::all_of(own, [&](u32 m) { return has_read(m, read_guard_sym[m]); });
+    }
+    Vec<u8> file_internal;
+    bool read_internal(u32 n) {
+        u32 id = read_file[n];
+        if (file_internal.size() <= id) file_internal.resize(program_files->id_file.size(), 0);
+        if (!file_internal[id]) {
+            bool internal = false;
+            bool vars = token_state(file_span(program_files->id_file[id]), &internal) == 2;
+            file_internal[id] = internal || vars ? 2 : 1;
+        }
+        return file_internal[id] == 2;
+    }
     void close_read() {
         note_plain();
+        if (usize b = open_reads.back().state_from; b < dst->size() && token_state(TokenSpan(dst->data() + b, dst->size() - b)) != 1)
+            for (OpenRead& r : open_reads) r.kept = false;
         OpenRead r = std::move(open_reads.back());
         open_reads.pop_back();
         reads[r.n] = {r.log_from, u32(read_log.size())};
@@ -4479,13 +5281,21 @@ struct Preprocessor {
             }
         sort(inside);
         inside.erase(std::unique(inside.begin(), inside.end()), inside.end());
+        Vec<u32> own = r.kept ? own_of(r.n) : Vec<u32>{};
+        if (!own.empty() && read_internal(r.n)) {
+            r.kept = false;
+            for (OpenRead& o : open_reads) o.kept = false;
+        }
+        if (!r.kept) unshared.insert(r.n);
+        else if (!own.empty()) own_inside[r.n] = own;
         if (!inside.empty()) used_inside[r.n] = std::move(inside);
         Vec<FileRead>& fr = file_reads[read_file[r.n]];
-        if (fr.size() < 32 && r.kept) fr.push_back({std::move(r.ctx), std::move(r.deps), r.n});
+        if (fr.size() < 32 && r.kept) fr.push_back({std::move(r.ctx), std::move(r.deps), r.n, std::move(own)});
     }
     bool sharing() const { return share && (!unit_langs || (*unit_langs)[unit]); }
     void end_sharing() {
         file_reads.clear(), read_deps.clear(), read_nested.clear(), reads_inside.clear(), read_guards.clear();
+        read_order.clear();
         used_from.clear(), used_at.clear(), used_inside.clear(), same_value.clear(), plain_in.clear();
     }
     void note_unit_reads() {

@@ -1,5 +1,13 @@
 # FTLC for coding agents
 
+## Before you design: plugins
+
+If part of the project is described by something that is not C++ (a schema, a query language, a grammar, a file
+format, a state machine, a protocol), consider a [plugin](plugins.md) before a library or a code generator. A
+plugin is C++ you write that runs inside the compiler while the program builds: it reads that description and
+emits C++ checked against the program's own types, with errors at the right line of the right file, and nothing
+to link or parse at run time.
+
 ## Invoking
 
 ```sh

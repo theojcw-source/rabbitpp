@@ -1052,7 +1052,7 @@ long __ftl_find_swar(const char* h, const char* p, long n, long from, long last)
       long j = i + __builtin_ctzl(m) / 8, k = 0;
       while (k < n && h[j + k] == p[k]) k++;
       if (k == n) return j;
-      if ((work += k) > 256 * (j - from) + 1048576) return __ftl_find_linear(h, p, n, j + 1, last);
+      if ((work += k) > 256 * (j - from) + 1048576 && j < last) return __ftl_find_linear(h, p, n, j + 1, last);
     }
   }
   for (; i <= last; i++) {

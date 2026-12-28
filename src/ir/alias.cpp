@@ -9,11 +9,10 @@ namespace Ftl::IR {
 
 AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(lazy_args) {
     const Vec<u8>& address_taken_globals = m.address_taken_globals;
-    borrow(cls_, escapes_, off_, stride_, class_stride_, roots_, arg_based_, local_, combos_);
+    borrow(cls_, escapes_, places_, class_stride_, roots_, arg_based_, local_, combos_);
     usize n = usize(f.next_id);
     i32* cls = nullptr;
-    i64* off = nullptr;
-    i64* stride = nullptr;
+    Place* at = nullptr;
     thread_local Vec<i32> global_class;
     thread_local Vec<u32> touched;
     auto clear_global_classes = [&] {
@@ -28,16 +27,20 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
         return i32(escapes_.size() - 1);
     };
     auto own_class = [&](Inst* i, i32 c) {
-        cls[i->id] = c, off[i->id] = encode_offset(0);
+        cls[i->id] = c, at[i->id] = {encode_offset(0), 0};
+        return c;
+    };
+    auto join_class = [&](Inst* i, i32 c) {
+        cls[i->id] = c, at[i->id] = {encode_offset(unknown_offset), 0};
         return c;
     };
     Scratch<Vec<Inst*>> phis, class_phis;
     auto note_stride = [&](Inst* i) {
         Inst* a = i->ops[0];
-        i64 st = stride[a->id];
-        if (st > 0) {
+        if (cls[a->id] == unknown_class) return;
+        if (i64 st = at[a->id].stride; st > 0) {
             i64& cs = class_stride_[cls[a->id]];
-            i64 lo = ((encode_offset(off[a->id]) % st) + st) % st;
+            i64 lo = ((encode_offset(at[a->id].off) % st) + st) % st;
             if (lo + ty_size(i->mem) > st) cs = -1;
             else if (cs == 0) cs = st;
             else if (cs != st) cs = -1;
@@ -52,9 +55,8 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
     for (;;) {
     cls_.assign(n, unknown_class);
     escapes_.assign(1, 1);
-    off_.assign(n, encode_offset(unknown_offset));
-    stride_.assign(n, 0);
-    cls = cls_.data(), off = off_.data(), stride = stride_.data();
+    if (places_.size() < n) places_.resize(n);
+    cls = cls_.data(), at = places_.data();
     clear_global_classes();
     class_stride_.assign(1, 0);
     local_.assign(1, 0);
@@ -120,7 +122,7 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
                     case Op::Sub:
                         if (!pdiff.empty() && pdiff[i->id]) break;
                         if (cls[i->ops[1]->id] == unknown_class) {
-                            if (!i->int_addr || i->ops[1]->is_const()) c = cls[i->id] = cls[i->ops[0]->id];
+                            if (!i->int_addr || i->ops[1]->is_const()) c = join_class(i, cls[i->ops[0]->id]);
                         } else {
                             if (pdiff.empty()) pdiff.assign(n, 0);
                             pdiff[i->id] = 1;
@@ -133,7 +135,7 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
                         if (m->op == Op::Const && m->imm < 0 && (a & (a - 1)) == 0 && p->op == Op::Add
                             && p->ops[0]->op == Op::Alloca && p->ops[1]->op == Op::Const
                             && u64(p->ops[1]->imm) == a - 1)
-                            c = cls[i->id] = cls[p->id];
+                            c = join_class(i, cls[p->id]);
                         break;
                     }
                     case Op::Add: {
@@ -145,16 +147,17 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
                             : a == unknown_class && d != unknown_class ? d
                                                                        : unknown_class;
                         if (c == unknown_class) break;
-                        cls[i->id] = c;
-                        if (i64 s = 0; o1->op == Op::Const && off[o0->id] != encode_offset(unknown_offset)) {
-                            if (!__builtin_add_overflow(encode_offset(off[o0->id]), o1->imm, &s))
-                                off[i->id] = encode_offset(s), stride[i->id] = stride[o0->id];
+                        join_class(i, c);
+                        if (i64 s = 0; o1->op == Op::Const && at[o0->id].off != encode_offset(unknown_offset)) {
+                            if (!__builtin_add_overflow(encode_offset(at[o0->id].off), o1->imm, &s))
+                                at[i->id] = {encode_offset(s), at[o0->id].stride};
                             break;
                         }
                         for (int side = 0; side < 2; ++side) {
                             Inst* b = i->ops[side];
                             Inst* x = i->ops[1 - side];
-                            if (cls[b->id] != c || off[b->id] == encode_offset(unknown_offset) || stride[b->id] != 0) continue;
+                            if (cls[b->id] != c || at[b->id].off == encode_offset(unknown_offset) || at[b->id].stride != 0)
+                                continue;
                             i64 st = 0;
                             if (x->op == Op::Mul && x->ops[1]->op == Op::Const && x->ops[1]->imm > 0)
                                 st = x->ops[1]->imm;
@@ -162,8 +165,7 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
                                 && x->ops[1]->imm < 32)
                                 st = i64{1} << x->ops[1]->imm;
                             if (st > 0) {
-                                off[i->id] = off[b->id];
-                                stride[i->id] = st;
+                                at[i->id] = {at[b->id].off, st};
                                 break;
                             }
                         }
@@ -187,7 +189,7 @@ AliasInfo::AliasInfo(const Module& m, Function& f, bool lazy_args) : lazy_args_(
                             if (!ok) break;
                         }
                         if (ok && pc != unknown_class) {
-                            cls[i->id] = pc;
+                            join_class(i, pc);
                             class_phis.push_back(i);
                         }
                         continue;
@@ -362,18 +364,179 @@ void AliasInfo::compute_arg_based() const {
 namespace {
 bool is_atomic_access(AsmOp k) {
     switch (k) {
-        case AsmOp::AtomicLoad:
-        case AsmOp::AtomicStore:
-        case AsmOp::AtomicXchg:
-        case AsmOp::AtomicXadd:
-        case AsmOp::AtomicCas:
-        case AsmOp::AtomicAnd:
-        case AsmOp::AtomicOr:
-        case AsmOp::AtomicXor:
-        case AsmOp::AtomicNand: return true;
+        case AsmOp::AtomicLoad: case AsmOp::AtomicStore: case AsmOp::AtomicXchg:
+        case AsmOp::AtomicXadd: case AsmOp::AtomicCas:   case AsmOp::AtomicAnd:
+        case AsmOp::AtomicOr:   case AsmOp::AtomicXor:   case AsmOp::AtomicNand: return true;
         default: return false;
     }
 }
+}
+
+namespace {
+struct WriteSummaries {
+    static constexpr i32 own_local = -2, other_memory = -1;
+    static i32 param_of(const Inst* a) {
+        for (int d = 0; d < 8; ++d) {
+            if (a->op == Op::Arg) return i32(a->imm);
+            if (a->op == Op::Alloca) return own_local;
+            if (a->op != Op::Add || a->ops.size() != 2) return other_memory;
+            if (a->ops[1]->op == Op::Const) a = a->ops[0];
+            else if (a->ops[0]->op == Op::Const) a = a->ops[1];
+            else return other_memory;
+        }
+        return other_memory;
+    }
+    struct Arg {
+        u32 k;
+        i32 p;
+    };
+    struct Site {
+        const Function* g;
+        u32 first, count;
+        i32 block;
+    };
+    struct Own {
+        u32 first_site = 0, sites = 0;
+        bool pure_calls = false;
+    };
+    Module& m;
+    Vec<Function*>* hoist_candidates;
+    usize chunk;
+    Vec<Own> own = Vec<Own>(m.funcs.size());
+    Vec<Vec<Site>> sites_of = Vec<Vec<Site>>(m.funcs.size() / chunk + 1);
+    Vec<Vec<Arg>> args_of = Vec<Vec<Arg>>(sites_of.size());
+
+    void scan(usize begin, usize end);
+    void solve();
+};
+void WriteSummaries::scan(usize begin, usize end) {
+    Vec<Site>& sites = sites_of[begin / chunk];
+    Vec<Arg>& args = args_of[begin / chunk];
+    Vec<Pair<i32, i32>> back;
+    Vec<i32> pure_blocks;
+    for (usize fi = begin; fi < end; ++fi) {
+        Function* f = m.funcs[fi];
+        f->written_params = 0;
+        bool other = f->blocks.empty();
+        own[fi].first_site = u32(sites.size());
+        u64 w = 0;
+        f->loops = false;
+        back.clear();
+        pure_blocks.clear();
+        for (Block* b : f->blocks) {
+            for (const Block* s : b->succs)
+                if (s->id <= b->id) {
+                    f->loops = true;
+                    if (hoist_candidates) back.push_back({s->id, b->id});
+                }
+            for (Inst* i : b->insts) {
+                constexpr u64 lo = op_bit_lo(Op::Store) | op_bit_lo(Op::MemCopy) | op_bit_lo(Op::Call)
+                    | op_bit_lo(Op::Syscall) | op_bit_lo(Op::VMem);
+                constexpr u64 hi = op_bit_hi(Op::Store) | op_bit_hi(Op::MemCopy) | op_bit_hi(Op::Call)
+                    | op_bit_hi(Op::Syscall) | op_bit_hi(Op::VMem);
+                if (!op_in(i->op, lo, hi)) continue;
+                switch (i->op) {
+                    case Op::Store:
+                    case Op::MemCopy: {
+                        if (other) break;
+                        i32 p = param_of(i->ops[0]);
+                        if (p >= 0 && p < 64) w |= u64{1} << p;
+                        else if (p != own_local) other = true;
+                        break;
+                    }
+                    case Op::Call: {
+                        const Function* g = i->callee;
+                        if (hoist_candidates && pure_call(i)) pure_blocks.push_back(b->id);
+                        if (!g || g->blocks.empty()) {
+                            other = true;
+                            break;
+                        }
+                        Site st{g, u32(args.size()), 0, b->id};
+                        for (usize k = 0; k < i->ops.size() && k < 64 && !other; ++k) {
+                            i32 p = param_of(i->ops[k]);
+                            if (p == own_local) continue;
+                            args.push_back({static_cast<u32>(k), p >= 0 && p < 64 ? p : other_memory});
+                        }
+                        st.count = u32(args.size()) - st.first;
+                        sites.push_back(st);
+                        break;
+                    }
+                    case Op::Syscall: other = true; break;
+                    case Op::VMem: other |= i->ops.size() > 1 && i->ty == Ty::None; break;
+                    default: break;
+                }
+                if (other && !hoist_candidates) break;
+            }
+            if (other && !hoist_candidates) break;
+        }
+        f->writes_other = other;
+        if (!other) f->written_params = w;
+        own[fi].sites = u32(sites.size()) - own[fi].first_site;
+        if (hoist_candidates) {
+            auto in_loop = [&](i32 id) {
+                return any_of(back, [&](auto e) { return e.first <= id && id <= e.second; });
+            };
+            for (u32 si = own[fi].first_site; si < sites.size(); ++si) sites[si].block = in_loop(sites[si].block);
+            own[fi].pure_calls = any_of(pure_blocks, in_loop);
+        }
+    }
+}
+void WriteSummaries::solve() {
+    Vec<u32> open;
+    for (usize fi = 0; fi < m.funcs.size(); ++fi)
+        if (own[fi].sites && !m.funcs[fi]->writes_other) open.push_back(u32(fi));
+    for (bool changed = true; changed; std::ranges::reverse(open)) {
+        changed = false;
+        for (u32 fi : open) {
+            Function* f = m.funcs[fi];
+            u64 w = f->written_params;
+            bool other = false;
+            const Vec<Arg>& args = args_of[fi / chunk];
+            for (u32 si = own[fi].first_site, se = si + own[fi].sites; si < se && !other; ++si) {
+                const Site& st = sites_of[fi / chunk][si];
+                if (st.g->writes_other) {
+                    other = true;
+                    break;
+                }
+                if (!st.g->written_params) continue;
+                for (u32 a = st.first; a < st.first + st.count; ++a) {
+                    if (!(st.g->written_params >> args[a].k & 1)) continue;
+                    if (args[a].p < 0) {
+                        other = true;
+                        break;
+                    }
+                    w |= u64{1} << args[a].p;
+                }
+            }
+            if (other) {
+                f->writes_other = true, changed = true;
+            } else if (w != f->written_params) {
+                f->written_params = w, changed = true;
+            }
+        }
+        erase_if(open, [&](u32 fi) { return m.funcs[fi]->writes_other; });
+    }
+    if (!hoist_candidates) return;
+    hoist_candidates->clear();
+    for (usize fi = 0; fi < m.funcs.size(); ++fi) {
+        bool any = own[fi].pure_calls;
+        for (u32 si = own[fi].first_site, se = si + own[fi].sites; si < se && !any; ++si) {
+            const Function* g = sites_of[fi / chunk][si].g;
+            any = sites_of[fi / chunk][si].block && !g->writes_other && !g->written_params && g->loops && !g->reg_ret
+                && g->ret_ty != Ty::None;
+        }
+        if (any) hoist_candidates->push_back(m.funcs[fi]);
+    }
+}
+}
+
+void compute_write_summaries(Module& m, Vec<Function*>* hoist_candidates) {
+    WriteSummaries w{m, hoist_candidates, 32};
+    u64 work = 0;
+    for (const Function* f : m.funcs) work += f->blocks.size();
+    parallel_runs(m.funcs.size(), w.chunk, 8 * work * work_ns,
+                  [&](usize, usize begin, usize end) { w.scan(begin, end); });
+    w.solve();
 }
 
 void compute_no_capture(Module& m) {
@@ -428,7 +591,8 @@ void compute_no_capture(Module& m) {
         return false;
     };
     Vec<Vec<u32>> captured(m.funcs.size());
-    Vec<u8> recheck(m.funcs.size(), 1), changed_fn(m.funcs.size(), 0);
+    Vec<u8> queued(m.funcs.size(), 0);
+    Vec<u32> next;
     UnorderedMap<const Function*, u32> pos;
     for (usize k = 0; k < m.funcs.size(); ++k) pos.emplace(m.funcs[k], u32(k));
     Vec<Vec<u32>> callees(m.funcs.size()), callers(m.funcs.size());
@@ -436,15 +600,19 @@ void compute_no_capture(Module& m) {
     Vec<u32> order = largest_first(
         m.funcs.size(), [&](usize k) { return function_size(*m.funcs[k]); }, work, true
     );
-    for (bool first = true;; first = false) {
+    WriteSummaries writes{m, nullptr, 1};
+    for (bool first = true; !order.empty(); first = false) {
         parallel_for(order, work * work_ns, [&](u32 k) {
             Function& f = *m.funcs[k];
             captured[k].clear();
-            if (first)
-                for (Inst* i : insts_of(f))
-                    if (i->op == Op::Call && i->callee)
+            if (first) {
+                writes.scan(k, usize{k} + 1);
+                check_calls(f);
+                for (Inst* i : f.calls)
+                    if (i->callee)
                         if (auto it = pos.find(i->callee); it != pos.end()) callees[k].push_back(it->second);
-            if (f.blocks.empty() || !recheck[k]) return;
+            }
+            if (f.blocks.empty()) return;
             Walk w;
             for (Inst* i : f.blocks[0]->insts) {
                 if (i->op != Op::Arg || i->ty != Ty::I64) continue;
@@ -457,170 +625,22 @@ void compute_no_capture(Module& m) {
         if (first)
             for (usize k = 0; k < m.funcs.size(); ++k)
                 for (u32 g : callees[k]) callers[g].push_back(u32(k));
-        bool changed = false;
-        std::fill(changed_fn.begin(), changed_fn.end(), u8{0});
-        for (usize k = 0; k < m.funcs.size(); ++k)
-            for (u32 p : captured[k]) {
-                m.funcs[k]->no_capture[p] = 0;
-                changed_fn[k] = 1;
-                changed = true;
-            }
-        if (!changed) break;
-        std::fill(recheck.begin(), recheck.end(), u8{0});
-        for (usize k = 0; k < m.funcs.size(); ++k)
-            if (changed_fn[k])
-                for (u32 c : callers[k]) recheck[c] = 1;
-    }
-    compute_write_summaries(m);
-}
-
-void compute_write_summaries(Module& m, Vec<Function*>* hoist_candidates) {
-    constexpr i32 own_local = -2, other_memory = -1;
-    auto param_of = [](const Inst* a) -> i32 {
-        for (int d = 0; d < 8; ++d) {
-            if (a->op == Op::Arg) return i32(a->imm);
-            if (a->op == Op::Alloca) return own_local;
-            if (a->op != Op::Add || a->ops.size() != 2) return other_memory;
-            if (a->ops[1]->op == Op::Const) a = a->ops[0];
-            else if (a->ops[0]->op == Op::Const) a = a->ops[1];
-            else return other_memory;
-        }
-        return other_memory;
-    };
-    struct Arg {
-        u32 k;
-        i32 p;
-    };
-    struct Site {
-        const Function* g;
-        u32 first, count;
-        i32 block;
-    };
-    struct Own {
-        u32 first_site = 0, sites = 0;
-        bool pure_calls = false;
-    };
-    Vec<Own> own(m.funcs.size());
-    constexpr usize chunk = 32;
-    Vec<Vec<Site>> sites_of(m.funcs.size() / chunk + 1);
-    Vec<Vec<Arg>> args_of(sites_of.size());
-    u64 work = 0;
-    for (const Function* f : m.funcs) work += f->blocks.size();
-    parallel_runs(m.funcs.size(), chunk, 8 * work * work_ns, [&](usize c, usize begin, usize end) {
-        Vec<Site>& sites = sites_of[c];
-        Vec<Arg>& args = args_of[c];
-        Vec<Pair<i32, i32>> back;
-        Vec<i32> pure_blocks;
-        for (usize fi = begin; fi < end; ++fi) {
-            Function* f = m.funcs[fi];
-            f->written_params = 0;
-            bool other = f->blocks.empty();
-            own[fi].first_site = u32(sites.size());
-            u64 w = 0;
-            f->loops = false;
-            back.clear();
-            pure_blocks.clear();
-            for (Block* b : f->blocks) {
-                for (const Block* s : b->succs)
-                    if (s->id <= b->id) {
-                        f->loops = true;
-                        if (hoist_candidates) back.push_back({s->id, b->id});
-                    }
-                for (Inst* i : b->insts) {
-                    constexpr u64 lo = op_bit_lo(Op::Store) | op_bit_lo(Op::MemCopy) | op_bit_lo(Op::Call)
-                        | op_bit_lo(Op::Syscall) | op_bit_lo(Op::VMem);
-                    constexpr u64 hi = op_bit_hi(Op::Store) | op_bit_hi(Op::MemCopy) | op_bit_hi(Op::Call)
-                        | op_bit_hi(Op::Syscall) | op_bit_hi(Op::VMem);
-                    if (!op_in(i->op, lo, hi)) continue;
-                    switch (i->op) {
-                        case Op::Store:
-                        case Op::MemCopy: {
-                            if (other) break;
-                            i32 p = param_of(i->ops[0]);
-                            if (p >= 0 && p < 64) w |= u64{1} << p;
-                            else if (p != own_local) other = true;
-                            break;
-                        }
-                        case Op::Call: {
-                            const Function* g = i->callee;
-                            if (hoist_candidates && pure_call(i)) pure_blocks.push_back(b->id);
-                            if (!g || g->blocks.empty()) {
-                                other = true;
-                                break;
-                            }
-                            Site st{g, u32(args.size()), 0, b->id};
-                            for (usize k = 0; k < i->ops.size() && k < 64 && !other; ++k) {
-                                i32 p = param_of(i->ops[k]);
-                                if (p == own_local) continue;
-                                args.push_back({static_cast<u32>(k), p >= 0 && p < 64 ? p : other_memory});
-                            }
-                            st.count = u32(args.size()) - st.first;
-                            sites.push_back(st);
-                            break;
-                        }
-                        case Op::Syscall: other = true; break;
-                        case Op::VMem: other |= i->ops.size() > 1 && i->ty == Ty::None; break;
-                        default: break;
-                    }
-                    if (other && !hoist_candidates) break;
+        next.clear();
+        work = 0;
+        for (u32 k : order) {
+            if (captured[k].empty()) continue;
+            for (u32 p : captured[k]) m.funcs[k]->no_capture[p] = 0;
+            for (u32 c : callers[k])
+                if (!queued[c]) {
+                    queued[c] = 1;
+                    next.push_back(c);
+                    work += m.funcs[c]->next_id;
                 }
-                if (other && !hoist_candidates) break;
-            }
-            f->writes_other = other;
-            if (!other) f->written_params = w;
-            own[fi].sites = u32(sites.size()) - own[fi].first_site;
-            if (hoist_candidates) {
-                auto in_loop = [&](i32 id) {
-                    return any_of(back, [&](auto e) { return e.first <= id && id <= e.second; });
-                };
-                for (u32 si = own[fi].first_site; si < sites.size(); ++si) sites[si].block = in_loop(sites[si].block);
-                own[fi].pure_calls = any_of(pure_blocks, in_loop);
-            }
         }
-    });
-    for (bool changed = true, down = false; changed; down = !down) {
-        changed = false;
-        for (usize k = 0; k < m.funcs.size(); ++k) {
-            usize fi = down ? m.funcs.size() - 1 - k : k;
-            Function* f = m.funcs[fi];
-            if (f->writes_other) continue;
-            u64 w = f->written_params;
-            bool other = false;
-            const Vec<Arg>& args = args_of[fi / chunk];
-            for (u32 si = own[fi].first_site, se = si + own[fi].sites; si < se && !other; ++si) {
-                const Site& st = sites_of[fi / chunk][si];
-                if (st.g->writes_other) {
-                    other = true;
-                    break;
-                }
-                if (!st.g->written_params) continue;
-                for (u32 a = st.first; a < st.first + st.count; ++a) {
-                    if (!(st.g->written_params >> args[a].k & 1)) continue;
-                    if (args[a].p < 0) {
-                        other = true;
-                        break;
-                    }
-                    w |= u64{1} << args[a].p;
-                }
-            }
-            if (other) {
-                f->writes_other = true, changed = true;
-            } else if (w != f->written_params) {
-                f->written_params = w, changed = true;
-            }
-        }
+        for (u32 c : next) queued[c] = 0;
+        order.swap(next);
     }
-    if (!hoist_candidates) return;
-    hoist_candidates->clear();
-    for (usize fi = 0; fi < m.funcs.size(); ++fi) {
-        bool any = own[fi].pure_calls;
-        for (u32 si = own[fi].first_site, se = si + own[fi].sites; si < se && !any; ++si) {
-            const Function* g = sites_of[fi / chunk][si].g;
-            any = sites_of[fi / chunk][si].block && !g->writes_other && !g->written_params && g->loops && !g->reg_ret
-                && g->ret_ty != Ty::None;
-        }
-        if (any) hoist_candidates->push_back(m.funcs[fi]);
-    }
+    writes.solve();
 }
 
 static bool precise_form(const AliasInfo& ai, const Inst* addr, i64 width, bool* strided, i64* lo, i64* hi) {

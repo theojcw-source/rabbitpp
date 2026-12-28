@@ -480,6 +480,60 @@ static double __ftl_pow_special(double tmp, unsigned long long sbits, unsigned l
   }
 __FTL_POW_CORE(__ftl_pow_hw, __builtin_ftl_fma)
 __FTL_POW_CORE(__ftl_pow_sw, __FTL_SW_FMA)
+//@expand
+#define __FTL_LOG_DD_CORE(name, FMA)                                                                \
+  __attribute__((always_inline)) static double name(double a, double b, double k, double* l) {      \
+    const double* L = __ftl_pow_tab();                                                              \
+    union { double d; unsigned long long u; } ab = {a}, z, sc;                                      \
+    unsigned long long tmp = ab.u - 0x3fe6955500000000ULL, ex = tmp & 0xfffULL << 52;               \
+    int i = (int)((tmp >> 45) % 128);                                                               \
+    double kd = (double)((long long)tmp >> 52) + k;                                                 \
+    z.u = ab.u - ex, sc.u = 0x3ff0000000000000ULL - ex;                                             \
+    double c = L[3 * i], r = FMA(z.d, c, -1.0), rl = b * sc.d * c;                                  \
+    double t1 = FMA(kd, 0x1.62e42fefa3800p-1, L[3 * i + 1]), t2 = r + t1;                           \
+    double lo1 = FMA(kd, 0x1.ef35793c76730p-45, L[3 * i + 2]), lo2 = r + (t1 - t2);                 \
+    double ar = r * -0x1p-1, ar2 = r * ar, ar3 = r * ar2, hi = t2 + ar2;                             \
+    double lo3 = FMA(r, ar, -ar2), lo4 = ar2 + (t2 - hi);                                           \
+    double p = FMA(ar2, FMA(ar2, FMA(r, -0x1.0002b8b263fc3p-3 * -8, 0x1.2495b9b4845e9p-3 * -8),     \
+                            FMA(r, -0x1.555555529a47ap-3 * 4, 0x1.999999959554ep-3 * 4)),           \
+                   FMA(r, -0x1.0000000000006p-2 * -2, 0x1.555555555556p-2 * -2));                   \
+    double lo = FMA(ar3, p, lo4 + (lo3 + (lo1 + lo2))) + FMA(rl, FMA(r, r, -r), rl), h = hi + lo;   \
+    *l = lo + (hi - h);                                                                             \
+    return h;                                                                                       \
+  }
+__FTL_LOG_DD_CORE(__ftl_log_dd_hw, __builtin_ftl_fma)
+__FTL_LOG_DD_CORE(__ftl_log_dd_sw, __FTL_SW_FMA)
+//@expand
+#define __FTL_LOG1P_CORE(name, S, FMA)                                                              \
+  static double name(double x) {                                                                    \
+    double a = __builtin_fabs(x), b = 0, k = 0;                                                     \
+    union { double d; unsigned long long u; } ab = {a};                                             \
+    if (__builtin_expect(ab.u - 0x3f30000000000000ULL >= 0x0480000000000000ULL || x <= -1.0, 0)) {  \
+      if (x != x) return x + x;                                                                     \
+      if (x <= -1.0) return x == -1.0 ? -1.0 / __ftl_opaque(0.0) : __ftl_qnan_invalid();            \
+      if (a < 0x1p-54) return __ftl_tiny(x); \
+      if (x == __builtin_inf()) return x;                                                           \
+      if (a < 0x1p-12)                                                                              \
+        return FMA(x * x, FMA(x, FMA(x, FMA(x, FMA(x, -0x1.5555555555555p-3, 0x1.999999999999ap-3), \
+                                         -0x1p-2), 0x1.5555555555555p-2), -0x1p-1), x);              \
+      a = x * 0x1p-60, k = 60; \
+    } else {                                                                                        \
+      double u = 1.0 + x, v = u - 1.0;                                                              \
+      a = u, b = (1.0 - (u - v)) + (x - v);                                                         \
+    }                                                                                               \
+    double lo, h = S(a, b, k, &lo); \
+    return h;                                                                                       \
+  }
+__FTL_LOG1P_CORE(__ftl_log1p_hw, __ftl_log_dd_hw, __builtin_ftl_fma)
+__FTL_LOG1P_CORE(__ftl_log1p_sw, __ftl_log_dd_sw, __FTL_SW_FMA)
+static double __ftl_log1p_first(double x);
+double log1p(double x) {
+  return (__builtin_ftl_isa() & 512) || __ftl_fma_hw == 2 ? __ftl_log1p_hw(x) : __ftl_log1p_first(x);
+}
+static double __ftl_log1p_first(double x) {
+  if (!__ftl_fma_hw) __ftl_fma_check();
+  return __ftl_fma_hw == 2 ? log1p(x) : __FTL_IF_FMA(log1p(x), __ftl_log1p_sw(x));
+}
 __attribute__((const)) double pow(double x, double y) {
   unsigned long long sign_bias = 0;
   union { double d; unsigned long long u; } bx = {x}, by = {y};

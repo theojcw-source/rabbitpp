@@ -34,7 +34,7 @@ void Parser::declarator_contracts(Type* t, const u32* name, bool not_function) {
         fatal(toks_[last_contracts_].loc(), "only a function's declaration can have contract specifiers");
 }
 
-void Parser::member_contracts(Func* f, const Vec<Var*>& params) {
+void Parser::member_contracts(Func* f, ListRef<Var*> params) {
     if (contract_at(0)) contract_specs();
     if (!last_contracts_) return;
     if (f->is_virtual) fatal(toks_[last_contracts_].loc(), "a virtual function cannot have contract specifiers");
@@ -47,7 +47,7 @@ void Parser::contract_specs() {
     while (contract_at(0)) next(), skip_parens();
 }
 
-Vec<Var*> Parser::written_params(const Vec<Var*>& params) const {
+Vec<Var*> Parser::written_params(ListRef<Var*> params) const {
     Vec<Var*> r;
     for (Var* p : params)
         if (p->name != S_this && p->name != sym_ret_ && p->name != sym_closure_) r.push_back(p);
@@ -86,7 +86,7 @@ bool Parser::redeclares(const Func* f, SrcLoc at) const {
     return !f->runtime && !tu_main_lines_ && !f->tmpl_inst && (f->loc.line != at.line || f->loc.col != at.col);
 }
 
-void Parser::declare_contracts(Func* f, usize at, const Vec<Var*>& params, bool redeclared, Vec<Pair<u32, TArg>> bindings) {
+void Parser::declare_contracts(Func* f, usize at, ListRef<Var*> params, bool redeclared, ThinVec<PlainPair<u32, TArg>> bindings) {
     last_contracts_ = 0;
     SrcLoc loc = toks_[at].loc();
     if (is(Tok::Assign) && (peek(1).kind == Tok::KwDefault || is_ident(S_delete, 1)))
@@ -146,7 +146,7 @@ Expr* Parser::contract_var(Var* v, SrcLoc loc) {
             auto by_value = [&](const Var* p) {
                 return (p->ty->kind != TypeKind::Ref || p->ty->copy_in) && !(p->cv & Var::obj_const) && !p->is_const;
             };
-            const Vec<Var*>& declared = contracts_.at(f).params;
+            const auto& declared = contracts_.at(f).params;
             usize hidden = f->params.size() - written_params(f->params).size();
             if (by_value(v) || (k >= hidden && k - hidden < declared.size() && by_value(declared[k - hidden])))
                 fatal(loc, "parameter '{}' must be const to be used in a postcondition", String(interner().name(v->name)));

@@ -28,7 +28,7 @@ Var* Parser::local_object(const Expr* e) const {
     Var* v = nullptr;
     if (e->kind == ExprKind::Var) {
         v = e->var;
-        if (!v || v->ty->kind == TypeKind::Ref || v->prvalue || v->alias || v->at_ptr || v->bf_obj) return nullptr;
+        if (!v || v->ty->kind == TypeKind::Ref || v->prvalue || v->alias || v->at_ptr || v->bf_obj()) return nullptr;
     } else if (e->kind == ExprKind::Deref && e->a && e->a->kind == ExprKind::Var) {
         v = e->a->var;
         if (!v || v->ty->kind != TypeKind::Ref || !v->ty->copy_in
@@ -138,7 +138,7 @@ void Parser::note_move(Expr* x) {
     if (v->is_const || (v->cv & Var::obj_const) || toks_[k].sym != v->name) return;
     Type* t = unref(v->ty);
     if (t->kind == TypeKind::Struct && t->sd
-        && (t->sd->tmpl ? t->sd->tmpl->runtime : any_of(t->sd->methods, &Func::runtime))) {
+        && (t->sd->tmpl ? t->sd->tmpl->runtime : any_of(t->sd->methods, [](const Func* f) { return f->runtime; }))) {
         StringView tn = last_name(interner().name(t->sd->tmpl ? t->sd->tmpl->name : t->sd->name));
         for (const char* n : {"unique_ptr", "shared_ptr", "weak_ptr", "unique_lock", "shared_lock", "thread", "jthread",
                               "any", "future", "shared_future", "promise", "packaged_task"})
@@ -336,10 +336,10 @@ bool Parser::keeps_param(Func* f, u32 i) {
     usize at = f->lazy ? f->lazy->pos : 0;
     if (!f->lazy && !f->is_ctor)
         if (auto it = body_at_.find(f); it != body_at_.end()) at = it->second;
-    const Vec<Var*>& ps = f->lazy ? f->lazy->params : f->params;
+    const auto& ps = f->lazy ? f->lazy->params : f->params;
     usize j = i - (ps.size() < f->ty->params.size() ? f->ty->params.size() - ps.size() : 0);
     if (!at || j >= ps.size() || body_moves(at, ps[j]->name)) return false;
-    return none_of(f->pack_syms, [&](u32 s) { return body_moves(at, s); });
+    return none_of(f->pack_syms(), [&](u32 s) { return body_moves(at, s); });
 }
 
 bool Parser::lambda_visitor_keeps(usize lb) {
@@ -370,7 +370,7 @@ bool Parser::lambda_visitor_keeps(usize lb) {
 static bool is_std_error_code(const StructDef* sd) {
     StringView n = interner().name(sd->name);
     if (n != "std::error_code" && n != "error_code") return false;
-    return any_of(sd->methods, &Func::runtime);
+    return any_of(sd->methods, [](const Func* f) { return f->runtime; });
 }
 
 bool Parser::warn_unchecked(Func* f, usize from) {
@@ -524,7 +524,7 @@ void Parser::check_delete_dtor(Type* t, SrcLoc loc) {
         if (v->method == S_dtor) return;
     if (sd->dtor_hidden || sd->is_final) return;
     StringView cn = last_name(interner().name(sd->name));
-    bool abstract = any_of(sd->vtable, &Func::is_pure);
+    bool abstract = any_of(sd->vtable, [](const Func* f) { return f->is_pure; });
     for (usize k = pos_; k-- > 0 && k + 64 > pos_;)
         if (toks_[k].line == loc.line && toks_[k].col == loc.col) {
             span_tokens(k, pos_ - 1);

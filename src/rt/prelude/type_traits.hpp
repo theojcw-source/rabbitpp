@@ -563,6 +563,8 @@ template <class T, class U> concept __ftl_crw =
     && convertible_to<T, typename common_reference<T, U>::type> && convertible_to<U, typename common_reference<T, U>::type>;
 template <class T, class U> inline constexpr bool __ftl_crw_v = __ftl_crw<T, U>;
 template <class T> inline constexpr bool __ftl_crw_v<T&, T&> = true;
+template <class T> requires(!is_const_v<T> && !is_function_v<T>) inline constexpr bool __ftl_crw_v<const T&, T&> = true;
+template <class T> requires(!is_const_v<T> && !is_function_v<T>) inline constexpr bool __ftl_crw_v<T&, const T&> = true;
 template <class T, class U> concept common_reference_with = __ftl_crw_v<T, U>;
 template <class T, class U> concept __ftl_cw =
     requires { typename common_type<T, U>::type; typename common_type<U, T>::type; }
@@ -579,21 +581,22 @@ template <class T, class U> concept common_with = __ftl_cw_v<T, U>;
 template <class T> concept destructible = is_nothrow_destructible_v<T>;
 template <class T, class... A> concept constructible_from = destructible<T> && is_constructible_v<T, A...>;
 template <class T> concept default_initializable = constructible_from<T> && requires { T{}; } && requires { ::new T; };
-template <class T> inline constexpr bool __ftl_conv_self_v = convertible_to<T, T>;
+template <class T> inline constexpr bool __ftl_conv_self_v = is_convertible_v<T, T>;
 template <class T> concept move_constructible = constructible_from<T, T> && __ftl_conv_self_v<T>;
-template <class T> concept __ftl_copy_ctor_rest = constructible_from<T, T&> && convertible_to<T&, T> && convertible_to<const T&, T>
-    && constructible_from<T, const T> && convertible_to<const T, T>;
-template <class T> inline constexpr bool __ftl_copy_ctor_rest_v = __ftl_copy_ctor_rest<T>;
+template <class T> inline constexpr bool __ftl_copy_ctor_rest_v = is_constructible_v<T, T&> && is_convertible_v<T&, T>
+    && is_convertible_v<const T&, T> && is_constructible_v<T, const T> && is_convertible_v<const T, T>;
 template <class T> concept copy_constructible = move_constructible<T> && constructible_from<T, const T&> && __ftl_copy_ctor_rest_v<T>;
 template <class L, class R> concept assignable_from = is_lvalue_reference_v<L>
     && common_reference_with<const remove_reference_t<L>&, const remove_reference_t<R>&>
     && requires(L l, R&& r) { { l = static_cast<R&&>(r) } -> same_as<L>; };
+template <class T> concept __ftl_pair_swap = requires { typename T::__ftl_pair_self; }
+    && is_swappable_v<remove_reference_t<decltype((declval<T&>().first))>> && is_swappable_v<remove_reference_t<decltype((declval<T&>().second))>>;
 template <class T> inline constexpr bool __ftl_swappable_v = requires(T& a, T& b) { __ftl_own_swap(a, b); }
-    || (is_move_constructible_v<T> && is_move_assignable_v<T>);
+    || (is_move_constructible_v<T> && is_move_assignable_v<T>) || __ftl_pair_swap<T>;
 template <class T, unsigned long N> inline constexpr bool __ftl_swappable_v<T[N]> = __ftl_swappable_v<T>;
 template <class T> concept swappable = __ftl_swappable_v<remove_reference_t<T>>;
 template <class T> concept __ftl_std_swappable = requires(T& a, T& b) { __ftl_own_swap(a, b); }
-    || (!is_unbounded_array_v<T> && requires(T& a, T& b) { swap(a, b); } && __ftl_swappable_v<remove_reference_t<T>>);
+    || (!is_unbounded_array_v<T> && __ftl_swappable_v<remove_reference_t<T>> && requires(T& a, T& b) { swap(a, b); });
 template <class T, class U> concept __ftl_rswap = requires(T&& a, U&& b) { __ftl_own_swap(static_cast<T&&>(a), static_cast<U&&>(b)); }
     || (is_lvalue_reference_v<T> && is_lvalue_reference_v<U> && is_same_v<T, U> && swappable<T>);
 template <class T, class U> concept swappable_with = common_reference_with<T, U>
@@ -664,12 +667,16 @@ template <class F, class O, class... A> struct __ftl_memptr_inv<F, O, A...>
 template <class F, class... A> concept invocable = (!is_void_v<A> && ...) &&
     ((!is_member_pointer_v<remove_cvref_t<F>> && requires { declval<__ftl_callee_t<F>>()(declval<A>()...); })
     || (is_member_pointer_v<remove_cvref_t<F>> && __ftl_memptr_inv<F, A...>::value));
-template <class D, bool C, bool V, int K>
-using __ftl_ref_res_t = conditional_t<K == 0, D,
-    conditional_t<K == 1, conditional_t<V, volatile conditional_t<C, const remove_cvref_t<D>, remove_reference_t<D>>,
-                                        conditional_t<C, const remove_cvref_t<D>, remove_reference_t<D>>>&,
-                          conditional_t<V, volatile conditional_t<C, const remove_cvref_t<D>, remove_reference_t<D>>,
-                                        conditional_t<C, const remove_cvref_t<D>, remove_reference_t<D>>>&&>>;
+template <class D, bool C, bool V, int K> struct __ftl_ref_res { using type = D; };
+template <class D> struct __ftl_ref_res<D, false, false, 1> { using type = remove_reference_t<D>&; };
+template <class D> struct __ftl_ref_res<D, true, false, 1> { using type = const remove_cvref_t<D>&; };
+template <class D> struct __ftl_ref_res<D, false, true, 1> { using type = volatile remove_reference_t<D>&; };
+template <class D> struct __ftl_ref_res<D, true, true, 1> { using type = const volatile remove_cvref_t<D>&; };
+template <class D> struct __ftl_ref_res<D, false, false, 2> { using type = remove_reference_t<D>&&; };
+template <class D> struct __ftl_ref_res<D, true, false, 2> { using type = const remove_cvref_t<D>&&; };
+template <class D> struct __ftl_ref_res<D, false, true, 2> { using type = volatile remove_reference_t<D>&&; };
+template <class D> struct __ftl_ref_res<D, true, true, 2> { using type = const volatile remove_cvref_t<D>&&; };
+template <class D, bool C, bool V, int K> using __ftl_ref_res_t = typename __ftl_ref_res<D, C, V, K>::type;
 template <class V, class F, class... A> struct __ftl_invoke_res_mp {};
 template <class F, class... A> struct __ftl_invoke_res_mp<void_t<decltype(invoke(declval<F>(), declval<A>()...))>, F, A...> {
   using type = __ftl_ref_res_t<decltype(invoke(declval<F>(), declval<A>()...)), __builtin_ftl_const_obj(invoke(declval<F>(), declval<A>()...)),
@@ -987,12 +994,14 @@ template <class I> concept __ftl_rvref_ok = !__builtin_ftl_user_class(*static_ca
     || (common_reference_with<iter_reference_t<I>&&, iter_rvalue_reference_t<I>&&>
         && common_reference_with<iter_rvalue_reference_t<I>&&, const iter_value_t<I>&>
         && same_as<iter_rvalue_reference_t<const I>, iter_rvalue_reference_t<I>>);
-template <class I> concept indirectly_readable = !__ftl_void_value<remove_cvref_t<I>> && requires(const I i) { *i; }
+template <class I> inline constexpr bool __ftl_ind_read_v = !__ftl_void_value<remove_cvref_t<I>> && requires(const I i) { *i; }
     && is_same_v<iter_reference_t<const remove_cvref_t<I>>, iter_reference_t<remove_cvref_t<I>>>
     && (!__ftl_tagged<remove_cvref_t<I>> || requires { typename remove_cvref_t<I>::value_type; }
         || requires { typename remove_cvref_t<I>::element_type; })
     && requires { typename iter_value_t<I>; }
     && common_reference_with<iter_reference_t<remove_cvref_t<I>>&&, iter_value_t<I>&>;
+template <class T> requires is_object_v<T> inline constexpr bool __ftl_ind_read_v<T*> = true;
+template <class I> concept indirectly_readable = __ftl_ind_read_v<I>;
 template <class I> concept input_iterator =
     input_or_output_iterator<I> && indirectly_readable<I> && __ftl_iter_is<I, input_iterator_tag>;
 template <class I> concept forward_iterator =
@@ -1015,12 +1024,14 @@ template <class I> concept __ftl_contiguous_tr = random_access_iterator<I> && is
     && same_as<iter_value_t<I>, remove_cvref_t<iter_reference_t<I>>>
     && requires(const I& i) { { std::to_address(i) } -> same_as<add_pointer_t<iter_reference_t<I>>>; }
     && __ftl_iter_is<I, contiguous_iterator_tag>;
-template <class O, class T> concept indirectly_writable = requires(O&& o, T&& t) {
+template <class O, class T> inline constexpr bool __ftl_ind_write_v = requires(O&& o, T&& t) {
   *o = static_cast<T&&>(t);
   *static_cast<O&&>(o) = static_cast<T&&>(t);
   const_cast<const iter_reference_t<O>&&>(*o) = static_cast<T&&>(t);
   const_cast<const iter_reference_t<O>&&>(*static_cast<O&&>(o)) = static_cast<T&&>(t);
 } && is_assignable_v<iter_reference_t<O>, T&&>;
+template <class O, class T> requires is_object_v<O> inline constexpr bool __ftl_ind_write_v<O*, T> = is_assignable_v<O&, T&&>;
+template <class O, class T> concept indirectly_writable = __ftl_ind_write_v<O, T>;
 template <class I, class T> concept output_iterator =
     input_or_output_iterator<I> && indirectly_writable<I, T> && requires(I i, T&& t) { *i++ = static_cast<T&&>(t); };
 template <class S> constexpr bool __ftl_in1_it() {
@@ -1606,6 +1617,15 @@ template <class T> struct __ftl_vec_members {
       __cap = (long)n;
     }
   }
+  void __fresh(unsigned long n) {
+    if ((long)n <= __cap) return;
+    if (n > max_size()) throw length_error("cannot create std::vector larger than max_size()");
+    if (n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
+    free(__p);
+    __p = nullptr, __cap = 0;
+    __p = __block((long)n);
+    __cap = (long)n;
+  }
   T* erase(const T* f, const T* l) {
     long at = f - __p, n = l - f;
     if constexpr (!is_trivially_relocatable_v<T>) {
@@ -1627,13 +1647,13 @@ template <class T> struct __ftl_vec_members {
   }
   T* insert(const T* pos, const T& x) {
     if constexpr (!is_trivially_relocatable_v<T>)
-      return __ftl_vec_insert_obs<false>(this, pos - __p, (T*)&x);
+      return __ftl_vec_insert_obs<T>(this, pos - __p, &x);
     T c(x);
     return __put(pos - __p, c);
   }
   T* insert(const T* pos, T&& x) {
     if constexpr (!is_trivially_relocatable_v<T>)
-      return __ftl_vec_insert_obs<true>(this, pos - __p, &x);
+      return __ftl_vec_insert_obs<T>(this, pos - __p, &x);
     T c(static_cast<T&&>(x));
     return __put(pos - __p, c);
   }
@@ -1665,7 +1685,7 @@ template <class T> struct __ftl_vec_members {
         try {
           for (; i < __n; i++)
             if constexpr (mv) new (d + (i < at ? i : i + (long)n)) T(static_cast<T&&>(__p[i]));
-            else new (d + (i < at ? i : i + (long)n)) T(__p[i]);
+            else new (d + (i < at ? i : i + (long)n)) T(static_cast<const T&>(__p[i]));
         } catch (...) {
           for (long j = 0; j < i; j++) d[j < at ? j : j + (long)n].~T();
           __ftl_destroy_fwd(d + at, (long)n);
@@ -1870,16 +1890,11 @@ template <class A, class U> using __ftl_rebind = typename __ftl_rebind_of<A, U>:
   template <class X, class L> struct __ftl_mt_##M { using type = typename L::type; };                                 \
   template <class X, class L> requires requires { typename X::M; }                                                     \
   struct __ftl_mt_##M<X, L> { using type = typename X::M; };
-__FTL_MEMBER_TYPE(element_type)
-__FTL_MEMBER_TYPE(difference_type)
-__FTL_MEMBER_TYPE(pointer)
-__FTL_MEMBER_TYPE(const_pointer)
-__FTL_MEMBER_TYPE(void_pointer)
-__FTL_MEMBER_TYPE(const_void_pointer)
-__FTL_MEMBER_TYPE(size_type)
-__FTL_MEMBER_TYPE(propagate_on_container_copy_assignment)
-__FTL_MEMBER_TYPE(propagate_on_container_move_assignment)
-__FTL_MEMBER_TYPE(propagate_on_container_swap)
+__FTL_MEMBER_TYPE(element_type)                            __FTL_MEMBER_TYPE(difference_type)
+__FTL_MEMBER_TYPE(pointer)                                 __FTL_MEMBER_TYPE(const_pointer)
+__FTL_MEMBER_TYPE(void_pointer)                            __FTL_MEMBER_TYPE(const_void_pointer)
+__FTL_MEMBER_TYPE(size_type)                               __FTL_MEMBER_TYPE(propagate_on_container_copy_assignment)
+__FTL_MEMBER_TYPE(propagate_on_container_move_assignment)  __FTL_MEMBER_TYPE(propagate_on_container_swap)
 __FTL_MEMBER_TYPE(is_always_equal)
 #undef __FTL_MEMBER_TYPE
 template <class A>

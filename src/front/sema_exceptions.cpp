@@ -12,7 +12,7 @@ void Parser::init_exceptions() {
         Var* g = new_var(interner().intern(n), t);
         g->global = true;
         g->tls = true;
-        g->data.assign(t->size, 0);
+        g->data().assign(t->size, 0);
         prog_.globals.push_back(g);
         return g;
     };
@@ -26,7 +26,7 @@ void Parser::init_exceptions() {
     prog_.exc_type = exc_type_;
     exc_parked_ = global("__ftl_exc_parked", int_type);
     prog_.exc_parked = exc_parked_;
-    auto fn = [&](const char* n, Type* ret, const Vec<Type*>& ps) {
+    auto fn = [&](const char* n, Type* ret, ListRef<Type*> ps) {
         return internal_func(interner().intern(n), ret, ps);
     };
     throw_point_ = fn("__ftl_throw_point", void_type, {});
@@ -202,7 +202,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
     init_exceptions();
     prog_.has_handlers = true;
     Stmt* t = mk_stmt(StmtKind::Try, loc);
-    t->step = rethrow ? int_lit(0, int_type) : exc_cleanup();
+    t->expr = rethrow ? int_lit(0, int_type) : exc_cleanup();
     usize saved = exc_boundary_;
     if (!rethrow) exc_boundary_ = live_.size();
     Func* outer_try = try_fn_;
@@ -253,7 +253,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
         Stmt* rec_init = nullptr;
         {
             Var* rec = new_temp(array(long_type, 7), hl);
-            rec->cleanup = exc_end_;
+            rec->rare.own().cleanup = exc_end_;
             Expr* ri = nullptr;
             Var* from[] = {exc_obj_, exc_type_, outer_obj, outer_type, outer_active, exc_hobj_, exc_htype_};
             for (usize k = 0; k < 7; ++k)
@@ -490,7 +490,7 @@ static void collect_calls(Stmt* s, Vec<Func*>& out, const ThrowFilter& tf, Vec<T
         TryCalls t;
         t.cond.assign(out.begin() + first, out.end());
         for (Stmt* c : s->clist()) collect_calls(c, t.handlers, tf, tries);
-        if (Expr* x = s->step_expr()) collect_calls(x, t.handlers, tf);
+        if (Expr* x = s->try_cleanup()) collect_calls(x, t.handlers, tf);
         if (!t.handlers.empty()) tries->push_back(std::move(t));
         return;
     }
@@ -501,6 +501,7 @@ static void collect_calls(Stmt* s, Vec<Func*>& out, const ThrowFilter& tf, Vec<T
     if (Stmt* x = s->else_stmt()) collect_calls(x, out, tf, tries);
     for (Stmt* c : s->clist()) collect_calls(c, out, tf, tries);
 }
+static bool calls_nothing(const Expr* e) { return !e || (e->kind <= ExprKind::FuncRef && !e->a && !e->b); }
 static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
     for (; e; e = e->a) {
         if (e->kind == ExprKind::Call) {
@@ -511,11 +512,12 @@ static void collect_calls(Expr* e, Vec<Func*>& out, const ThrowFilter& tf) {
             out.push_back(f);
         } else {
             if (Expr* c = e->third()) collect_calls(c, out, tf);
-            if (e->b) collect_calls(e->b, out, tf);
+            if (!calls_nothing(e->b)) collect_calls(e->b, out, tf);
             if (Stmt* s = e->body_stmt()) collect_calls(s, out, tf);
         }
+        if (!Expr::has_args(e->kind)) continue;
         for (Expr* a : e->cargs())
-            if (a) collect_calls(a, out, tf);
+            if (!calls_nothing(a)) collect_calls(a, out, tf);
     }
 }
 

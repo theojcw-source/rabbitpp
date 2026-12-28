@@ -39,7 +39,7 @@ inline void place_call_hi_insts(Function& f) {
 template <class Target>
 class FuncAlloc {
     friend Target;
-    FuncAlloc(Function& f, bool opt) : f_(f), opt_(opt) {}
+    FuncAlloc(Function& f, bool opt) : f_(f), opt_(opt), measured_(opt && f.profiled && f.blocks[0]->count) {}
 
    protected:
     Target& t() { return static_cast<Target&>(*this); }
@@ -57,6 +57,7 @@ class FuncAlloc {
 
     Function& f_;
     bool opt_;
+    bool measured_;
     bool any_split_ = false;
     bool loops_found_ = false;
     bool occ_built_ = false;
@@ -207,7 +208,7 @@ class FuncAlloc {
         for (usize bi = f_.blocks.size(); bi-- > 0;) {
             Block* b = f_.blocks[bi];
             i32 from = block_from_[b->id], to = block_to_[b->id];
-            f32 w = depth_weight(b->loop_depth);
+            f32 w = weight_of(b);
             for (usize wd = 0; wd < words; ++wd)
                 for (u64 m = live_out[bi * words + wd]; m; m &= m - 1)
                     intervals_[live_val_[wd * 64 + __builtin_ctzll(m)]].add_range(from, to);
@@ -230,19 +231,17 @@ class FuncAlloc {
                     for (usize j = 0; j < i->ops.size(); ++j) {
                         Inst* o = i->ops[j];
                         if (t().folded(o->id)) continue;
-                        f32 ew = depth_weight(b->preds[j]->loop_depth);
+                        f32 ew = weight_of(b->preds[j]);
                         LiveInterval& oi = intervals_[o->id];
                         oi.weight += t().cheap_remat(o) ? ew * 0.25f : ew;
                         oi.copy_weight += ew;
                         iv.weight += ew;
                         iv.copy_weight += ew;
                         if (o != i) {
-                            iv.copies.push_back({o->id, ew});
-                            oi.copies.push_back({i->id, ew});
-                            if (opt_) {
-                                iv.copy_edge.push_back({b->preds[j]->id, b->id});
-                                oi.copy_edge.push_back({b->preds[j]->id, b->id});
-                            }
+                            Pair<i32, i32> edge{};
+                            if (opt_) edge = {b->preds[j]->id, b->id};
+                            iv.copies.push_back({o->id, ew, edge});
+                            oi.copies.push_back({i->id, ew, edge});
                             iv.add_hint(o->id, true);
                             oi.add_hint(i->id, true);
                             join_groups(intervals_, i->id, o->id);
@@ -352,24 +351,24 @@ class FuncAlloc {
         }
         return true;
     }
-    Vec<LiveRange> region_ranges(const Vec<Block*>& body) {
-        Vec<LiveRange> lr;
+    LiveRanges region_ranges(const Vec<Block*>& body) {
+        LiveRanges lr;
         lr.reserve(body.size());
         for (Block* x : body) lr.push_back({block_from_[x->id], block_to_[x->id]});
         normalize_ranges(lr);
         return lr;
     }
-    static Vec<LiveRange> subtract(const Vec<LiveRange>& r, const Vec<LiveRange>& lr) {
-        Vec<LiveRange> keep;
+    static LiveRanges subtract(const LiveRanges& r, const LiveRanges& lr) {
+        LiveRanges keep;
         keep.reserve(r.size() + lr.size());
-        Scratch<Vec<LiveRange>> cut;
+        Scratch<LiveRanges> cut;
         split_ranges(r, lr, keep, cut);
         return keep;
     }
-    Vec<LiveRange> keep_, cut_;
-    i32 cut_child(usize v, const Vec<LiveRange>& lr, f32 w, bool dormant = false) {
-        Vec<LiveRange>& keep = keep_;
-        Vec<LiveRange>& cut = cut_;
+    LiveRanges keep_, cut_;
+    i32 cut_child(usize v, const LiveRanges& lr, f32 w, bool dormant = false) {
+        LiveRanges& keep = keep_;
+        LiveRanges& cut = cut_;
         keep.clear(), cut.clear();
         split_ranges(intervals_[v].ranges, lr, keep, cut);
         if (cut.empty() || keep.empty()) return -1;
@@ -424,12 +423,12 @@ class FuncAlloc {
                 use_w[o->id] += bw;
             };
             for (Block* x : body) {
-                f32 bw = depth_weight(x->loop_depth);
+                f32 bw = weight_of(x);
                 for (Inst* i : x->insts) {
                     if (i->op == Op::Phi) {
                         for (usize k = 0; k < i->ops.size(); ++k)
                             if (in_stamp[x->preds[k]->id] == gen)
-                                use(i->ops[k], depth_weight(x->preds[k]->loop_depth));
+                                use(i->ops[k], weight_of(x->preds[k]));
                             else use(i->ops[k], 0);
                     } else if (!t().folded(i->id)) {
                         t().for_each_use(i, [&](Inst* o) { use(o, bw); });
@@ -443,9 +442,14 @@ class FuncAlloc {
                     enclosing[v] = intervals_[c].dormant ? c : -1;
                 }
             Vec<Pair<i32, i32>> children;
-            Vec<LiveRange> lr = region_ranges(body);
+            LiveRanges lr = region_ranges(body);
             int depth_out = max(h->loop_depth - 1, 0);
             f32 w = 2.0f * depth_weight(depth_out);
+            if (measured_) {
+                w = 0;
+                for (Block* p : h->preds)
+                    if (in_stamp[p->id] != gen) w += 2.0f * block_freq(p);
+            }
             for_each_live_in(h, [&](usize v) {
                 if (v >= n || (cover_stamp[v] == gen && enclosing[v] < 0)) return;
                 if (!intervals_[v].allowed || intervals_[v].empty() || !inst_of_[v]) return;
@@ -466,7 +470,7 @@ class FuncAlloc {
                     outer_of_.resize(intervals_.size(), -1);
                     for (i32 o = enclosing[v]; o >= 0 && intervals_[o].dormant;
                          o = outer_of_[o]) {
-                        Vec<LiveRange>& outer = intervals_[o].ranges;
+                        LiveRanges& outer = intervals_[o].ranges;
                         outer = subtract(outer, lr);
                     }
                     outer_of_[c] = enclosing[v];
@@ -498,7 +502,7 @@ class FuncAlloc {
         Vec<u8> seed(nb, 0);
         bool any = false;
         for (i32 b : call_block_)
-                if (f_.blocks[b]->loop_depth > 0 && f_.blocks[b]->loop_freq <= 0.2f)
+                if (f_.blocks[b]->loop_depth > 0 && freq_of(f_, f_.blocks[b]).loop_freq <= 0.2f)
                     seed[b] = 1, any = true;
         for (usize v = 0; v < n && v < spill_at_.size(); ++v) {
             i32 p = spill_at_[v];
@@ -513,7 +517,7 @@ class FuncAlloc {
         if (!loops_found_) headers.clear(), bodies.clear(), find_loops(headers, bodies), loops_found_ = true;
         if (headers.empty()) return false;
         Vec<u8> in_body(nb, 0), in_region(nb, 0);
-        auto cold = [&](Block* b) { return b->loop_freq <= 0.2f; };
+        auto cold = [&](Block* b) { return loop_freq(b) <= 0.2f; };
         usize first_child = intervals_.size();
         Vec<u32> covered(n, 0), used(n, 0);
         Vec<f32> use_w(n, 0);
@@ -534,7 +538,7 @@ class FuncAlloc {
                            && d->idom->loop_depth == h->loop_depth)
                         d = d->idom;
                 if (d == h || d->preds.size() != 1 || in_region[d->id] || t().table_touch(d->preds[0])) continue;
-                if (seed[c->id] == 2 && d->loop_freq > 0.5f) continue;
+                if (seed[c->id] == 2 && loop_freq(d) > 0.5f) continue;
                 Vec<Block*> region;
                 for (Block* x : bodies[li])
                     if (dom(d, x)) region.push_back(x);
@@ -551,8 +555,7 @@ class FuncAlloc {
                     use_w[o->id] += bw;
                 };
                 for (Block* x : region) {
-                    f32 bw =
-                        depth_weight(x->loop_depth) * max(x->loop_freq, 0.0625f);
+                    f32 bw = measured_ ? block_freq(x) : depth_weight(x->loop_depth) * max(loop_freq(x), 0.0625f);
                     for (Inst* i : x->insts)
                         if (i->op == Op::Phi) {
                             for (usize k = 0; k < i->ops.size(); ++k)
@@ -561,7 +564,7 @@ class FuncAlloc {
                             t().for_each_use(i, [&](Inst* o) { use(o, bw); });
                         }
                 }
-                Vec<LiveRange> lr = region_ranges(region);
+                LiveRanges lr = region_ranges(region);
                 Vec<Pair<i32, i32>> children;
                 for_each_live_in(d, [&](usize v) {
                     if (v >= n || covered[v] == gen || !intervals_[v].allowed || intervals_[v].empty()
@@ -603,7 +606,7 @@ class FuncAlloc {
             Vec<Block*> body;
             for (Block* x : f_.blocks)
                 if (rin[x->id]) body.push_back(x);
-            Vec<LiveRange> lr = region_ranges(body);
+            LiveRanges lr = region_ranges(body);
             Vec<Pair<i32, i32>> children;
             if (n_spills_ == 0 && !any)
                 pre_split_ = intervals_;
@@ -649,7 +652,7 @@ class FuncAlloc {
             while (!work.empty()) {
                 Block* x = take_back(work);
                 in[x->id] = 2;
-                for (Block* c : x->dom_children) work.push_back(c);
+                for (Block* c : x->dom_children()) work.push_back(c);
             }
         }
         for (Block* x : f_.blocks)
@@ -675,9 +678,9 @@ class FuncAlloc {
     bool wrap_regions(const Vec<u8>& need, Vec<u8>& in, Vec<Block*>& roots) {
         roots.clear();
         if (Block* w = wrap_region(need, in)) {
-            if (freq_ready_ && w->loop_freq > 0.05f) {
+            if (freq_ready_ && loop_freq(w) > 0.05f) {
                 Vec<u8> in2;
-                if (several_regions(need, in2, roots, w->loop_freq - 0.05f)) {
+                if (several_regions(need, in2, roots, loop_freq(w) - 0.05f)) {
                     in = std::move(in2);
                     return true;
                 }
@@ -712,7 +715,7 @@ class FuncAlloc {
                 for (usize j = i + 1; j < roots.size() && !merged; ++j) {
                     Block* d = nca(roots[i], roots[j]);
                     while (d != entry && no_frame_root(d)) d = d->idom;
-                    if (d == entry || d->loop_freq > roots[i]->loop_freq + roots[j]->loop_freq + 0.01f)
+                    if (d == entry || loop_freq(d) > loop_freq(roots[i]) + loop_freq(roots[j]) + 0.01f)
                         continue;
                     roots[i] = d;
                     roots.erase(roots.begin() + j);
@@ -724,7 +727,7 @@ class FuncAlloc {
         }
         if (roots.size() < 2) return false;
         f32 q = 0;
-        for (Block* r : roots) q += r->loop_freq;
+        for (Block* r : roots) q += loop_freq(r);
         if (q > limit) return false;
         if (!region_of(need, roots.data(), roots.size(), in)) return false;
         for (Block* r : roots)
@@ -877,10 +880,21 @@ class FuncAlloc {
         t().finish_allocation();
     }
     SplitInfo split_info_;
-    f32 block_freq(const Block* b) const { return max(b->freq, 1.0f / 64); }
+    f32 block_freq(const Block* b) const { return max(freq_of(f_, b).freq, 1.0f / 64); }
+    f32 loop_freq(const Block* b) const { return freq_of(f_, b).loop_freq; }
+    f32 weight_of(const Block* b) {
+        if (!measured_) return depth_weight(b->loop_depth);
+        need_block_freq();
+        return block_freq(b);
+    }
     f32 edge_freq(const Block* p, const Block* s) {
         need_block_freq();
         f32 f = block_freq(p);
+        if (measured_) {
+            if (p->succs.size() < 2) return f;
+            if (f32 m = measured_share(f_, p, s); m >= 0) return f * max(m, 1.0f / 64);
+            return min(f, block_freq(s));
+        }
         if (s->loop_depth >= p->loop_depth) return f * succ_share(f_, p, s);
         return f / depth_weight(min(p->loop_depth - s->loop_depth, 6));
     }
@@ -951,7 +965,7 @@ class FuncAlloc {
         if (kids.empty()) return;
         usize from = intervals_.size();
         for (LiveInterval& c : kids) {
-            Vec<LiveRange>& p = intervals_[c.parent].ranges;
+            LiveRanges& p = intervals_[c.parent].ranges;
             p = subtract(p, c.ranges);
             intervals_.push_back(std::move(c));
         }
@@ -998,7 +1012,7 @@ class FuncAlloc {
         need_block_freq();
         usize k = 0;
         for (Block* b : f_.blocks) {
-            f32 f = max(b->loop_freq, 0.25f) * depth_weight(b->loop_depth);
+            f32 f = measured_ ? block_freq(b) : max(loop_freq(b), 0.25f) * depth_weight(b->loop_depth);
             while (k < call_positions_.size() && call_positions_[k] < block_from_[b->id]) ++k;
             for (; k < call_positions_.size() && call_positions_[k] < block_to_[b->id]; ++k) {
                 call_freq_[k] = f;
@@ -1074,7 +1088,7 @@ class FuncAlloc {
             if (t().table_target(headers[li]->id)) continue;
             pre[li] = P;
             for (Block* x : bodies[li]) {
-                f32 bw = depth_weight(x->loop_depth);
+                f32 bw = weight_of(x);
                 for (Inst* i : x->insts) {
                     if (t().folded(i->id) || i->op == Op::Phi || i->op == Op::Arg) continue;
                     t().for_each_use(i, [&](Inst* o) {
@@ -1136,7 +1150,7 @@ class FuncAlloc {
             i32 chosen = -1;
             for (i8 r :
                  rf_->order[t().is_xmm_ty(ty_of[c.v]) ? RegisterFile::Float : RegisterFile::Int])
-                if (chosen < 0 && keeps(r, ty_of[c.v], calls) && fits(r)) chosen = r;
+                if (chosen < 0 && keeps(c.v, r, ty_of[c.v], calls) && fits(r)) chosen = r;
             if (chosen < 0) continue;
             promoted_ |= RegMask{1} << chosen;
             for (usize l = 0; l < headers.size(); ++l)
@@ -1152,6 +1166,9 @@ class FuncAlloc {
         }
     }
 
+    bool kept_whole(i32 v, i32 r) const {
+        return (used_mask_ >> r & 1) != 0 && (!is_vec_ty(inst_of_[v]->ty) || (intervals_[v].allowed >> r & 1));
+    }
     void promote_in_regions() {
         usize nb = f_.blocks.size(), n = usize(f_.next_id);
         entry_loads_.clear();
@@ -1348,7 +1365,7 @@ class FuncAlloc {
                     chosen = r;
                 };
                 for (i8 r : rf_->order[vec ? RegisterFile::Float : RegisterFile::Int])
-                    if (keeps(r, c.ty, calls)) try_reg(r);
+                    if (keeps(c.v, r, c.ty, calls)) try_reg(r);
                 if (chosen < 0) return false;
                 promoted_ |= RegMask{1} << chosen;
                 occupy(chosen, lo, hi);
@@ -1406,9 +1423,9 @@ class FuncAlloc {
         return m;
     }
     // Whether a value of this type can wait in r: a call may keep only the low half of a register (v8 to v15 on Arm).
-    bool keeps(i32 r, Ty ty, bool calls) const {
+    bool keeps(i32 v, i32 r, Ty ty, bool calls) const {
         if (!(t().allowed_regs(ty, rf_->masks.data()) >> r & 1)) return false;
-        return rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls;
+        return rf_->preserved(r) ? kept_whole(v, r) : !calls;
     }
     bool call_in(i32 lo, i32 hi) const { return !call_positions_.empty() && calls_upto(lo) < calls_upto(hi); }
     bool reg_free_in(i32 r, i32 lo, i32 hi) const {

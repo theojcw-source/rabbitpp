@@ -311,6 +311,7 @@ void finish_at_limit() {
 void diag_drain_held() { drain(true); }
 
 thread_local jmp_buf* recover_jmp = nullptr;
+thread_local Vec<Diagnostic>* trial_reports = nullptr;
 Sanitize sanitize;
 DiagContext diag_ctx;
 bool diag_all_candidates = false, diag_lib_frames = false;
@@ -353,7 +354,10 @@ bool diag_source_has(const char* text) {
     cache.emplace_back(text, v);
     return v;
 }
-bool diag_source_line(u32 line, StringView* out) { return source_line(line, out); }
+bool diag_source_line(u32 line, StringView* out) {
+    end_trial();
+    return source_line(line, out);
+}
 String diag_source_between(SrcLoc from, SrcLoc to) {
     StringView ln;
     if (from.line != to.line || !from.col || to.col <= from.col || !source_line(from.line, &ln)) return "";
@@ -610,6 +614,7 @@ u32 diag_foreign_file(const String& file, const Vec<String>& texts) {
     return first;
 }
 void diag_report_line(const char* text) {
+    end_trial();
     DiagState& d = diag_state();
     if (d.warn_none || d.format == DiagFormat::Json) return;
     const Style& s = palette();
@@ -657,6 +662,7 @@ void diag_finish() {
 }
 
 static void error_text(SrcLoc loc, const Message& m) {
+    end_trial();
     String msg = m.text();
     if (int c = error_at(loc)) return suppress_follow_on(c);
     count_error(loc);
@@ -667,6 +673,7 @@ DIAG_ENTRIES(error, (SrcLoc loc,), (loc,))
 
 static void warning_text(Warn w, SrcLoc loc, const Message& m) {
     DiagState& d = diag_state();
+    if (warn_on(w)) end_trial();
     u8 level = warn_on(w) && soft_depth == 0 ? pragma_level(w, loc) : PragmaIgnored;
     if (level == PragmaIgnored || (level == PragmaNone && !d.enabled[int(w)]) || diag_line_in_system_header(loc.line)
         || line_in_quiet_file(loc.line)) {
@@ -745,6 +752,7 @@ void report_worker_fatal() {
 }
 
 [[noreturn]] static void fatal_text(SrcLoc loc, String msg) {
+    end_trial();
     if (worker_fatal_jmp) worker_fatal(&loc, msg.c_str());
     if (msg.starts_with("internal: ")) internal_error(StringView(msg).substr(10));
     DiagState& d = diag_state();
@@ -777,6 +785,8 @@ void diag_report(Diagnostic g) {
     DiagState& d = diag_state();
     bool is_error = g.severity == DiagSeverity::Error;
     if (soft_depth > 0 || (!is_error && (d.warn_none || !d.src))) return;
+    if (trial_reports && !is_error) return trial_reports->push_back(std::move(g));
+    end_trial();
     u8 pragma = is_error ? PragmaNone : pragma_level(g.flag, g.loc);
     if (pragma == PragmaIgnored) return;
     if (is_error) {
@@ -797,6 +807,7 @@ void diag_report(Diagnostic g) {
 }
 
 [[noreturn]] static void fatal_text(String msg) {
+    end_trial();
     if (worker_fatal_jmp) worker_fatal(nullptr, msg.c_str());
     if (msg.starts_with("internal: ")) internal_error(StringView(msg).substr(10));
     ++diag_state().errors;

@@ -260,14 +260,8 @@ __FTL_VA_BINOP(&, &=) __FTL_VA_BINOP(|, |=) __FTL_VA_BINOP(^, ^=) __FTL_VA_BINOP
     for (unsigned long i = 0; i < a.size(); i++) r[i] = x op a.__v[i];                                                \
     return r;                                                                                                         \
   }
-__FTL_VA_CMP(==)
-__FTL_VA_CMP(!=)
-__FTL_VA_CMP(<)
-__FTL_VA_CMP(>)
-__FTL_VA_CMP(<=)
-__FTL_VA_CMP(>=)
-__FTL_VA_CMP(&&)
-__FTL_VA_CMP(||)
+__FTL_VA_CMP(==)  __FTL_VA_CMP(!=)  __FTL_VA_CMP(<)   __FTL_VA_CMP(>)
+__FTL_VA_CMP(<=)  __FTL_VA_CMP(>=)  __FTL_VA_CMP(&&)  __FTL_VA_CMP(||)
 #undef __FTL_VA_CMP
 #define __FTL_VA_FN(f)                                                                                                \
   template <class T> valarray<T> f(const valarray<T>& a) {                                                            \

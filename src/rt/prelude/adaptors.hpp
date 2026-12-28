@@ -4,6 +4,11 @@
 //@section stack queue
 template <class It> concept __ftl_iter_like = requires(It i) { *i; ++i; };
 template <class T, class A = allocator<T>> class deque;
+template <class Container, class Range> void __ftl_append_range(Container& target, Range& source) {
+  auto current = __ftl_rb(source);
+  const auto last = __ftl_re(source);
+  for (; current != last; ++current) target.push_back(*current);
+}
 //@section stack
 template <class T, class Container = deque<T>>
 class stack {
@@ -30,7 +35,7 @@ class stack {
   template <class R, class Al> requires(__ftl_uses_alloc<Container, Al>) stack(from_range_t, R&& r, const Al& a) : c(a) { push_range(r); }
   template <class R> stack(from_range_t, R&& r) { push_range(r); }
   template <class R> void push_range(R&& r) {
-    for (auto i = __ftl_rb(r); i != __ftl_re(r); ++i) c.push_back(*i);
+    __ftl_append_range(c, r);
   }
   void push(const T& x) { c.push_back(x); }
   void push(T&& x) { c.push_back(static_cast<T&&>(x)); }
@@ -97,7 +102,7 @@ class queue {
   template <class R, class Al> requires(__ftl_uses_alloc<Container, Al>) queue(from_range_t, R&& r, const Al& a) : c(a) { push_range(r); }
   template <class R> queue(from_range_t, R&& r) { push_range(r); }
   template <class R> void push_range(R&& r) {
-    for (auto i = __ftl_rb(r); i != __ftl_re(r); ++i) c.push_back(*i);
+    __ftl_append_range(c, r);
   }
   void push(const T& x) { c.push_back(x); }
   void push(T&& x) { c.push_back(static_cast<T&&>(x)); }
@@ -195,7 +200,7 @@ class priority_queue {
   priority_queue(const Compare& cm, const Container& init) : c(init), comp(cm) { make(); }
   template <class R> priority_queue(from_range_t, R&& r, const Compare& cm = Compare()) : comp(cm) { push_range(r); }
   template <class R> void push_range(R&& r) {
-    for (auto i = __ftl_rb(r); i != __ftl_re(r); ++i) c.push_back(*i);
+    __ftl_append_range(c, r);
     make();
   }
   priority_queue(const Compare& cm, Container&& init) : c(static_cast<Container&&>(init)), comp(cm) { make(); }

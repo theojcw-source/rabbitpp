@@ -507,7 +507,7 @@ struct Loader {
                 if (plain_char(t->base) && !t->mem_of) return TC::CStr;
                 type_fail("a pointer other than 'const char*' cannot be loaded ('" + Types::display(t) + "')");
             case TypeKind::Array:
-                if (t->vla) type_fail("a variable-length array cannot be loaded");
+                if (t->vla()) type_fail("a variable-length array cannot be loaded");
                 return plain_char(Types::unqual(t->base)) ? TC::CharArr : TC::Array;
             case TypeKind::Ref: type_fail("a reference cannot be loaded ('" + Types::display(t) + "')");
             case TypeKind::String:
@@ -573,17 +573,17 @@ struct Loader {
     usize reloc_hint = 0;
     void put_int(u32 off, Type* t, u64 v) const {
         t = Types::unqual(t);
-        std::memcpy(img->data.data() + off, &v, t->size);
+        std::memcpy(img->data().data() + off, &v, t->size);
     }
     void put_bits(u32 off, const Field& f, u64 v) const {
         u64 mask = f.bit_width >= 64 ? ~0ULL : ((1ULL << f.bit_width) - 1);
         u64 unit = 0;
-        std::memcpy(&unit, img->data.data() + off, f.ty->size);
+        std::memcpy(&unit, img->data().data() + off, f.ty->size);
         unit = (unit & ~(mask << f.bit_offset)) | ((v & mask) << f.bit_offset);
-        std::memcpy(img->data.data() + off, &unit, f.ty->size);
+        std::memcpy(img->data().data() + off, &unit, f.ty->size);
     }
     StringView blob_text(u64 e) const {
-        return StringView(reinterpret_cast<const char*>(state.blob->data.data()) + (e & 0xffffffffu) - 1, e >> 32);
+        return StringView(reinterpret_cast<const char*>(state.blob->data().data()) + (e & 0xffffffffu) - 1, e >> 32);
     }
     void blob_reserve(usize n) {
         Vec<u64>& ix = state.blob_index;
@@ -602,9 +602,9 @@ struct Loader {
     u32 blob_string(StringView s) {
         if (!state.blob) {
             state.blob = hidden_global(Types::array(Types::qual(Types::char_type, Type::cv_const), 1));
-            state.blob->data.clear();
+            state.blob->data().clear();
         }
-        Vec<u8>& b = state.blob->data;
+        Vec<u8>& b = state.blob->data();
         Vec<u64>& ix = state.blob_index;
         if (2 * (state.blob_count + 1) > ix.size()) blob_reserve(state.blob_count + 1);
         usize h = std::hash<StringView>()(s) & (ix.size() - 1);
@@ -620,7 +620,7 @@ struct Loader {
     }
     void put_str_ptr(u32 off, StringView s) {
         u32 at = blob_string(s);
-        img->relocs.push_back({off, -1, state.blob, i64(at)});
+        img->relocs().push_back({off, -1, state.blob, i64(at)});
     }
     Var* hidden_global(Type* t) {
         Var* g = parser.new_global("__load." + std::to_string(state.hidden_n++), t);
@@ -661,7 +661,7 @@ struct Loader {
         if (c == TC::Float) {
             f64 d = t->size == 4 ? f64(f32(mag)) : f64(mag);
             if (neg) d = -d;
-            parser.write_float_const(img->data.data() + off, t, d);
+            parser.write_float_const(img->data().data() + off, t, d);
             return;
         }
         if (c == TC::Bool) fail(pos, "expected true or false, got a number");
@@ -703,9 +703,9 @@ struct Loader {
             if (t->kind == TypeKind::Float) {
                 f32 f = 0;
                 in_range = parse_float(num, &f);
-                std::memcpy(img->data.data() + off, &f, 4);
+                std::memcpy(img->data().data() + off, &f, 4);
             } else {
-                parser.write_float_const(img->data.data() + off, t, d);
+                parser.write_float_const(img->data().data() + off, t, d);
             }
             if (!in_range) {
                 span_len = u32(num.size());
@@ -763,7 +763,7 @@ struct Loader {
             case TC::StrView: {
                 put_str_ptr(off, s);
                 u64 n = s.size();
-                std::memcpy(img->data.data() + off + 8, &n, 8);
+                std::memcpy(img->data().data() + off + 8, &n, 8);
                 return;
             }
             case TC::CStr:
@@ -777,7 +777,7 @@ struct Loader {
                         pos, "a string of %zu bytes does not fit '%s' (with its terminating NUL)", s.size(),
                         parser.shown_type(t).c_str()
                     );
-                std::memcpy(img->data.data() + off, s.data(), s.size());
+                std::memcpy(img->data().data() + off, s.data(), s.size());
                 return;
             case TC::Enum: put_enum(off, t, bf, s, pos); return;
             case TC::Int:
@@ -871,15 +871,15 @@ struct Loader {
 
     Var* put_span(u32 off, Type* t, Type* et, usize n) {
         Var* backing = hidden_global(Types::array(et, i64(n)));
-        backing->relocs.reserve(exchange(reloc_hint, 0));
+        backing->relocs().reserve(exchange(reloc_hint, 0));
         u32 poff, noff;
         field_type(t, "__p", &poff);
         field_type(t, "__n", &noff);
         Var::Reloc r{off + poff, -1};
         r.target = backing;
-        img->relocs.push_back(r);
+        img->relocs().push_back(r);
         i64 nn = i64(n);
-        std::memcpy(img->data.data() + off + noff, &nn, 8);
+        std::memcpy(img->data().data() + off + noff, &nn, 8);
         return backing;
     }
 
@@ -939,7 +939,7 @@ struct Loader {
         u32 hoff, voff;
         field_type(t, "__has", &hoff);
         Type* vt = field_type(t, "__v", &voff);
-        img->data[off + hoff] = 1;
+        img->data()[off + hoff] = 1;
         off += voff;
         return vt;
     }
@@ -963,7 +963,7 @@ struct Loader {
                 if (c != TC::Bool)
                     fail(v.pos, "expected %s, got %s", expected_text(t).c_str(), v.b ? "true" : "false");
                 if (bf) put_bits(off, *bf, v.b);
-                else img->data[off] = v.b;
+                else img->data()[off] = v.b;
                 return;
             case DK::Int:
                 put_integer(off, t, bf, v.i < 0, v.i < 0 ? 0 - u64(v.i) : u64(v.i), v.pos,
@@ -1012,7 +1012,7 @@ struct Loader {
             case DK::Obj: {
                 if (c != TC::Struct) fail(v.pos, "expected %s, got an object", expected_text(t).c_str());
                 if (lax) check_duplicate_keys(v);
-                Vec<Field>& fs = t->sd->fields;
+                ThinVec<Field>& fs = t->sd->fields;
                 Vec<u32> bound(fs.size(), ~0u);
                 for (u32 k = 0; k < v.n; ++k) {
                     u32 m = kids[v.a + k];
@@ -1086,7 +1086,7 @@ struct Loader {
     }
     void build_positional(u32 off, Type* t, u32 vi) {
         const DNode& v = nodes[vi];
-        const Vec<Field>& fs = t->sd->fields;
+        const ThinVec<Field>& fs = t->sd->fields;
         Vec<u8> done(fs.size(), 0);
         const u32* ck = kids.data() + v.a;
         for (usize k = 0; k < doc.columns.size(); ++k) {
@@ -1137,7 +1137,7 @@ struct Loader {
         }
     }
     [[gnu::noinline]] usize bind_field(Type* t, StringView key) {
-        const Vec<Field>& fs = t->sd->fields;
+        const ThinVec<Field>& fs = t->sd->fields;
         for (usize i = 0; i < fs.size(); ++i)
             if (fs[i].name && interner().name(fs[i].name) == key) return i;
         String p = project(key);
@@ -1184,7 +1184,7 @@ struct Loader {
                 if (Plugin::iequal(v, "true") || Plugin::iequal(v, "false")) {
                     bool b = Plugin::iequal(v, "true");
                     if (bf) put_bits(off, *bf, b);
-                    else img->data[off] = b;
+                    else img->data()[off] = b;
                     return;
                 }
                 fail(pos, "expected true or false, got '%.*s'", int(s.size()), s.data());
@@ -1422,7 +1422,7 @@ struct Loader {
                       + "'");
         if (tc == TC::Span) {
             Var* back = put_span(0, t, e, b.size());
-            std::memcpy(back->data.data(), b.data(), b.size());
+            std::memcpy(back->data().data(), b.data(), b.size());
             return;
         }
         if (arr->count != i64(b.size()))
@@ -1430,7 +1430,7 @@ struct Loader {
                 "the file has " + std::to_string(b.size()) + " bytes, '" + Types::display(t) + "' holds "
                 + std::to_string(arr->count)
             );
-        std::memcpy(img->data.data() + off, b.data(), b.size());
+        std::memcpy(img->data().data() + off, b.data(), b.size());
     }
     Plugin::FileIn hook_in(Plugin::Diags& d) const {
         return {.path = file->path, .bytes = file->bytes, .lax = lax, .cxx = cxx(), .diags = &d};
@@ -1571,7 +1571,7 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
     auto finish = [&](Var* g, Type* t) {
         if (state.blob)
             state.blob->ty =
-                array(Types::qual(Types::char_type, Type::cv_const), i64(state.blob->data.size()));
+                array(Types::qual(Types::char_type, Type::cv_const), i64(state.blob->data().size()));
         if (!is_auto) g->ty = ty->kind == TypeKind::Array && ty->count < 0 ? array(ty->base, t->count) : ty;
         else if (cxx() && is_const) g->ty = Types::qual(t, Type::cv_const);
         g->has_init = true;
@@ -1579,7 +1579,7 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
         g->const_agg = cxx() && is_const && t->is_aggregate();
         if (t->is_integer() && is_const) {
             i64 v = 0;
-            std::memcpy(&v, g->data.data(), t->size);
+            std::memcpy(&v, g->data().data(), t->size);
             if (!t->is_unsigned() && t->size < 8) v = (v << (64 - 8 * t->size)) >> (64 - 8 * t->size);
             g->const_init = true;
             g->const_value = v;
@@ -1595,14 +1595,14 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
             prog_.globals.push_back(g);
         }
         g->ty = t;
-        g->data.assign(t->size, 0);
-        g->relocs.clear();
+        g->data().assign(t->size, 0);
+        g->relocs().clear();
         return g;
     };
     auto copy_of = [&](const Var* prev) {
         Var* g = new_global(prev->ty);
-        g->data = prev->data;
-        g->relocs = prev->relocs;
+        g->data() = prev->data();
+        g->relocs() = prev->relocs();
         g->has_init = prev->has_init, g->is_const = prev->is_const, g->const_agg = prev->const_agg;
         g->const_init = prev->const_init, g->const_value = prev->const_value;
         return g;
@@ -1653,15 +1653,15 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
             Loader E(*this, state, call.loc(), L.root + "[" + std::to_string(k) + "]", read_file(files[k]), lax);
             if (fmt) E.load(*fmt), E.shape(*fmt, et);
             Var elem;
-            elem.data.assign(et->size, 0);
+            elem.data().assign(et->size, 0);
             E.img = &elem;
             if (fmt) E.build(0, et, E.doc.root);
             else E.build_blob(et);
             u32 at = base + u32(k) * et->size;
-            std::memcpy(img->data.data() + at, elem.data.data(), et->size);
-            for (Var::Reloc r : elem.relocs) {
+            std::memcpy(img->data().data() + at, elem.data().data(), et->size);
+            for (Var::Reloc r : elem.relocs()) {
                 r.offset += at;
-                img->relocs.push_back(r);
+                img->relocs().push_back(r);
             }
         }
         finish(g, t);
@@ -1733,7 +1733,7 @@ Var* Parser::load_variable(u32 name, Type* ty, bool is_auto, bool is_const, SrcL
             if (v.k == DK::Str || v.k == DK::Raw) ++strs, bytes += v.n + 1;
         if (strs > 4096) {
             L.blob_string("");
-            state.blob->data.reserve(state.blob->data.size() + bytes);
+            state.blob->data().reserve(state.blob->data().size() + bytes);
             L.blob_reserve(state.blob_count + strs);
             L.reloc_hint = strs;
         }

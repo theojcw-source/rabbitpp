@@ -145,9 +145,9 @@ bool Parser::sf_const_bits(Expr* e, SfBits* b) {
     usize n = e->ty->sd->fields.size();
     if (e->kind == ExprKind::Comma && e->b->kind == ExprKind::Var) e = e->a;
     if (Var* v = e->kind == ExprKind::Var ? e->var : nullptr; v && (v->const_agg || (v->is_const && v->has_init && !v->ty->vol))
-        && !cxx() && is_sf(v->ty) && v->data.size() >= v->ty->size) {
+        && !cxx() && is_sf(v->ty) && v->cdata().size() >= v->ty->size) {
         *b = {};
-        std::memcpy(b, v->data.data(), is_ld(v->ty) ? 10 : v->ty->size);
+        std::memcpy(b, v->cdata().data(), is_ld(v->ty) ? 10 : v->ty->size);
         return true;
     }
     bool call = e->kind == ExprKind::Call && e->fn && e->fn->runtime && !e->fn->cls
@@ -384,7 +384,7 @@ Type* Parser::bitint_field_type(Type* decl, u32 w) {
     *t = *own;
     t->ptr_cache = nullptr;
     t->unq = t->quals = nullptr;
-    t->bf_of = decl;
+    t->set_bf_of(decl);
     return t;
 }
 
@@ -418,9 +418,9 @@ static void negate_limbs(Vec<u64>& v) {
 
 Expr* Parser::bigint_relit(Expr* e, Type* t, bool negate, SrcLoc loc) {
     if (Var* v = e->kind == ExprKind::Var ? e->var : nullptr; v && v->const_agg && !cxx()
-        && (is_i128(v->ty) || v->ty->bitw > 64) && v->data.size() == v->ty->size) {
+        && (is_i128(v->ty) || v->ty->bitw > 64) && v->cdata().size() == v->ty->size) {
         Vec<u64> l(bi_limbs(v->ty));
-        std::memcpy(l.data(), v->data.data(), v->data.size());
+        std::memcpy(l.data(), v->cdata().data(), v->cdata().size());
         e = limb_list(l, Types::unqual(v->ty), e->loc);
     }
     if (e->kind != ExprKind::InitList || !e->ty->sd || !t->sd) return nullptr;
@@ -691,7 +691,7 @@ void Parser::c_constexpr_overflow_check(Expr* init) {
     if (f) fatal(f->loc, "overflow in constant expression");
 }
 
-static void mark_call(Expr* e, Func* f) {
+void mark_call(Expr* e, Func* f) {
     if (!e) return;
     if (e->kind == ExprKind::Call && e->fn == f) e->lv_comma = true;
     else if (e->kind == ExprKind::Comma || e->kind == ExprKind::Assign || e->kind == ExprKind::Cast)
@@ -714,6 +714,8 @@ Expr* Parser::i128_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
                                 : "__ftl_u128_ashr",
             {reinterpret128(l, U), cast(r, int_type)}, loc
         );
+        if (cxx() && !l->ty->bitw)
+            mark_call(c, rt(op == ExprKind::Shl ? "__ftl_u128_shl" : uns ? "__ftl_u128_lshr" : "__ftl_u128_ashr"));
         return wrap128(reinterpret128(c, Types::unqual(l->ty)));
     }
     bool uns = (is_i128(l->ty) && i128_unsigned(l->ty)) || (is_i128(r->ty) && i128_unsigned(r->ty));
@@ -836,10 +838,10 @@ bool Parser::cplx_const(Expr* e, f64* re, f64* im) {
     if (f64 zero; e->kind == ExprKind::InitList && is_cplx(e->ty) && is_sf(cplx_part(e->ty)))
         return cplx_const(e->args()[0], re, &zero) && cplx_const(e->args()[1], im, &zero);
     if (Var* v = e->kind == ExprKind::Var ? e->var : nullptr; v && v->const_agg && !cxx() && is_cplx(v->ty)
-        && v->data.size() == v->ty->size) {
+        && v->cdata().size() == v->ty->size) {
         f32 p[2];
-        if (is_cplx_f(v->ty)) std::memcpy(p, v->data.data(), 8), *re = p[0], *im = p[1];
-        else std::memcpy(re, v->data.data(), 8), std::memcpy(im, v->data.data() + 8, 8);
+        if (is_cplx_f(v->ty)) std::memcpy(p, v->cdata().data(), 8), *re = p[0], *im = p[1];
+        else std::memcpy(re, v->cdata().data(), 8), std::memcpy(im, v->cdata().data() + 8, 8);
         return true;
     }
     if (SfBits b; is_sf(e->ty) && sf_const_bits(e, &b)) return cplx_const(from_sf(e, double_type), re, im);
@@ -1009,7 +1011,7 @@ void Parser::open_punned_fields(const StructDef* a, const StructDef* b) {
 Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
     if (to->kind == TypeKind::Void && (e->ty == to || (e->ty->is_scalar() && e->kind != ExprKind::FuncRef)))
         return e->ty == to ? e : un(ExprKind::Cast, to, e);
-    if (e->ty->bf_of && e->ty != to && same_type(e->ty, to)) [[unlikely]]
+    if (e->ty->bf_of() && e->ty != to && same_type(e->ty, to)) [[unlikely]]
         return to->is_scalar() ? un(ExprKind::Cast, to, e) : reinterpret128(e, to);
     if (e->ty->is_arith() && to->is_arith() && !e->ty->mem_of && !to->mem_of) [[likely]]
         return same_type(e->ty, to) ? e : scalar_cast(e, to);
@@ -1284,8 +1286,8 @@ Type* Parser::promote(Type* t) {
 
 Type* Parser::operand_type(Expr* e) {
     Type* t = e->ty->cv && !e->ty->is_class() ? Types::unqual(e->ty) : e->ty;
-    if (t->bf_of) [[unlikely]]
-        return t->bf_of;
+    if (t->bf_of()) [[unlikely]]
+        return t->bf_of();
     const Expr* m = comma_last(e);
     if ((m->kind == ExprKind::Assign || m->kind == ExprKind::PreInc || m->kind == ExprKind::PostInc) && m->a)
         m = m->a;
@@ -1326,6 +1328,7 @@ bool Parser::lvalue_operand(const Expr* e) {
 
 Expr* Parser::convert_arg(Expr* e, Type* to) {
     if (Expr* u = union_from(e, to, true)) e = u;
+    if (e->ty == to && to->is_integer() && !to->mem_of && e->kind != ExprKind::InitList) return cast(e, to);
     if (comma_func_ref(e)) [[unlikely]]
         return comma(e->a, convert_arg(e->b, to));
     if (e->ty->atomic && e->ty->is_struct() && !cxx() && fn_) [[unlikely]] {

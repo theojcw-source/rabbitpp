@@ -467,7 +467,6 @@ bool widen_counted_extensions(Function& f) {
     };
     constexpr i64 top = (i64{1} << 31) - 1;
     bool changed = false;
-    InstMap<Inst*> twin(f);
     Vec<Inst*> counters;
     Vec<Range> ranges;
     for (Block* h : f.blocks) {
@@ -493,6 +492,7 @@ bool widen_counted_extensions(Function& f) {
         }
     }
     if (counters.empty()) return false;
+    InstMap<Inst*> twin(f);
     Vec<Inst*> replaced;
     Vec<Vec<Inst*>> tree;
     auto range_of = [&](auto&& self, Inst* e, int depth, Range& r) -> bool {

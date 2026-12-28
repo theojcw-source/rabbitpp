@@ -20,8 +20,12 @@ struct FunctionSink {
 
 void optimize(Module& m, int level, FunctionSink* sink = nullptr);
 
-void instrument_profile(Module& m, const String& path, StringView digest);
-int attach_profile(Module& m, const String& path, StringView digest);
+void instrument_profile(Module& m, const String& path);
+struct ProfileUse {
+    enum State : u8 { Used, Absent, Unreadable, Old, Foreign } state = Absent;
+    u32 exact = 0, close = 0, lost = 0, fresh = 0;
+};
+ProfileUse attach_profile(Module& m, const String& path);
 
 bool promote_allocas(Function& f, const Vec<Inst*>* only = nullptr);
 struct OfferedUses {
@@ -47,12 +51,14 @@ bool unswitch_loops(Function& f);
 bool promote_loop_loads(Function& f, bool reuse_only = false);
 bool promote_vector_buffers(Function& f);
 bool promote_loop_memory(const Module& m, Function& f, bool early = false);
-void merge_duplicate_phis(Function& f);
+bool merge_duplicate_phis(Function& f);
 bool eliminate_dead_stores(const Module& m, Function& f);
 bool drop_stores_of_loaded_values(Function& f);
 bool fold_fresh_local_loads(Function& f);
 bool eliminate_tail_recursion(Function& f, bool summaries = false);
 bool form_switches(Function& f);
+bool peel_hot_cases(Function& f);
+bool tighten_switches(const Module& m, Function& f);
 void lower_switches(Function& f, bool keep_dense = false);
 void realign_locals(Function& f);
 [[nodiscard]] bool dense_switch(
@@ -64,6 +70,7 @@ i64 switch_value(const Function& f, const Inst* t, u32 succ);
 bool switches_to_branches(Function& f);
 bool same_successor(const Block* b, const Block* x, const Block* d);
 bool merge_equality_chains(Function& f);
+bool drop_implied_tests(Function& f);
 [[nodiscard]] bool never_returns(const Function* callee);
 bool end_noreturn_blocks(Function& f);
 bool infer_noreturn(Module& m);
@@ -74,7 +81,7 @@ bool if_convert(Function& f, bool wide, bool floats = false, bool extremes = fal
 bool blend_condition(const Inst* c, Ty ty);
 bool extreme_update(const Block* s);
 bool fold_branch_selects(Function& f);
-bool recognize_bit_loops(Function& f);
+bool recognize_bit_loops(Function& f, bool popcnt);
 bool unroll_and_jam(const Module& m, Function& f);
 bool fold_branch_conditions(Function& f, bool one_bit_ranges_only = false);
 bool merge_narrow_stores(Function& f);
@@ -91,12 +98,18 @@ bool widen_counted_extensions(Function& f);
     if (op == Op::VConst) return vt == Ty::V2F64 || vt == Ty::V128;
     return (vt == Ty::V2F64 || (vt == Ty::V128 && lane == Ty::F32))
         && (op == Op::Load || op == Op::Store || op == Op::Splat || op == Op::FAdd || op == Op::FSub || op == Op::FMul
-            || op == Op::FDiv || op == Op::FSqrt);
+            || op == Op::FDiv || op == Op::FSqrt
+            || (target_has_neon && (op == Op::FNeg || op == Op::FAbs || op == Op::FMin || op == Op::FMax || op == Op::FFma)));
 }
-bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false);
+bool vectorize_loops(Function& f, bool avx2, bool zmm = false, bool fma = false, bool size = false, const Module* m = nullptr);
+bool vectorize_permutations(Function& f);
 bool vectorize_byte_row(Function& f, Block* b);
 bool neon_vectorize_loops(Function& f);
 bool neon_vectorize_inner_loops(Function& f);
+int lane_candidates(const Function& f);
+bool vectorize_lanes(Function& f, const Module* m, bool narrow);
+bool vectorize_lanes(Function& f, const Module* m, Block* b);
+bool neon_shift_immediates(const Module& m, Function& f);
 bool align_fill_loops(Function& f);
 bool slp_vectorize(const Module& m, Function& f);
 bool slp_vectorize_int(const Module& m, Function& f);
@@ -106,6 +119,7 @@ bool narrow_floats(Function& f);
 bool narrow_float_candidate(const Inst* i);
 bool float_phi_webs(Function& f);
 bool fold_extensions(Function& f);
+bool entered_below(Block* from, const Inst* start, const Inst* bound, bool is_unsigned);
 Inst* guard_trip_wrap(Function& f, Block* g, Inst* ok, Inst* bound, Inst* start);
 Inst* guard_walk_trip(Function& f, Block* g, Inst* d, i64 step, i64 count, Inst** elems = nullptr);
 int unroll_loops(Function& f, void (*fold_copies)(Function&));
@@ -122,6 +136,10 @@ struct CallScan {
 };
 inline constexpr u8 scan_mem_calls = 1, scan_bit_calls = 2, scan_mem_size_load = 4;
 inline constexpr u8 scan_vector_insts = 8, scan_taken = 16;
+inline constexpr u8 wide_vector = 1, wide_zmm = 2;
+void list_calls(Function& f);
+void list_calls_and_global_uses(Function& f, usize n);
+void check_calls(const Function& f);
 u8 scan_calls(const Function& f, Vec<Function*>& callees, u8& vector_insts);
 bool inline_calls(Module& m, bool vector_only = false, CallScan* scan = nullptr);
 void inline_call_sites(Function& f, const Vec<Inst*>& calls);
@@ -146,8 +164,9 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs = nullptr
 bool fold_loop_bound_compares(Function& f);
 bool fold_ranged_checks(Function& f);
 void expand_ovf(Function& f);
-bool lower_target_ops(Function& f);
-inline constexpr i64 fp_to_u64 = 1;
+bool carry_loop_values(Function& f);
+bool lower_target_ops(Function& f, bool optimized = true);
+inline constexpr i64 fp_to_u64 = 1, fp_to_u64_saturated = 2, fp_to_i64_saturated = 3;
 bool fold_load_extensions(Function& f, bool& exts, bool& low_half_roots);
 bool fold_load_extensions(Function& f, const Vec<Inst*>& cands, const Vec<u32>& uses, bool cross = false);
 bool load_extension_candidate(const Inst* i);
@@ -173,10 +192,16 @@ bool thread_phi_branches(Function& f);
 bool fold_three_way_compares(Function& f);
 void fold_unwritten_globals(Module& m);
 GlobalUses scan_global_uses(const Function& f, usize n);
+bool fold_candidate(const Inst* i);
+void finish_global_uses(const Function& f, usize n, GlobalUses& u);
 bool fold_unwritten_loads(const Module& m, Function& f);
 bool search_sorted_tables(const Module& m, Function& f);
 bool scan_sorted_tables(const Module& m, Function& f);
+bool thread_state_machines(Function& f);
 bool form_value_tables(const Module& m, Function& f);
+bool switch_table_candidates(const Function& f);
+bool form_switch_tables(const Module& m, Function& f);
+bool drop_single_phis(Function& f);
 bool constant_local_tables(const Module& m, Function& f);
 bool reload_constant_loads(const Module& m, Function& f);
 bool fold_vector_constants(const Module& m, Function& f);
@@ -208,7 +233,7 @@ bool vector_lane_accesses(const Module& m, Function& f);
 bool vector_from_lane_loads(Function& f);
 bool fold_constant_branches(Function& f);
 void pass_in_registers(Module& m);
-void return_in_registers(Module& m);
+void return_in_registers(Module& m, bool calls_listed = true);
 void remove_trivial_phis(Function& f);
 void rebase_on_increment(Function& f);
 void count_from_start(Function& f);

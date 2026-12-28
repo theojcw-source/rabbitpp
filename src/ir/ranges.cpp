@@ -316,20 +316,31 @@ bool fold_loop_bound_compares(Function& f) {
     for (Inst* i : insts_of(f)) {
         if (!is_int_compare(i->op) || i->ops.size() != 2) continue;
         Op op = i->op;
-        auto it = facts.find(i->ops[0]);
+        i64 d = 0, lo = 0;
+        auto fact_of = [&](const Inst* a) {
+            d = a->op == Op::Add && a->ops[1]->is_const() ? a->ops[1]->imm : 0;
+            auto it = facts.find(d ? a->ops[0] : a);
+            if (it == facts.end() || !d) return it;
+            const Inst* c0 = it->second.c0;
+            i64 least = a->ty == Ty::I32 ? INT32_MIN : INT64_MIN;
+            return d == 1 || (d < 0 && c0->is_const() && c0->imm >= least - d) ? it : facts.end();
+        };
+        auto it = fact_of(i->ops[0]);
         Inst* o = i->ops[1];
         if (it == facts.end()) {
-            it = facts.find(i->ops[1]);
+            it = fact_of(i->ops[1]);
             if (it == facts.end()) continue;
             o = i->ops[0];
             op = mirrored_compare(op);
         }
         const Fact& fa = it->second;
         int v = -1;
-        if (o == fa.n) {
+        if (o == fa.n && d == 1) {
+            v = op == Op::Sle ? 1 : op == Op::Sgt ? 0 : -1;
+        } else if (o == fa.n) {
             v = op == Op::Slt || op == Op::Sle || op == Op::Ne ? 1 : op == Op::Sgt || op == Op::Sge || op == Op::Eq ? 0 : -1;
-        } else if (o->is_const() && fa.c0->is_const()) {
-            i64 k = o->imm, lo = fa.c0->imm;
+        } else if (o->is_const() && fa.c0->is_const() && !__builtin_add_overflow(fa.c0->imm, d, &lo)) {
+            i64 k = o->imm;
             if (op == Op::Sge && k <= lo) v = 1;
             else if (op == Op::Slt && k <= lo) v = 0;
             else if (op == Op::Sgt && k < lo) v = 1;

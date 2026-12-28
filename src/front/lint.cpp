@@ -277,7 +277,7 @@ bool Parser::c_types_compatible(Type* a, Type* b) {
                 && c_types_compatible(a->base, b->base);
         case TypeKind::Array:
             if (a->count != b->count && a->count != Type::unknown_count && b->count != Type::unknown_count
-                && !a->vla && !b->vla)
+                && !a->vla() && !b->vla())
                 return false;
             return a->base->cv == b->base->cv && a->base->vol == b->base->vol && c_types_compatible(a->base, b->base);
         case TypeKind::Func: {
@@ -570,15 +570,9 @@ static bool lint_volatile(const Type* t) { return t && (t->vol || (t->cv & Type:
 bool Parser::lint_pure(const Expr* e) {
     if (!e) return true;
     switch (e->kind) {
-        case ExprKind::Call:
-        case ExprKind::Assign:
-        case ExprKind::PreInc:
-        case ExprKind::PostInc:
-        case ExprKind::Syscall:
-        case ExprKind::StmtExpr:
-        case ExprKind::InitList:
-        case ExprKind::Desig:
-        case ExprKind::Comma:
+        case ExprKind::Call:     case ExprKind::Assign:  case ExprKind::PreInc:
+        case ExprKind::PostInc:  case ExprKind::Syscall: case ExprKind::StmtExpr:
+        case ExprKind::InitList: case ExprKind::Desig:   case ExprKind::Comma:
         case ExprKind::Str: return false;
         default: break;
     }
@@ -1488,7 +1482,7 @@ void Parser::warn_array_bounds(const Expr* base, const Expr* idx) {
     Type* t = unref(base->ty);
     i64 n = 0;
     if (t->kind == TypeKind::Array) {
-        if (t->vla || t->count <= 0) return;
+        if (t->vla() || t->count <= 0) return;
         n = t->count;
     } else if (t->is_class() && t->sd && t->sd->tmpl && t->sd->tmpl->runtime
                && is_hook(t->sd->tmpl->name, HookId::lib_array)) {
@@ -1998,14 +1992,17 @@ void Parser::lint_unused_fields() {
             || uc.to >= t.size() || interner().name(sd->name).find('<') != StringView::npos)
             continue;
         if (sd->default_cmp) continue;
-        const UfDecl* decl_list = nullptr;
-        usize decl_n = 0;
-        if (auto it = decls_of.find(sd); it != decls_of.end()) {
-            decl_list = it->second.data();
-            decl_n = it->second.size();
-        }
+        auto decls = decls_of.find(sd);
+        if (decls == decls_of.end()) continue;
+        const Vec<UfDecl>& decl_list = decls->second;
+        NameSlots by_field;
+        UnorderedSet<u32> priv_names;
+        bool index_priv = sd->nonpub.size() >= 32 && sd->fields.size() >= 32;
+        if (index_priv)
+            for (auto [name, access] : sd->nonpub)
+                if (access == 2) priv_names.insert(name);
         for (const Field& f : sd->fields) {
-            bool priv = contains(sd->nonpub, Pair<u32, u8>{f.name, 2});
+            bool priv = index_priv ? priv_names.contains(f.name) : contains(sd->nonpub, PlainPair<u32, u8>{f.name, 2});
             if (!f.name || f.zero_size || !f.ty || (sd->fields.size() < 2 && !priv)) continue;
             const Type* ft = f.ty;
             while (ft->kind == TypeKind::Array && ft->base) ft = ft->base;
@@ -2016,12 +2013,9 @@ void Parser::lint_unused_fields() {
             if (n[0] == '_' || low.starts_with("pad") || low.starts_with("reserved") || low.starts_with("unused")
                 || low.starts_with("dummy") || low.starts_with("spare") || low.starts_with("fill"))
                 continue;
-            usize at = SIZE_MAX;
-            for (usize j = 0; j < decl_n; ++j)
-                if (decl_list[j].name == f.name) {
-                    at = decl_list[j].at;
-                    break;
-                }
+            i64 j = first_named(by_field, decl_list, f.name, [](const UfDecl& d) { return d.name; });
+            if (j < 0) continue;
+            usize at = decl_list[j].at;
             if (at == SIZE_MAX || !lint_macro_free(at, at + 1) || diag_source_line_has(t[at].line, "unused")) continue;
             if (t[at + 1].kind == Tok::Assign || t[at + 1].kind == Tok::LBrace) {
                 bool call = false;

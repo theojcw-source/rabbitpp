@@ -40,7 +40,18 @@ static C __ftl_cdiv_k##S(T a, T b, T c, T d) { \
   return MK(ldexp##S(x[0], e), ldexp##S(x[1], e)); \
 }
 __FTL_CDIV(double, , struct __ftl_cplx, __ftl_cmk, 0x1.fffffffffffffp1022, 0x1p-1022, 0x1p-968, 0x1p107, 107)
-struct __ftl_cplx __ftl_cdiv(struct __ftl_cplx z, struct __ftl_cplx w) { return __ftl_cdiv_k(z.re, z.im, w.re, w.im); }
+struct __ftl_cplx __ftl_cdiv(struct __ftl_cplx z, struct __ftl_cplx w) {
+  double a = z.re, b = z.im, c = w.re, d = w.im, n, x[2];
+  if (__ftl_cdiv_in(a) && __ftl_cdiv_in(b) && __ftl_cdiv_in(c) && __ftl_cdiv_in(d) && (n = c * c + d * d) != 0) {
+    for (int i = 0; i < 2; i++) {
+      double u = i ? b : a, v = i ? -a : b, p = u * c, q = v * d, s = p + q, e = s - p, t = ((s - e) - p) + (e - q);
+      x[i] = (s - ((t - __FTL_IF_FMA(__builtin_ftl_fma(u, c, -p), __FTL_SW_FMA(u, c, -p)))
+                   - __FTL_IF_FMA(__builtin_ftl_fma(v, d, -q), __FTL_SW_FMA(v, d, -q)))) / n;
+    }
+    return __ftl_cmk(x[0], x[1]);
+  }
+  return __ftl_cdiv_k(a, b, c, d);
+}
 struct __ftl_cplx __ftl_cconj(struct __ftl_cplx z) { return __ftl_cmk(z.re, -z.im); }
 struct __ftl_cplx __ftl_cproj(struct __ftl_cplx z) {
   return isinf(z.re) || isinf(z.im) ? __ftl_cmk(__builtin_inf(), copysign(0, z.im)) : z;
@@ -218,22 +229,14 @@ static C __ftl_cpow_k##S(C z, C w) { \
 static C __ftl_ck_op##S(int op, C z, C w) { \
   T x = z.re, y = z.im; \
   switch (op) { \
-    case 0: return __ftl_cexp_k##S(x, y); \
-    case 1: return __ftl_clog_k##S(x, y); \
-    case 2: return __ftl_csqrt_k##S(x, y); \
-    case 3: return __ftl_csinh_k##S(x, y, 0); \
-    case 4: return __ftl_csinh_k##S(x, y, 1); \
-    case 5: return __ftl_csin_k##S(x, y); \
-    case 6: return __ftl_csinh_k##S(-y, x, 1); \
-    case 7: return __ftl_ctanh_k##S(x, y); \
-    case 8: return __ftl_ctan_k##S(x, y); \
-    case 9: return __ftl_casinh_k##S(x, y); \
-    case 10: return __ftl_casin_f##S(x, y); \
-    case 11: return __ftl_cacos_k##S(x, y); \
-    case 12: return __ftl_cacosh_k##S(x, y); \
-    case 13: return __ftl_catanh_k##S(x, y); \
-    case 14: return __ftl_catan_k##S(x, y); \
-    default: return __ftl_cpow_k##S(z, w); \
+    case 0: return __ftl_cexp_k##S(x, y);       case 1: return __ftl_clog_k##S(x, y); \
+    case 2: return __ftl_csqrt_k##S(x, y);      case 3: return __ftl_csinh_k##S(x, y, 0); \
+    case 4: return __ftl_csinh_k##S(x, y, 1);   case 5: return __ftl_csin_k##S(x, y); \
+    case 6: return __ftl_csinh_k##S(-y, x, 1);  case 7: return __ftl_ctanh_k##S(x, y); \
+    case 8: return __ftl_ctan_k##S(x, y);       case 9: return __ftl_casinh_k##S(x, y); \
+    case 10: return __ftl_casin_f##S(x, y);     case 11: return __ftl_cacos_k##S(x, y); \
+    case 12: return __ftl_cacosh_k##S(x, y);    case 13: return __ftl_catanh_k##S(x, y); \
+    case 14: return __ftl_catan_k##S(x, y);     default: return __ftl_cpow_k##S(z, w); \
   } \
 } \
  \

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 #pragma once
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,7 +36,18 @@ long read_or_fail(int fd, char* to, usize n, const char* path) {
     }
 }
 
-String read_file(const char* path) {
+bool read_blocks(int fd, char* to, usize n) {
+    constexpr usize block = usize{1} << 20;
+    Atomic<bool> short_read{false};
+    Ftl::parallel_for(Ftl::iota_order((n + block - 1) / block), n / 8 * Ftl::work_ns, [&](u32 k) {
+        usize o = usize{k} * block, e = min(n, o + block);
+        for (long r; o < e && (r = pread(fd, to + o, e - o, static_cast<off_t>(o))) > 0;) o += usize(r);
+        if (o < e) short_read = true;
+    });
+    return !short_read;
+}
+
+String read_file(const char* path, StringView head = {}) {
     bool std_in = path[0] == '-' && !path[1];
     int fd = std_in ? 0 : open(path, O_RDONLY);
     if (fd < 0) Ftl::fatal("cannot open '%s': %s", path, std::strerror(errno));
@@ -46,32 +58,27 @@ String read_file(const char* path) {
     long start = std_in ? lseek(fd, 0, SEEK_CUR) : 0;
     long size = stat_ok && S_ISREG(st.st_mode) && start >= 0 ? st.st_size - start : -1;
     usize n = 0;
+    if (i64{size} > i64{1} << 31) Ftl::fatal("'%s' is larger than 2 GiB", path);
     if (size > 0) {
-        usize want = usize(size);
-        s.reserve(want);
-        Ftl::prefault(s.data(), want);
-        s.resize_and_overwrite(want, [](char*, usize m) { return m; });
-        constexpr usize block = usize{1} << 20;
-        if (!std_in && want >= 4 * block && Ftl::jobs() > 1) {
-            usize nb = (want + block - 1) / block;
-            Vec<u32> order = Ftl::iota_order(nb);
-            Atomic<bool> short_read{false};
-            Ftl::parallel_for(order, want / 8 * Ftl::work_ns, [&](u32 k) {
-                usize o = usize{k} * block, e = min(want, o + block);
-                for (long r; o < e && (r = pread(fd, s.data() + o, e - o, static_cast<off_t>(o))) > 0;)
-                    o += usize(r);
-                if (o < e) short_read = true;
-            });
-            if (!short_read) n = want;
+        usize want = usize(size), h = head.size();
+        s.reserve(h + want + 16384);
+        Ftl::prefault(s.data(), h + want);
+        s.resize_and_overwrite(h + want, [](char*, usize m) { return m; });
+        std::memcpy(s.data(), head.data(), h);
+        char* to = s.data() + h;
+        if (!std_in && want >= usize{4} << 20 && Ftl::jobs() > 1) {
+            if (read_blocks(fd, to, want)) n = want;
             lseek(fd, static_cast<off_t>(n), SEEK_SET);
         }
-        for (long k; n < s.size() && (k = read_or_fail(fd, s.data() + n, s.size() - n, path)) > 0;) n += usize(k);
-        s.resize(n);
+        for (long k; n < want && (k = read_or_fail(fd, to + n, want - n, path)) > 0;) n += usize(k);
+        s.resize(h + n);
+    } else {
+        s = head;
     }
-    if (size <= 0 || s.size() < usize(size)) read_rest(fd, s, size, path);
+    if (size <= 0 || n < usize(size)) read_rest(fd, s, size > 0 ? size + long(head.size()) : size, path);
     if (!std_in) close(fd);
     if (std_in) Ftl::Track::uncacheable("the input is standard input");
-    else Ftl::Track::read(path, s);
+    else Ftl::Track::read(path, StringView(s).substr(head.size()));
     return s;
 }
 
@@ -81,37 +88,53 @@ usize bom_size(const char* p, usize n) {
         : 0;
 }
 
-String read_source(const char* path) {
-    String s = read_file(path);
-    if (usize b = bom_size(s.data(), s.size())) s.erase(0, b);
-    if (s.size() >= 2 && s[0] == '#' && s[1] == '!')
-        for (usize i = 0; i < s.size() && s[i] != '\n'; ++i) s[i] = ' ';
+String read_source(const char* path, StringView head = {}) {
+    String s = read_file(path, head);
+    const usize h = head.size();
+    if (usize b = bom_size(s.data() + h, s.size() - h)) s.erase(h, b);
+    if (s.size() >= h + 2 && s[h] == '#' && s[h + 1] == '!')
+        for (usize i = h; i < s.size() && s[i] != '\n'; ++i) s[i] = ' ';
     return s;
+}
+
+template <class F>
+bool read_small_file(const char* path, F&& space) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    bool known = fstat(fd, &st) == 0;
+    if (known && !S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode)) {
+        close(fd);
+        Ftl::fatal("cannot include '%s': not a regular file", path);
+    }
+    usize want = known && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20) ? usize(st.st_size) : 0, n = 0;
+    if (want) {
+        char* buf = space(want);
+        for (long k; n < want && (k = read(fd, buf + n, want - n)) > 0;) n += usize(k);
+        if (n == want) Ftl::Track::read(path, StringView(buf, n));
+    }
+    close(fd);
+    return want && n == want;
+}
+
+bool read_whole(const char* path, char* to, usize n) {
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    usize got = n >= usize{4} << 20 && Ftl::jobs() > 1 && read_blocks(fd, to, n) ? n : 0;
+    for (long k; got < n && (k = read(fd, to + got, n - got)) > 0;) got += usize(k);
+    close(fd);
+    return got == n;
 }
 
 StringView read_included_file(const char* path, String& owned) {
     if (StringView(path) == "<ftlc>/arm_neon.h") return Ftl::arm_neon_source;
-    if (int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); fd >= 0) {
-        struct stat st;
-        bool known = fstat(fd, &st) == 0;
-        if (known && !S_ISREG(st.st_mode) && !S_ISCHR(st.st_mode)) {
-            close(fd);
-            Ftl::fatal("cannot include '%s': not a regular file", path);
-        }
-        if (known && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20)) {
-            usize want = usize(st.st_size), n = 0;
-            char* buf = static_cast<char*>(Ftl::arena().alloc(want, 1));
-            for (long k; n < want && (k = read(fd, buf + n, want - n)) > 0;) n += usize(k);
-            close(fd);
-            if (n == want) {
-                Ftl::Track::read(path, StringView(buf, n));
-                usize b = bom_size(buf, n);
-                return StringView(buf + b, n - b);
-            }
-        } else {
-            close(fd);
-        }
-    }
+    StringView got;
+    if (read_small_file(path, [&](usize n) {
+            char* buf = static_cast<char*>(Ftl::arena().alloc(n, 1));
+            got = StringView(buf, n);
+            return buf;
+        }))
+        return got.substr(bom_size(got.data(), got.size()));
     owned = read_source(path);
     return owned;
 }
@@ -136,11 +159,12 @@ String canonical_path(const String& path) {
     return s;
 }
 
-String file_id(const String& path) {
+String file_id(const String& path, usize* size = nullptr) {
     if (path == builtin_neon) return path;
     Ftl::Track::probe(path);
     struct stat st;
     if (stat(path.c_str(), &st) != 0 || S_ISDIR(st.st_mode)) return "";
+    if (size && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (i64{1} << 31)) *size = usize(st.st_size);
     return std::to_string(st.st_dev) + ':' + std::to_string(st.st_ino);
 }
 bool file_exists(const String& path) { return !file_id(path).empty(); }
@@ -150,6 +174,35 @@ struct IncludeFiles {
     usize quote_dirs = 0;
     UnorderedMap<String, String> exists_cache{};
     UnorderedMap<String, String> canon_cache{};
+    UnorderedMap<String, usize> sizes{};
+    struct DirNames {
+        u32 lookups = 0;
+        bool listed = false;
+        StringSet names{};
+    };
+    UnorderedMap<String, DirNames> dir_names{};
+    static String folded(StringView s) {
+        String r(s);
+        for (char& c : r) c = c >= 'A' && c <= 'Z' ? char(c + 32) : c;
+        return r;
+    }
+    bool absent(const String& dir, const String& first) {
+        constexpr u32 worth_listing = 128;
+        if (first.empty()) return false;
+        DirNames& d = dir_names[dir];
+        if (++d.lookups < worth_listing) return false;
+        if (d.lookups == worth_listing) {
+            DIR* o = opendir(dir.c_str());
+            d.listed = o || errno == ENOENT;
+            if (o) {
+                errno = 0;
+                while (struct dirent* e = readdir(o)) d.names.insert(folded(e->d_name));
+                d.listed = errno == 0;
+                closedir(o);
+            }
+        }
+        return d.listed && !d.names.contains(first);
+    }
     String resolve_include(StringView name, bool angle, const String& dir, int from = -1, int* at = nullptr) {
         String n(name);
         if (at) *at = -1;
@@ -157,8 +210,11 @@ struct IncludeFiles {
         if (n[0] == '/') return exists(n) ? n : "";
         if (!angle && from < 0)
             if (String path = dir + n; exists(path)) return path;
+        String first;
+        if (dirs.size() > 1 && !Ftl::Track::on() && none_of(n, [](char c) { return u8(c) >= 0x80; }))
+            first = folded(name.substr(0, name.find('/')));
         for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k)
-            if (String path = dirs[k] + "/" + n; exists(path)) {
+            if (String path = dirs[k] + "/" + n; !absent(dirs[k], first) && exists(path)) {
                 if (at) *at = int(k);
                 return path;
             }
@@ -167,8 +223,13 @@ struct IncludeFiles {
     }
     const String& id_of(const String& p) {
         auto [it, fresh] = exists_cache.try_emplace(p);
-        if (fresh) it->second = file_id(p);
+        if (fresh)
+            if (usize n = 0; !(it->second = file_id(p, &n)).empty() && n) sizes.emplace(p, n);
         return it->second;
+    }
+    usize size_of(const String& p) const {
+        auto it = sizes.find(p);
+        return it == sizes.end() ? 0 : it->second;
     }
     bool exists(const String& p) { return !id_of(p).empty(); }
     String identity(const String& p) {
@@ -185,6 +246,7 @@ struct IncludeFiles {
 
 struct IncludeText {
     static bool digit_separator(StringView ln, usize i) {
+        if (i + 1 >= ln.size() || !is_ident_char(ln[i + 1])) return false;
         usize j = i;
         while (j > 0 && (is_ident_char(ln[j - 1]) || ln[j - 1] == '.' || ln[j - 1] == '\'')) --j;
         if (j < i && ln[j] == '.') ++j;
@@ -221,6 +283,29 @@ struct IncludeText {
         ++k;
         while (k < ln.size() && (ln[k] == ' ' || ln[k] == '\t')) ++k;
         return ln.substr(k);
+    }
+    static bool odd_directive(StringView ln, bool comment, StringView dir, bool joined) {
+        if (!dir.empty()) {
+            if (dir[0] == '/' || dir[0] == '\\') return true;
+            StringView w = word(dir, 0);
+            bool names = w == "define" || w == "undef";
+            if (names) w = word(dir, w.size());
+            StringView rest = dir.substr(usize(w.data() + w.size() - dir.data()));
+            return (rest.starts_with('\\') && (joined || w.empty() || !names)) || (w.empty() && rest.starts_with('/'));
+        }
+        for (;; comment = false) {
+            usize k = 0;
+            while (!comment && k < ln.size() && (ln[k] == ' ' || ln[k] == '\t' || ln[k] == '\f' || ln[k] == '\v')) ++k;
+            if (!comment && (k == ln.size() || (ln[k] != '/' && ln[k] != '#' && ln[k] != '%'))) return false;
+            if (!comment && !ln.substr(k).starts_with("/*")) {
+                StringView r = ln.substr(k);
+                usize n = r.starts_with('#') ? 1 : r.starts_with("%:") ? 2 : r.size();
+                return r.find_first_not_of(" \t\r", n) != StringView::npos;
+            }
+            usize e = ln.find("*/", comment ? 0 : k + 2);
+            if (e == StringView::npos) return false;
+            ln.remove_prefix(e + 2);
+        }
     }
     static StringView word(StringView s, usize from) {
         while (from < s.size() && (s[from] == ' ' || s[from] == '\t')) ++from;
@@ -456,7 +541,8 @@ struct IncludeText {
         if (predefined.contains(s)) return -1;
         auto [it, fresh] = library_may_name.try_emplace(std::move(s), true);
         if (fresh)
-            it->second = n.starts_with("__has_") || n.starts_with("__STDC") || Ftl::find_header_int(n)
+            it->second = n.starts_with("__has_") || n.starts_with("__STDC") || n.starts_with("__cpp_")
+                || Ftl::find_header_int(n) || Ftl::pp_library_defined_name(n)
                 || Ftl::pp_header_name(n) || Ftl::pp_header_gated_name(n) || Ftl::library_image_may_name(lib_image, lib_image_size, n);
         return it->second ? -1 : 0;
     }
@@ -478,6 +564,8 @@ struct IncludePlan : Ftl::ProgramFiles {
     };
     Vec<Computed> computed;
     Vec<Pair<usize, usize>> dead_text;
+    Vec<Pair<usize, u32>> defines;
+    bool odd_directive = false;
     bool late_defs = false;
     Vec<u32> end_lines;
     UnorderedMap<String, u32> ids, canon_ids;
@@ -590,9 +678,16 @@ struct IncludePlan : Ftl::ProgramFiles {
     }
     void add(StringView a, StringView b) {
         begin.push_back(text.size());
-        if (text.capacity() < text.size() + a.size() + b.size() + 4)
-            text.reserve(max(text.size() * 2, text.size() + (a.size() + b.size()) * 9 / 8 + 65536));
+        room(a.size() + b.size());
         text += a, text += b;
+        end_file();
+    }
+    void room(usize n) {
+        usize have = text.size();
+        if (text.capacity() < have + n + 4)
+            text.reserve(max(have * (have < usize{4} << 20 ? 4 : 2), have + n * 9 / 8 + 65536));
+    }
+    void end_file() {
         eol_added.push_back(text.empty() || text.back() != '\n');
         if (eol_added.back()) text += '\n';
         text += "\n#\n";
@@ -642,15 +737,22 @@ struct IncludePlan : Ftl::ProgramFiles {
         id.push_back(u32(id_file.size())), id_file.push_back(u32(paths.size() - 1));
     }
     usize file_end(usize f) const { return (f + 1 < begin.size() ? begin[f + 1] : text.size()) - 3; }
-    bool build(const String& input, StringView predefs, StringView main) {
+    usize head_bytes = 0;
+    bool build(const String& input, usize predefs, String&& main) {
         file_of(input, -1);
-        add(predefs, main);
-        head_lines.push_back(u32(std::ranges::count(predefs, '\n')));
+        begin.push_back(0), head_bytes = predefs;
+        text = std::move(main);
+        end_file();
+        head_lines.push_back(u32(std::count(text.begin(), text.begin() + predefs, '\n')));
         return scan();
     }
     bool build_units(const Vec<String>& targets, const Vec<Ftl::ProgramFiles::UnitFiles>& us,
                      const Vec<Pair<StringView, StringView>>& roots, const Vec<u32>& unit_search) {
         std::tie(files->dirs, files->quote_dirs) = searches[0];
+        usize total = 0;
+        for (const String& t : targets) total += t.size() + 4;
+        for (auto [a, b] : roots) total += a.size() + b.size() + 4;
+        text.reserve(total + total / 2);
         for (const String& t : targets) own_file("<command line>", 0), add(t, {}), head_lines.push_back(0);
         for (usize k = 0; k < us.size(); ++k) {
             if (!us[k].home.empty()) homes[u32(paths.size())] = us[k].home;
@@ -663,10 +765,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         if (share && !late_defs) blank_dead_groups();
         return named;
     }
-    u8 known_if(u32 f, StringView rest) {
-        usize z = rest.find_first_not_of(" \t", 2);
-        StringView c = z == StringView::npos ? StringView() : rest.substr(z);
-        if (!c.starts_with('0') && !c.starts_with("__has_") && !c.starts_with("defined(__has_")) return 0;
+    u8 known_if(u32 f, StringView c) {
         c = c.substr(0, min(c.find("//"), c.find("/*")));
         while (!c.empty() && (c.back() == ' ' || c.back() == '\t' || c.back() == '\r')) c.remove_suffix(1);
         if (c == "0") return 2;
@@ -698,13 +797,27 @@ struct IncludePlan : Ftl::ProgramFiles {
             usize to = file_end(f);
             bool comment = false, split = false;
             u32 line = first_line[f];
+            bool odd_chars = Ftl::find_byte(text.data() + begin[f], text.data() + to, '\f', '\v', '%') < text.data() + to;
             for (usize a = begin[f]; a < to; ++line) {
-                const char *t = text.data(), *s = Ftl::find_byte(t + a, t + to, '\n', '*');
+                const char* t = text.data();
+                if (!split) {
+                    const char* q = t + a;
+                    auto comment_mark = [&] { return comment ? q + 1 < t + to && q[1] == '/' : q > t && q[-1] == '/'; };
+                    while ((q = Ftl::find_byte(q, t + to, '#', '*', '\\')) < t + to && *q == '*' && !comment_mark()) ++q;
+                    if (q == t + to) break;
+                    while (q > t + a && q[-1] != '\n') --q;
+                    line += u32(Ftl::count_byte(t + a, q, '\n'));
+                    a = usize(q - t);
+                }
+                const char* s = Ftl::find_byte(t + a, t + to, '\n', '*');
                 bool star = s < t + to && *s == '*';
                 usize z = usize((star ? Ftl::find_byte(s, t + to, '\n') : s) - t);
                 StringView ln(t + a, z - a);
                 StringView d = comment ? StringView{} : IncludeText::directive_of(ln);
                 bool cond = d.starts_with("if") || d.starts_with("el") || d.starts_with("endif");
+                if ((star || (!comment && (d.empty() ? odd_chars : d.find_first_of("/\\") != StringView::npos)))
+                    && IncludeText::odd_directive(ln, comment, d, z + 1 < to && is_ident_char(t[z + 1])))
+                    return;
                 if (!d.empty()) dirs[f].push_back({line, a, z, d, cond});
                 unsure[f] |= (ln.ends_with('\\') || ln.ends_with("\\\r"))
                     && (cond || ln.contains("//") || (!d.empty() && !d.contains(' ') && !d.contains('\t')));
@@ -788,14 +901,39 @@ struct IncludePlan : Ftl::ProgramFiles {
         for (usize f = roots; f < begin.size(); ++f)
             if (!reached[f] && id_file[id[f]] == f && search_cxx[search_of[f]]) blank(begin[f], file_end(f));
     }
+    usize next_define(const String& name, usize& i) const {
+        if (odd_directive) {
+            usize at = text.find(name, i);
+            i = at + 1;
+            return at;
+        }
+        const u32 want = first_bytes(name), mask = name.size() < 4 ? (1u << name.size() * 8) - 1 : ~0u;
+        while (i < defines.size())
+            if (auto [at, first] = defines[i++]; !((first ^ want) & mask) && StringView(text).substr(at).starts_with(name))
+                return at;
+        return String::npos;
+    }
+    bool head_defined = false;
+    usize quiet(usize f) const { return f == 0 ? head_bytes : 0; }
+    void head_defines() {
+        if (exchange(head_defined, true) || !head_bytes) return;
+        Vec<Pair<usize, u32>> head;
+        StringView t = StringView(text).substr(0, head_bytes);
+        for (usize d = 0; (d = t.find("define", d)) != StringView::npos;) {
+            const Mark m = define_mark(text, d += 6);
+            head.push_back({m.at, m.size});
+        }
+        defines.insert(defines.begin(), head.begin(), head.end());
+    }
     bool read_computed(bool& ok, String& builtins) {
         ok = true, builtins.clear();
+        head_defines();
         bool fresh = false;
         for (const Computed& c : computed) {
             Vec<String> names = c.names;
             bool other = false, named = false;
             for (usize k = 0; k < names.size(); ++k)
-                for (usize at = text.find(names[k]); at != String::npos; at = text.find(names[k], at + 1)) {
+                for (usize i = 0, at; (at = next_define(names[k], i)) != String::npos;) {
                     usize d = at, e = at + names[k].size();
                     while (d > 0 && (text[d - 1] == ' ' || text[d - 1] == '\t')) --d;
                     if (d < 6 || text.compare(d - 6, 6, "define") != 0 || (e < text.size() && is_ident_char(text[e]))
@@ -824,6 +962,11 @@ struct IncludePlan : Ftl::ProgramFiles {
                     file_of(found, dir_at, search_of[c.file], system[c.file]);
                     String owned;
                     add(read_included(found.c_str(), owned), {});
+                    marks.resize(paths.size()), mark_files(paths.size() - 1, paths.size());
+                    auto is_define = [](const Mark& m) { return m.kind == MarkDefine; };
+                    for (const Mark& m : marks.back().list)
+                        if (is_define(m)) defines.push_back({begin.back() + m.at, m.size});
+                    erase_if(marks.back().list, is_define);
                     fresh = true;
                 }
             ok &= named || !other;
@@ -831,131 +974,318 @@ struct IncludePlan : Ftl::ProgramFiles {
         }
         return fresh;
     }
+    u32 scan_file(u32 f, u32 line) {
+        first_line.push_back(line);
+        if (f >= head_lines.size()) {
+            map.push_back({.file = paths[f], .first = line, .orig_line = 1});
+        } else {
+            if (head_lines[f]) map.push_back({.file = "<command line>", .first = line, .orig_line = 1});
+            map.push_back({.file = paths[f], .first = line + head_lines[f], .orig_line = 1});
+        }
+        const Marks found = std::move(marks[f]);
+        Vec<u8> groups;
+        int dead = 0;
+        for (const Mark& m : found.list) {
+            const usize at = begin[f] + m.at;
+            const usize last = at + m.size - 1;
+            if (dead) {
+                if (m.kind <= MarkIfValue) ++dead;
+                else if (m.kind == MarkEndif && --dead == 0) groups.pop_back();
+                else if (dead == 1 && m.kind == MarkElse && groups.back() == 2) dead = 0, groups.back() = 0;
+                if (!dead) dead_text.back().second = last;
+                continue;
+            }
+            if (m.kind == MarkDefine) {
+                defines.push_back({at, m.size});
+                continue;
+            }
+            if (m.kind == MarkOdd) {
+                odd_directive = true;
+                continue;
+            }
+            StringView rest(text.data() + at, m.size);
+            if (m.kind <= MarkIfValue) {
+                groups.push_back(m.kind == MarkIfValue ? known_if(f, if_value(rest)) : 0);
+                if ((dead = groups.back() == 2)) dead_text.push_back({last, file_end(f) + 3});
+                continue;
+            }
+            if (m.kind != MarkInclude) {
+                if (groups.empty()) continue;
+                if (m.kind == MarkEndif) groups.pop_back();
+                else if ((dead = groups.back() == 1)) dead_text.push_back({last, file_end(f) + 3});
+                continue;
+            }
+            bool next = rest.starts_with("include_next");
+            usize kw = next ? 12 : rest.starts_with("import") ? 6 : 7, q = kw;
+            if (kw < rest.size() && is_ident_char(rest[kw])) continue;
+            while (q < rest.size() && blank_char(rest[q])) ++q;
+            if (q >= rest.size()) continue;
+            if (rest[q] != '"' && rest[q] != '<') {
+                Computed& c = computed.emplace_back(Computed{f, next, {}});
+                for (usize i = q; i < rest.size(); ++i) {
+                    StringView n = IncludeText::word(rest, i);
+                    if (n.empty()) continue;
+                    c.names.emplace_back(n);
+                    i = usize(n.data() - rest.data()) + n.size();
+                }
+                if (std::any_of(computed.begin(), computed.end() - 1, [&](const Computed& o) {
+                        return o.file == f && o.next == next && o.names == c.names;
+                    }))
+                    computed.pop_back();
+                continue;
+            }
+            bool angle = rest[q] == '<';
+            usize c = rest.find(angle ? '>' : '"', q + 1);
+            StringView name = rest.substr(q + 1, c == StringView::npos ? StringView::npos : c - q - 1);
+            int dir_at = -1;
+            String path;
+            i32 target = target_of(f, name, angle, next, c != StringView::npos, &dir_at, &path);
+            if (!path.empty() && !ids.contains(key(path, search_of[f]))) {
+                auto same = canon_ids.find(files->identity(path));
+                if (same != canon_ids.end()) {
+                    if (share) other_reads.push_back({line + m.line, id_file[same->second]});
+                    continue;
+                }
+            }
+            if (!path.empty()) {
+                auto [file, fresh] = file_of(path, dir_at, search_of[f], system[f]);
+                if (fresh) pending.push_back({file, 0});
+                target = i32(file);
+            }
+            includes.push_back({line + m.line, target});
+        }
+        return line + found.lines + 2;
+    }
+    enum MarkKind : u8 { MarkIf, MarkIfValue, MarkElse, MarkEndif, MarkDefine, MarkInclude, MarkOdd };
+    struct Mark {
+        u32 at, size, line;
+        MarkKind kind;
+    };
+    struct Marks {
+        Vec<Mark> list;
+        u32 lines = 0;
+        bool open = false, done = false;
+    };
+    Vec<Marks> marks;
+    static bool blank_char(char c) { return c == ' ' || c == '\t' || c == '\f' || c == '\v'; }
+    static u32 first_bytes(StringView s) {
+        u32 v = 0;
+        std::memcpy(&v, s.data(), min<usize>(s.size(), 4));
+        return v;
+    }
+    static Mark define_mark(StringView t, usize at) {
+        while (at < t.size() && (t[at] == ' ' || t[at] == '\t')) ++at;
+        u32 first = 0;
+        if (at + 4 <= t.size()) std::memcpy(&first, t.data() + at, 4);
+        else first = first_bytes(t.substr(at));
+        return {u32(at), first, 0, MarkDefine};
+    }
+    static StringView if_value(StringView rest) {
+        if (IncludeText::word(rest, 0) != "if") return {};
+        usize z = rest.find_first_not_of(" \t", 2);
+        StringView c = z == StringView::npos ? StringView() : rest.substr(z);
+        const bool known = c.starts_with('0') || c.starts_with("__has_include(\"") || c.starts_with("__has_embed(\"")
+            || c.starts_with("defined(__has_");
+        return known ? c : StringView();
+    }
+    static void mark_directives(StringView t, usize from, usize to, bool open, Marks& r, usize quiet = 0) {
+        const char *b = t.data(), *e = b + t.size(), *stop = b + to, *counted = b + from;
+        usize code = from, eol = 0, star = 0;
+        auto star_before = [&](const char* p, const char* le) {
+            if (star < usize(p - b)) star = usize(Ftl::find_byte(p, stop, '*') - b);
+            return b + star < le;
+        };
+        const char* h = b + from;
+        auto comment_end = [&](const char* z) {
+            while ((z = Ftl::find_byte(z, stop, '/')) < stop && z[-1] != '*') ++z;
+            StringView comment(h, usize(min(z, stop) - h));
+            for (usize d = 0; (d = comment.find("define", d)) != StringView::npos;)
+                if (d += 6; usize(h - b) + d >= quiet) r.list.push_back(define_mark(t, usize(h - b) + d));
+            r.open = z >= stop;
+            h = r.open ? stop : z + 1;
+            code = usize(h - b);
+        };
+        if (open) comment_end(h);
+        for (; (h = Ftl::find_byte(h, stop, '#', '%', '/')) < stop; ++h) {
+            if (*h == '/') {
+                if (h + 1 >= e || (h[1] != '/' && h[1] != '*')) continue;
+                if (b + eol <= h) eol = usize(Ftl::find_byte(h, stop, '\n') - b);
+                const char* le = h[1] == '/' ? b + eol : nullptr;
+                if (!le || star_before(h + 2, le)) {
+                    const char* ls = h;
+                    while (ls > b + code && ls[-1] != '\n') --ls;
+                    StringView ln(ls, usize(b + eol - ls));
+                    if (usize end = IncludeText::literal_over(ln, usize(h - ls)); end != StringView::npos) {
+                        if (end < ln.size()) h = ls + end, code = usize(h + 1 - b);
+                        continue;
+                    }
+                }
+                if (le) {
+                    h = le - 1;
+                    continue;
+                }
+                comment_end(h + 3), --h;
+                continue;
+            }
+            if (*h == '%' && (h + 1 == e || h[1] != ':')) continue;
+            const char* ls = h;
+            for (;;) {
+                while (ls > b && blank_char(ls[-1])) --ls;
+                if (ls - 2 < b || ls > b + code || ls[-1] != '/' || ls[-2] != '*') break;
+                const char* o = ls - 2;
+                while (o > b && !(o[-1] == '/' && o[0] == '*')) --o;
+                ls = o > b ? o - 1 : b;
+            }
+            if (ls > b && ls[-1] != '\n') continue;
+            const char* k = h + (*h == '#' ? 1 : 2);
+            while (k < e && blank_char(*k)) ++k;
+            StringView rest(k, usize(Ftl::find_byte(k, e, '\n') - k));
+            h = k + rest.size() - 1;
+            const usize at = usize(k - b);
+            if (rest.empty() || !StringView("ied/\\").contains(rest[0])) continue;
+            if (rest[0] == 'd') {
+                if (at >= quiet && rest.starts_with("define")) r.list.push_back(define_mark(t, at + 6));
+                continue;
+            }
+            const MarkKind kind = rest.starts_with("if") ? if_value(rest).empty() ? MarkIf : MarkIfValue
+                : rest.starts_with("el") ? MarkElse
+                : IncludeText::word(rest, 0) == "endif" ? MarkEndif
+                : rest.starts_with("include") || (Ftl::lex_options.objc && rest.starts_with("import")) ? MarkInclude
+                : rest[0] == '/' || rest[0] == '\\' ? MarkOdd : MarkDefine;
+            if (kind == MarkDefine) continue;
+            if ((kind == MarkElse || kind == MarkEndif) && !r.list.empty() && r.list.back().kind == MarkIf) {
+                if (kind == MarkEndif) r.list.pop_back();
+                continue;
+            }
+            if (kind == MarkInclude) r.lines += u32(Ftl::count_byte(counted, k, '\n')), counted = k;
+            r.list.push_back({u32(at), u32(rest.size()), r.lines, kind});
+        }
+        r.lines += u32(Ftl::count_byte(counted, stop, '\n'));
+    }
+    StringView file_text(usize f) const { return StringView(text).substr(begin[f], file_end(f) - begin[f]); }
+    static usize line_outside_comment(StringView t, usize at) {
+        auto line_after = [&](usize i) { return usize(Ftl::find_byte(t.data() + i, t.data() + t.size(), '\n') - t.data()) + 1; };
+        at = min(line_after(at), t.size());
+        const char *b = t.data() + at, *e = b + min<usize>(t.size() - at, 4096);
+        for (const char* p = b; (p = Ftl::find_byte(p, e, '/')) + 1 < e && p[1] != '*'; ++p)
+            if (p > b && p[-1] == '*') return min(line_after(usize(p - t.data())), t.size());
+        return at;
+    }
+    void mark_files(usize f, usize end) {
+        constexpr usize piece = usize{128} << 10;
+        struct Piece {
+            usize file, from, to;
+            Marks m;
+        };
+        Vec<Piece> pieces;
+        u64 bytes = 0;
+        for (usize i = f; i < end; ++i)
+            if (!marks[i].done) bytes += file_text(i).size();
+        const bool threads = bytes >= usize{1} << 20 && Ftl::jobs() > 1;
+        for (; f < end; ++f) {
+            if (exchange(marks[f].done, true)) continue;
+            StringView t = file_text(f);
+            if (!threads) {
+                for (usize a = 0; a < t.size();) {
+                    usize z = t.size() - a <= piece ? StringView::npos : t.find('\n', a + piece);
+                    z = z == StringView::npos ? t.size() : z + 1;
+                    mark_directives(t, a, z, exchange(marks[f].open, false), marks[f], quiet(f)), a = z;
+                }
+                continue;
+            }
+            usize a = 0;
+            do {
+                usize z = t.size() - a <= 2 * piece ? t.size() : line_outside_comment(t, a + piece);
+                pieces.push_back({f, a, z, {}}), a = z;
+            } while (a < t.size());
+        }
+        auto run = [&](u32 k) {
+            Piece& p = pieces[k];
+            mark_directives(file_text(p.file), p.from, p.to, false, p.m, quiet(p.file));
+        };
+        if (threads) Ftl::parallel_for(Ftl::iota_order(pieces.size()), bytes / 64 * Ftl::work_ns, run);
+        for (const Piece& p : pieces)
+            if (p.from) marks[p.file].lines += u32(p.m.list.size());
+        for (Piece& p : pieces) {
+            Marks& r = marks[p.file];
+            if (r.open) p.m = {}, mark_directives(file_text(p.file), p.from, p.to, true, p.m, quiet(p.file));
+            if (p.from == 0) {
+                const usize more = exchange(r.lines, 0u);
+                r = std::move(p.m);
+                if (more) r.list.reserve(r.list.size() + more);
+            } else {
+                for (Mark m : p.m.list) m.line += r.lines, r.list.push_back(m);
+                r.lines += p.m.lines, r.open = p.m.open;
+            }
+            r.done = true;
+        }
+    }
+    struct Pending {
+        u32 file;
+        usize size;
+    };
+    Vec<Pending> pending;
+    void read_pending() {
+        if (pending.empty()) return;
+        usize n = pending.size(), base = text.size(), total = 0;
+        u64 work = 0;
+        constexpr usize large = usize{1} << 20;
+        Vec<u32> small;
+        Vec<usize> at(n), got(n);
+        Vec<String> seen(Ftl::Track::on() ? n : 0);
+        for (usize k = 0; k < n; ++k) {
+            pending[k].size = included_text_filter ? 0 : files->size_of(paths[pending[k].file]);
+            at[k] = base + total, total += pending[k].size + 3;
+            if (pending[k].size < large) small.push_back(u32(k)), work += 8000 + pending[k].size / 2;
+        }
+        room(total);
+        text.resize_and_overwrite(base + total, [](char*, usize m) { return m; });
+        marks.resize(paths.size());
+        auto load = [&](u32 k) {
+            const auto [f, size] = pending[k];
+            char* to = text.data() + at[k];
+            if (!size || !read_whole(paths[f].c_str(), to, size)) return;
+            if (!seen.empty()) seen[k] = Ftl::Track::read_value(paths[f], StringView(to, size));
+            if (size >= large && to[0] == '#' && to[1] == '!') return;
+            got[k] = size;
+            if (usize bom = bom_size(to, size)) std::memmove(to, to + bom, got[k] -= bom);
+            if (size < large) mark_directives(StringView(to, got[k]), 0, got[k], false, marks[f]), marks[f].done = true;
+            static constexpr char tail[3] = {'\n', '#', '\n'};
+            std::memcpy(to + got[k], tail, sizeof tail);
+        };
+        for (u32 k = 0; k < n; ++k)
+            if (pending[k].size >= large) load(k);
+        if (small.size() >= 8 && work >= 2000000) Ftl::parallel_for(small, work, load);
+        else
+            for (u32 k : small) load(k);
+        for (usize k = 0; k < seen.size(); ++k)
+            if (got[k]) Ftl::Track::add(Ftl::Track::Read, paths[pending[k].file], std::move(seen[k]));
+        auto whole = [&](usize k) { return got[k] && got[k] == pending[k].size && text[at[k] + got[k] - 1] == '\n'; };
+        usize k = 0;
+        for (; k < n && whole(k); ++k) begin.push_back(at[k]), eol_added.push_back(false);
+        if (k < n) {
+            String tail = text.substr(at[k]);
+            usize from = at[k];
+            text.resize(from);
+            for (; k < n; ++k) {
+                String owned;
+                if (got[k] && marks[pending[k].file].done && tail[at[k] - from + got[k] - 1] != '\n') ++marks[pending[k].file].lines;
+                add(got[k] ? StringView(tail).substr(at[k] - from, got[k]) : read_included(paths[pending[k].file].c_str(), owned), {});
+            }
+        }
+        pending.clear();
+    }
     bool scan() {
         bool ok = true;
         String builtins;
         resolver = this, has_include = &has_include_in, late = &late_in, find = &find_in, read_guard = &read_guard_in;
         u32 line = 1;
-        auto blank = [](char c) { return c == ' ' || c == '\t' || c == '\f' || c == '\v'; };
-        auto at = [&](const char* p) { return usize(p - text.data()); };
-        Vec<u8> groups;
-        for (u32 f = 0; f < paths.size() || (!computed.empty() && read_computed(ok, builtins)); ++f) {
-            first_line.push_back(line);
-            if (f >= head_lines.size()) {
-                map.push_back({.file = paths[f], .first = line, .orig_line = 1});
-            } else {
-                if (head_lines[f]) map.push_back({.file = "<command line>", .first = line, .orig_line = 1});
-                map.push_back({.file = paths[f], .first = line + head_lines[f], .orig_line = 1});
-            }
-            const char* b = text.data() + begin[f];
-            const char* e = text.data() + (f + 1 < begin.size() ? begin[f + 1] : text.size());
-            const char* counted = b;
-            int dead = 0;
-            usize code = 0;
-            usize eol = 0;
-            groups.clear();
-            for (const char* h = b; (h = Ftl::find_byte(h, e, '#', '%', '/')) < e; ++h) {
-                if (*h == '/') {
-                    if (h + 1 >= e || (h[1] != '/' && h[1] != '*')) continue;
-                    const char* le = h[1] == '/' ? Ftl::find_byte(h, e, '\n') : nullptr;
-                    if (!le || Ftl::find_byte(h + 2, le, '*') < le) {
-                        const char* ls = h;
-                        while (ls > b + code && ls[-1] != '\n') --ls;
-                        if (b + eol <= h) eol = usize(Ftl::find_byte(h, e, '\n') - b);
-                        StringView ln(ls, usize(b + eol - ls));
-                        if (usize end = IncludeText::literal_over(ln, usize(h - ls)); end != StringView::npos) {
-                            if (end < ln.size()) h = ls + end, code = usize(h + 1 - b);
-                            continue;
-                        }
-                    }
-                    if (le) {
-                        h = le - 1;
-                        continue;
-                    }
-                    const char* z = h + 3;
-                    while ((z = Ftl::find_byte(z, e, '/')) < e && z[-1] != '*') ++z;
-                    h = z == e ? e - 1 : z;
-                    code = usize(h + 1 - b);
-                    continue;
-                }
-                if (*h == '%' && (h + 1 == e || h[1] != ':')) continue;
-                const char* ls = h;
-                for (;;) {
-                    while (ls > b && blank(ls[-1])) --ls;
-                    if (ls - 2 < b || ls[-1] != '/' || ls[-2] != '*') break;
-                    const char* o = ls - 2;
-                    while (o > b && !(o[-1] == '/' && o[0] == '*')) --o;
-                    ls = o > b ? o - 1 : b;
-                }
-                if (ls > b && ls[-1] != '\n') continue;
-                const char* k = h + (*h == '#' ? 1 : 2);
-                while (k < e && blank(*k)) ++k;
-                StringView rest(k, usize(Ftl::find_byte(k, e, '\n') - k));
-                h = rest.data() + rest.size() - 1;
-                StringView w = IncludeText::word(rest, 0);
-                if (dead) {
-                    if (w.starts_with("if")) ++dead;
-                    else if (w == "endif" && --dead == 0) groups.pop_back();
-                    else if (dead == 1 && w.starts_with("el") && groups.back() == 2) dead = 0, groups.back() = 0;
-                    if (!dead) dead_text.back().second = at(h);
-                    continue;
-                }
-                if (w.starts_with("if")) {
-                    groups.push_back(w == "if" ? known_if(f, rest) : 0);
-                    if ((dead = groups.back() == 2)) dead_text.push_back({at(h), at(e)});
-                    continue;
-                }
-                if (!groups.empty() && (w == "endif" || w.starts_with("el"))) {
-                    if (w == "endif") groups.pop_back();
-                    else if ((dead = groups.back() == 1)) dead_text.push_back({at(h), at(e)});
-                    continue;
-                }
-                bool import = Ftl::lex_options.objc && rest.starts_with("import");
-                if (!import && !rest.starts_with("include")) continue;
-                bool next = rest.starts_with("include_next");
-                usize kw = next ? 12 : import ? 6 : 7, q = kw;
-                if (kw < rest.size() && is_ident_char(rest[kw])) continue;
-                while (q < rest.size() && blank(rest[q])) ++q;
-                if (q >= rest.size()) continue;
-                if (rest[q] != '"' && rest[q] != '<') {
-                    Computed& c = computed.emplace_back(Computed{f, next, {}});
-                    for (usize w = q; w < rest.size(); ++w) {
-                        StringView n = IncludeText::word(rest, w);
-                        if (n.empty()) continue;
-                        c.names.emplace_back(n);
-                        w = usize(n.data() - rest.data()) + n.size();
-                    }
-                    continue;
-                }
-                StringView skipped(counted, usize(rest.data() - counted));
-                line += u32(Ftl::count_byte(skipped.data(), skipped.data() + skipped.size(), '\n'));
-                counted += skipped.size();
-                bool angle = rest[q] == '<';
-                usize c = rest.find(angle ? '>' : '"', q + 1);
-                StringView name = rest.substr(q + 1, c == StringView::npos ? StringView::npos : c - q - 1);
-                int dir_at = -1;
-                String found;
-                i32 target = target_of(f, name, angle, next, c != StringView::npos, &dir_at, &found);
-                if (!found.empty() && !ids.contains(key(found, search_of[f])) && canon_ids.contains(files->identity(found))) {
-                    if (share) other_reads.push_back({line, id_file[canon_ids.find(files->identity(found))->second]});
-                    continue;
-                }
-                if (!found.empty()) {
-                    auto [file, fresh] = file_of(found, dir_at, search_of[f], system[f]);
-                    if (fresh) {
-                        String owned;
-                        StringView body = read_included(found.c_str(), owned);
-                        usize off_b = usize(b - text.data()), off_e = usize(e - text.data()),
-                              off_h = usize(h - text.data()), off_c = usize(counted - text.data());
-                        add(body, {});
-                        b = text.data() + off_b, e = text.data() + off_e, h = text.data() + off_h;
-                        counted = text.data() + off_c;
-                    }
-                    target = i32(file);
-                }
-                includes.push_back({line, target});
-            }
-            line += u32(Ftl::count_byte(counted, e, '\n'));
+        for (u32 f = 0; f < paths.size() || (!computed.empty() && read_computed(ok, builtins));) {
+            marks.resize(paths.size());
+            auto end = u32(paths.size());
+            mark_files(f, end);
+            for (; f < end; ++f) line = scan_file(f, line);
+            read_pending();
         }
         next_line = line;
         if (!builtins.empty()) {

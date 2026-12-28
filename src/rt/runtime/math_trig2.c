@@ -211,7 +211,7 @@ __attribute__((always_inline)) static const double* __ftl_128_over_pi_get(void) 
   return t;
 }
 //@expand
-#define __FTL_SINCOS_CORE(name, FMA)                                                                    \
+#define __FTL_SINCOS_CORE(name, FMA, FAST)                                                                  \
   static unsigned name##_small(double x, struct __ftl_d2* u) {                                          \
     double kd = (x * 0x1.45f306dc9c883p5 + 0x1.8p52) - 0x1.8p52;                                        \
     double yh = FMA(kd, -0x1.921fb544p-6, x);                                                           \
@@ -279,6 +279,29 @@ __attribute__((always_inline)) static const double* __ftl_128_over_pi_get(void) 
       k = name##_small(x, &u);                                                                          \
     else                                                                                                \
       k = name##_large(x, &u);                                                                          \
+    if (FAST && mode != 3 && xe < 1023 + 16) {                                                          \
+      \
+      double u2 = u.hi * u.hi, hh[2] = {0, 0};                                                           \
+      if (__builtin_expect(u2 >= 0x1p-80, 1)) {                                                          \
+        double s2 = FMA(u2, FMA(u2, -0x1.a01993d92f7d6p-13, 0x1.11111111073bfp-7), -0x1.5555555555555p-3) * (u2 * u.hi); \
+        double c2 = FMA(u2, -0.5, u2 * u2 * FMA(u2, -0x1.6c165d375735dp-10, 0x1.5555555549dbfp-5));     \
+        int ok = 1;                                                                                      \
+        for (int j = 0; j < 2; j++)                                                                      \
+          if (mode == 2 || mode == j) { \
+            const struct __ftl_d2 *a = __ftl_sin_kpi128_get() + ((k + 64 * j) & 255),                    \
+                                  *b = __ftl_sin_kpi128_get() + ((k + 64 * j + 64) & 255);               \
+            double p = b->hi * u.hi, h = a->hi + p;                                                      \
+            double t = FMA(b->hi, u.hi, -p) + (p - (h - a->hi)) + FMA(b->lo, u.hi, a->lo);               \
+            double l = FMA(a->hi, c2, FMA(b->hi, s2, FMA(FMA(b->hi * u2, -0.5, FMA(-a->hi, u.hi, b->hi)), u.lo, t))); \
+            hh[j] = h + FMA(h, 0x1p-62, l);                                                              \
+            ok &= hh[j] == h + FMA(h, -0x1p-62, l);                                                      \
+          }                                                                                              \
+        if (__builtin_expect(ok, 1)) {                                                                   \
+          if (mode == 2) *cp = hh[1];                                                                    \
+          return hh[mode == 1];                                                                          \
+        }                                                                                                \
+      }                                                                                                  \
+    }                                                                                                    \
     name##_eval(u, &su, &cu);                                                                           \
     double sr = 0, cr = 0, sl = 0, cl = 0, al, bl, ah, bh;                                              \
     if (mode != 1) {                                                                                    \
@@ -321,8 +344,8 @@ __attribute__((always_inline)) static const double* __ftl_128_over_pi_get(void) 
     }                                                                                                   \
     return __ftl_directed() ? name##_directed(x, mode, cp) : name##_rn(x, mode, cp);                    \
   }
-__FTL_SINCOS_CORE(__ftl_sincos_hw, __builtin_ftl_fma)
-__FTL_SINCOS_CORE(__ftl_sincos_sw, __FTL_SW_FMA)
+__FTL_SINCOS_CORE(__ftl_sincos_hw, __builtin_ftl_fma, 1)
+__FTL_SINCOS_CORE(__ftl_sincos_sw, __FTL_SW_FMA, 0)
 double __ftl_sincos2(double x, double* c) {
   return __FTL_IF_FMA(__ftl_sincos_hw(x, 2, c),
       (__builtin_ftl_isa() & 512) || (__ftl_fma_hw ? __ftl_fma_hw : __ftl_fma_check()) == 2
@@ -742,9 +765,9 @@ static const double __ftl_hy_exp2_tab[64] = {
 static const double __ftl_hy_ex[8] = {
   0x1p-1, 0x1.5555555555555p-3, 0x1.5555555555555p-5, 0x1.1111111111111p-7, 0x1.6c16c16c16c17p-10,
   0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-16, 0x1.71de3a556c734p-19};
-union __ftl_hy_bits { double d; unsigned long u; };
+union __ftl_hy_bits { double d; unsigned long long u; };
 static double __ftl_hy_p2(int e) {
-  union __ftl_hy_bits b = {.u = (unsigned long)(e + 1023) << 52};
+  union __ftl_hy_bits b = {.u = (unsigned long long)(e + 1023) << 52};
   return b.d;
 }
 static double __ftl_hy_ldexp(double v, int e) {
@@ -773,27 +796,10 @@ static double __ftl_hy_exp(double a, double b, int* k, double* lo) {
   *k = (r.n - j) / 32;
   return h;
 }
-static double __ftl_hy_log(double a, double b, double* lo) {
-  double y = log(a), ml;
-  int k;
-  double mh = __ftl_hy_exp(y, 0, &k, &ml);
-  double d = (__ftl_hy_ldexp(a, -k) - mh) - ml + __ftl_hy_ldexp(b, -k);
-  *lo = d / mh;
-  return y;
-}
-static double __ftl_hy_log1p(double t, double* lo) {
-  double y = log1p(t), uh, ul;
-  struct __ftl_hy_red r = __ftl_hy_reduce(y, 0);
-  if (r.n == 0) {
-    uh = r.rh, ul = r.rs;
-  } else {
-    int k;
-    double ml, mh = __ftl_hy_exp(y, 0, &k, &ml);
-    mh = __ftl_hy_ldexp(mh, k), ml = __ftl_hy_ldexp(ml, k);
-    uh = mh - 1, ul = ((mh - uh) - 1) + ml;
-  }
-  *lo = ((t - uh) - ul) / (1 + t);
-  return y;
+static double __ftl_hy_log(double a, double b, double k, double* l) {
+  if ((__builtin_ftl_isa() & 512) || (__ftl_fma_hw ? __ftl_fma_hw : __ftl_fma_check()) == 2)
+    return __ftl_log_dd_hw(a, b, k, l);
+  return __FTL_IF_FMA(__ftl_log_dd_hw(a, b, k, l), __ftl_log_dd_sw(a, b, k, l));
 }
 static double __ftl_hy_round_scaled(double h, double l, int e) {
   double r = __ftl_hy_ldexp(h + l, e);
@@ -892,10 +898,9 @@ double tanh(double x) {
   return s * q + s * ql;
 }
 static double __ftl_hy_log2x(double ax, double c, double s) {
-  const double __ftl_hy_ln2_h = 0x1.62e42fefa39efp-1, __ftl_hy_ln2_l = 0x1.abc9e3b39803ep-56;
-  double l, y = __ftl_hy_log(ax, 0, &l), h = y + __ftl_hy_ln2_h, v = h - y;
-  l += ((y - (h - v)) + (__ftl_hy_ln2_h - v)) + (__ftl_hy_ln2_l + (ax < 0x1p500 ? c / ax / ax : 0));
-  return s * h + s * l;
+  double l, y = __ftl_hy_log(ax * 0x1p-60, 0, 61, &l);
+  l += ax < 0x1p500 ? c / ax / ax : 0;
+  return s * y + s * l;
 }
 double asinh(double x) {
   double ax = __builtin_fabs(x), s = __builtin_copysign(1.0, x);
@@ -905,7 +910,7 @@ double asinh(double x) {
   if (ax >= 0x1p26) return __ftl_hy_log2x(ax, 0.25, s);
   double p = ax * ax, pe = __builtin_fma(ax, ax, -p), qh = p + 1, v = qh - p, ql = ((p - (qh - v)) + (1 - v)) + pe;
   double r = __builtin_sqrt(qh), rl = (__builtin_fma(-r, r, qh) + ql) / (2 * r), ah = ax + r, al = ((r - ah) + ax) + rl;
-  double l, y = __ftl_hy_log(ah, al, &l);
+  double l, y = __ftl_hy_log(ah, al, 0, &l);
   return s * y + s * l;
 }
 double acosh(double x) {
@@ -923,7 +928,7 @@ double acosh(double x) {
   if (x >= 0x1p26) return __ftl_hy_log2x(x, -0.25, 1);
   double p = x * x, pe = __builtin_fma(x, x, -p), qh = p - 1, ql = ((p - qh) - 1) + pe;
   double r = __builtin_sqrt(qh), rl = (__builtin_fma(-r, r, qh) + ql) / (2 * r), ah = x + r, al = ((x - ah) + r) + rl;
-  double l, y = __ftl_hy_log(ah, al, &l);
+  double l, y = __ftl_hy_log(ah, al, 0, &l);
   return y + l;
 }
 double atanh(double x) {
@@ -935,7 +940,7 @@ double atanh(double x) {
   if (ax < 0.125) return __ftl_hy_odd(x, __ftl_hy_atanh_c, 11);
   double nh = 1 + ax, nl = (1 - nh) + ax, dh = 1 - ax, dl = ((1 - dh) - ax);
   double q = nh / dh, ql = (__builtin_fma(-q, dh, nh) + nl - q * dl) / dh;
-  double l, y = __ftl_hy_log(q, ql, &l);
+  double l, y = __ftl_hy_log(q, ql, 0, &l);
   return s * 0.5 * y + s * 0.5 * l;
 }
 double log10(double x) {
@@ -944,7 +949,12 @@ double log10(double x) {
   if (x == 0) return errno = 34, -1 / __ftl_opaque(0.0);
   if (x == __builtin_inf()) return x;
   if (x == 1) return 0;
-  double l, y = (x > 0x1.ep-1 && x < 0x1.1p0) ? __ftl_hy_log1p(x - 1, &l) : __ftl_hy_log(x, 0, &l);
+  double k = 0, l;
+  if (__builtin_expect(x < 0x1p-1022 || x > 0x1p1000, 0)) {
+    k = x < 1 ? -60 : 60;
+    x *= x < 1 ? 0x1p60 : 0x1p-60;
+  }
+  double y = __ftl_hy_log(x, 0, k, &l);
   const double ih = 0x1.bcb7b1526e50ep-2, il = 0x1.95355baaafad4p-57;
   double ph = y * ih, pl = __builtin_fma(y, ih, -ph) + (y * il + l * ih);
   if (x >= 10 && x <= 1e22) {
@@ -957,16 +967,8 @@ double log10(double x) {
   return ph + pl;
 }
 double remainder(double x, double y) {
-  if (x != x || y != y) return x * y;
-  if (isinf(x) || y == 0) return (x * y) / (x * y);
-  if (isinf(y)) return x;
-  double p = fabs(y), a = fabs(x);
-  int odd = 0;
-  if (p <= 0x1.fffffffffffffp+1022) a = fmod(a, p + p);
-  if (a >= p) a -= p, odd = 1;
-  if (a > p - a || (a == p - a && odd)) a -= p;
-  if (a == 0) a = 0.0;
-  return signbit(x) ? -a : a;
+  int q;
+  return remquo(x, y, &q);
 }
 
 __attribute__((always_inline)) static const double* __ftl_exp2_mid1(void) {
@@ -1106,15 +1108,3 @@ __attribute__((always_inline)) static const double* __ftl_exp2_mid2(void) {
 __FTL_EXPM1_CORE(__ftl_expm1_hw, __builtin_ftl_fma)
 __FTL_EXPM1_CORE(__ftl_expm1_sw, __FTL_SW_FMA)
 __FTL_FMA_DISPATCH(double, expm1, (double x), (x), __ftl_expm1_hw(x), __ftl_expm1_sw(x))
-
-double log1p(double x) {
-  if (x != x) return x + x;
-  if (x <= -1.0) return x == -1.0 ? -1.0 / __ftl_opaque(0.0) : __ftl_qnan_invalid();
-  double a = fabs(x);
-  if (a < 0x1p-54) return __ftl_tiny(x);
-  if (x == __builtin_inf()) return x;
-  double u = 1.0 + x, lo = a > 1.0 ? (x - u) + 1.0 : (1.0 - u) + x;
-  double y = log(u) + lo / u;
-  if (y > 700.0) return y;
-  return y - (expm1(y) - x) / (1.0 + x);
-}

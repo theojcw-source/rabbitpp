@@ -344,18 +344,9 @@ struct Parser {
         }
         char c = s[i++];
         switch (c) {
-            case 'd':
-            case 'D':
-            case 'w':
-            case 'W':
-            case 's':
-            case 'S': cls = named(c); return -1;
-            case 'n': return '\n';
-            case 'r': return '\r';
-            case 't': return '\t';
-            case 'f': return '\f';
-            case 'v': return '\v';
-            case '0': return 0;
+            case 'd': case 'D': case 'w': case 'W': case 's': case 'S': cls = named(c); return -1;
+            case 'n': return '\n';  case 'r': return '\r';  case 't': return '\t';
+            case 'f': return '\f';  case 'v': return '\v';  case '0': return 0;
             case 'x': {
                 int h = i + 1 < s.size() ? hex(s[i]) : -1, l = h >= 0 ? hex(s[i + 1]) : -1;
                 if (l < 0) {

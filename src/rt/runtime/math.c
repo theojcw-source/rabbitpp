@@ -82,8 +82,8 @@ double trunc(double x) {
   return t;
 }
 double round(double x) {
-#ifdef __aarch64__
-  return __builtin_ftl_round(x, 24);
+#if defined(__aarch64__)
+  return __builtin_ftl_round(x, 16);
 #endif
   if (__FTL_HW_ROUND) {
     union { double d; unsigned long u; } v = {x};
@@ -434,6 +434,45 @@ struct __ftl_ld __ftl_x87_nanl(const char* s) {
   while (__ftl_nan_char(*e)) e++;
   return __ftl_x87_nan(s, *e ? s : e, 0);
 }
+static int __ftl_ld_decimal(const char* p, const char* pe, unsigned long m, int q, int trunc, int x, struct __ftl_ld* r) {
+  unsigned long w[2] = {0, m}, g[2];
+  if (trunc) {
+    unsigned long b = 0, pw = 1;
+    int nd = 0, dot = 0;
+    for (m = 0, q = x; p < pe; p++) {
+      unsigned long d = (unsigned long)(*p - '0');
+      if (*p == '.') { dot = 1; continue; }
+      if (nd < 19) m = m * 10 + d;
+      else if (nd < 38) b = b * 10 + d, pw *= 10;
+      if (nd < 38) q -= dot;
+      else q += !dot;
+      nd += nd || d;
+    }
+    w[0] = __ftl_mul128(m, pw, &w[1]);
+    w[1] += b, w[0] += w[1] < b;
+  }
+  if (q < -5100 || q > 4933) return 0;
+  int lz = 0, e = 128 + 16383 + __ftl_ld_pow10(q, g);
+  if (!w[0]) w[0] = w[1], w[1] = 0, lz = 64;
+  int z = __builtin_clzl(w[0]);
+  if (z) w[0] = w[0] << z | w[1] >> (64 - z), w[1] <<= z;
+  int nz = __ftl_mulhi_128(w, g, w);
+  e -= lz + z + nz;
+  unsigned long v = w[0], f = w[1];
+  if (e <= 0) {
+    int k = 1 - e;
+    if (k > 64) return k == 65 && !~v ? 0 : (errno = 34, 1);
+    f = k == 64 ? v | (f != 0) : v << (64 - k) | f >> k, v = k == 64 ? 0 : v >> k;
+    e = 0;
+  }
+  if (f - ((1UL << 63) - 128) <= 256) return 0;
+  if (f >> 63 && !++v) v = 1UL << 63, e++;
+  if (!e && v >> 63) e = 1;
+  if (!e) errno = 34;
+  if (e >= 0x7fff) v = 1UL << 63, e = 0x7fff, errno = 34;
+  r->m = v, r->se |= (unsigned long)e;
+  return 1;
+}
 struct __ftl_ld __ftl_x87_strtold(const char* s, char** end) {
   static __thread unsigned int __ftl_ln[__FTL_LB];
   static __thread unsigned int __ftl_ld2[__FTL_LB];
@@ -517,27 +556,38 @@ struct __ftl_ld __ftl_x87_strtold(const char* s, char** end) {
     if (end) *end = (char*)de;
     return __ftl_ld_word(dm, df[0], neg);
   }
-  __ftl_lnn = 0;
-  long e10 = df[1];
-  int sig = 0, dot = 0, sticky = 0;
-  for (p = dt[0]; p < dt[1]; p++) {
-    if (*p == '.') { dot = 1; continue; }
-    if (__ftl_lnn == 0 && *p == '0') { if (dot) e10--; continue; }
-    if (sig < 800) { __ftl_lnn = __ftl_bn_mul(__ftl_ln, __ftl_lnn, 10, (unsigned)(*p - '0')); sig++; if (dot) e10--; }
-    else { if (*p != '0') sticky = 1; if (!dot) e10++; }
-  }
-  if (end) *end = (char*)de;
   struct __ftl_ld r;
   r.m = 0;
   r.se = neg ? 0x8000 : 0;
+  if (dm && __ftl_ld_decimal(dt[0], dt[1], dm, df[0], df[3], df[1], &r)) {
+    if (end) *end = (char*)de;
+    return r;
+  }
+  __ftl_lnn = 0;
+  long e10 = df[1];
+  int sig = 0, dot = 0, sticky = 0;
+  unsigned int chunk = 0, pw = 1;
+  for (p = dt[0]; p < dt[1]; p++) {
+    if (*p == '.') { dot = 1; continue; }
+    if (!sig && *p == '0') { if (dot) e10--; continue; }
+    if (sig < 11520) {
+      chunk = chunk * 10 + (unsigned)(*p - '0'), pw *= 10, sig++;
+      if (pw == 1000000000) __ftl_lnn = __ftl_bn_mul(__ftl_ln, __ftl_lnn, pw, chunk), chunk = 0, pw = 1;
+      if (dot) e10--;
+    } else { if (*p != '0') sticky = 1; if (!dot) e10++; }
+  }
+  if (pw > 1) __ftl_lnn = __ftl_bn_mul(__ftl_ln, __ftl_lnn, pw, chunk);
+  if (end) *end = (char*)de;
   if (__ftl_lnn == 0) return r;
   if (e10 + sig > 4933) { r.m = 1UL << 63; r.se |= 0x7fff; errno = 34; return r; }
   if (e10 + sig < -4951) { errno = 34; return r; }
   __ftl_ld2n = 1;
   __ftl_ld2[0] = 1;
-  for (long k = e10 < 0 ? -e10 : e10; k > 0; k -= 9) {
-    unsigned int m = 10;
-    for (long j = 1; j < k && j < 9; j++) m *= 10;
+  unsigned int base = e10 < 0 ? 5 : 10;
+  long step = e10 < 0 ? 13 : 9;
+  for (long k = e10 < 0 ? -e10 : e10; k > 0; k -= step) {
+    unsigned int m = 1;
+    for (long j = 0; j < k && j < step; j++) m *= base;
     if (e10 < 0) __ftl_ld2n = __ftl_bn_mul(__ftl_ld2, __ftl_ld2n, m, 0);
     else __ftl_lnn = __ftl_bn_mul(__ftl_ln, __ftl_lnn, m, 0);
   }
@@ -555,7 +605,7 @@ struct __ftl_ld __ftl_x87_strtold(const char* s, char** end) {
   }
   if (__ftl_lnn) sticky = 1;
   int lq = qhi ? 64 + 64 - __builtin_clzl(qhi) : 64 - __builtin_clzl(qlo);
-  long biased = lq - 1 - sh + 16383;
+  long biased = lq - 1 - sh + 16383 + (e10 < 0 ? e10 : 0);
   long drop = lq - 64;
   if (biased <= 0) { drop += 1 - biased; biased = 0; }
   if (drop > 100) { errno = 34; return r; }
@@ -621,17 +671,22 @@ int __ftl_ceq(struct __ftl_cplx a, struct __ftl_cplx b) { return a.re == b.re &&
 __FTL_CMUL(double, , struct __ftl_cplx, __ftl_cmk)
 __FTL_CMUL(float, f, struct __ftl_cplxf, __ftl_cmkf)
 double remquo(double x, double y, int* quo) {
-  double r = remainder(x, y);
-  int q = 0;
-  if (x == x && y == y && !isinf(x) && y != 0 && !isinf(y)) {
-    double ay = y < 0 ? -y : y;
-    double m = fmod(x < 0 ? -x : x, 8 * ay);
-    double rr = r * (signbit(x) ? -1.0 : 1.0);
-    q = (int)round(m / ay - rr / ay) & 7;
-    if (signbit(x) != signbit(y)) q = -q;
-  }
-  *quo = q;
-  return r;
+  *quo = 0;
+  if (x != x || y != y) return x * y;
+  if (isinf(x) || y == 0) return (x * y) / (x * y);
+  if (isinf(y)) return x;
+  double a = fabs(x), p = fabs(y);
+  int n = 0;
+  if (p < 0x1p+1021) a = __ftl_fmod_bits(a, 8 * p);
+  if (p < 0x1p+1022 && a >= 4 * p) a -= 4 * p, n = 4;
+  if (p < 0x1p+1023 && a >= 2 * p) a -= 2 * p, n += 2;
+  if (a >= p) a -= p, n++;
+  int up = p >= 0x1p-1021 ? a > p * 0.5 || (a == p * 0.5 && (n & 1)) : a + a > p || (a + a == p && (n & 1));
+  if (up) a -= p, n++;
+  n &= 7;
+  *quo = signbit(x) != signbit(y) ? -n : n;
+  if (a == 0) a = 0.0;
+  return signbit(x) ? -a : a;
 }
 static void __ftl_next_flags(unsigned long bits_x2, unsigned long inf_x2, unsigned long min_x2) {
   if (bits_x2 >= inf_x2) __ftl_force_eval(__ftl_oflow(0));

@@ -337,7 +337,7 @@ u64 known_umax(const Inst* v, int depth) {
         }
         case Op::VToInt: {
             bool wide = v->ops[0]->ty == Ty::V256;
-            switch (static_cast<VToIntKind>(v->imm)) {
+            switch (static_cast<VToIntKind>(v->imm & ~vtest_lane_mask)) {
                 case VToIntKind::MoveMaskB: return wide ? 0xFFFFFFFFu : 0xFFFFu;
                 case VToIntKind::MoveMaskPs: return wide ? 0xFFu : 0xFu;
                 case VToIntKind::MoveMaskPd: return wide ? 0xFu : 0x3u;
@@ -501,7 +501,7 @@ static Inst* match_bswap(Inst* root) {
 [[gnu::always_inline]] static inline bool no_simplify_rule(Op op) {
 #define FTL_NO_RULE(b) \
     (b(Op::Const) | b(Op::FConst) | b(Op::Arg) | b(Op::Alloca) | b(Op::GlobalAddr) | b(Op::StrAddr) | \
-    b(Op::Load) | b(Op::Store) | b(Op::Copy) | b(Op::FSqrt) | b(Op::FFma) | \
+    b(Op::Load) | b(Op::Store) | b(Op::Copy) | b(Op::FFma) | \
     b(Op::Call) | b(Op::Syscall) | b(Op::MemCopy) | b(Op::Splat) | b(Op::VSad) | b(Op::VPack) | b(Op::VLane) | \
     b(Op::VOp) | b(Op::VToInt) | b(Op::VMem) | b(Op::VConst) | b(Op::GOp) | b(Op::Br) | b(Op::CondBr) | b(Op::Ret) | \
     b(Op::Unreachable))
@@ -693,7 +693,7 @@ bool fold_known_compares(Function& f) {
 #define FTL_FP_RULE(b) \
     (b(Op::FAdd) | b(Op::FSub) | b(Op::FMul) | b(Op::FDiv) | b(Op::FNeg) | b(Op::FEq) | b(Op::FNe) | \
     b(Op::FLt) | b(Op::FLe) | b(Op::FGt) | b(Op::FGe) | b(Op::FRound32) | b(Op::FTrunc) | b(Op::FExt) | \
-    b(Op::FToSI) | b(Op::FRound) | b(Op::Bitcast))
+    b(Op::FToSI) | b(Op::FRound) | b(Op::FSqrt) | b(Op::Bitcast))
     return op_in(op, FTL_FP_RULE(op_bit_lo), FTL_FP_RULE(op_bit_hi));
 #undef FTL_FP_RULE
 }
@@ -748,13 +748,20 @@ static Inst* merge_range_tests(Function& f, Block* b, usize& k, Inst* i, Vec<u32
     auto single = [&](const Inst* v) { return usize(v->id) < nuses.size() && nuses[v->id] == 1; };
     if (!single(i->ops[0]) || !single(i->ops[1])) return nullptr;
     if (lo2 < lo1) swap(lo1, lo2), swap(n1, n2);
-    if (lo2 - lo1 > n1) return nullptr;
-    u64 n = max(lo1 + n1 - 1, lo2 + n2 - 1) - lo1 + 1;
+    u64 gap = lo2 - lo1;
+    bool separated = gap > n1;
+    if (separated && (n1 != n2 || (gap & (gap - 1)))) return nullptr;
+    u64 n = separated ? n1 : max(lo1 + n1 - 1, lo2 + n2 - 1) - lo1 + 1;
     Ty t = x->ty;
     if (n == 0 || n > (t == Ty::I32 ? 0xFFFFFFFFull : ~0ull)) return nullptr;
     Inst* base = const_cast<Inst*>(x);
     auto ib = IRBuilder(f).at(b, k);
+    if (separated && n == 1 && !(lo1 & gap)) {
+        base = ib.make(Op::And, t, {base, ib.constant(t, i64(~gap))});
+        return ib.make(neg ? Op::Ne : Op::Eq, Ty::I32, {base, ib.constant(t, i64(lo1))});
+    }
     if (lo1) base = ib.make(Op::Add, t, {base, ib.constant(t, i64(0 - lo1))});
+    if (separated) base = ib.make(Op::And, t, {base, ib.constant(t, i64(~gap))});
     return ib.make(neg ? Op::Uge : Op::Ult, Ty::I32, {base, ib.constant(t, i64(n))});
 }
 
@@ -1833,7 +1840,8 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     }
                     if (i->op == Op::FRound && ((i->imm & 7) != 4 || x == std::trunc(x))) {
                         int m = int(i->imm & 7);
-                        f64 r = m == 1 ? std::floor(x)
+                        f64 r = i->imm & 16 ? std::round(x)
+                            : m == 1 ? std::floor(x)
                             : m == 2   ? std::ceil(x)
                             : m == 3   ? std::trunc(x)
                             : i->imm & 16 ? std::round(x)
@@ -1841,6 +1849,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         become_fconst(i, r);
                         changed = true;
                         continue;
+                    }
+                    if (i->op == Op::FSqrt && x >= 0 && std::isfinite(x)) {
+                        f64 r = i->ty == Ty::F32 ? f64(std::sqrt(f32(x))) : std::sqrt(x);
+                        if (!rounding_math || fp_fold_exact('*', r, r, x, i->ty == Ty::F32)) {
+                            become_fconst(i, r);
+                            changed = true;
+                            continue;
+                        }
                     }
                     if (i->op == Op::FNeg) {
                         become_fconst(i, -x);
@@ -2905,37 +2921,45 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
 }
 
 template <bool Count> static bool dead_code(Function& f, u32* uses) {
-    Marks<struct DeadCode> live(usize(f.next_id));
-    u8* lv = live.m;
-    const u8 g = live.g;
-    thread_local Vec<Inst*> stack;
-    if (stack.size() < usize(f.next_id)) stack.resize(usize(f.next_id));
-    Inst** const bottom = stack.data();
-    Inst** top = bottom;
-    for (Inst* i : insts_of(f))
-        if (((has_side_effects(i->op) && !pure_call(i)) || i->op == Op::Arg) && !(Count && lv[i->id] == g)) {
-            lv[i->id] = g;
-            for (Inst* o : i->ops) {
-                if constexpr (Count) ++uses[o->id];
-                if (lv[o->id] != g) {
-                    lv[o->id] = g;
-                    if (!o->ops.empty()) *top++ = o;
-                }
-            }
-        }
-    while (top != bottom) {
-        Inst* i = *--top;
+    thread_local Vec<u8> state;
+    thread_local u8 gen = 0;
+    if ((gen = u8(gen + 2)) == 0) state.assign(state.size(), 0), gen = 2;
+    if (state.size() < usize(f.next_id)) state.resize(usize(f.next_id));
+    u8* st = state.data();
+    const u8 live = gen, passed = u8(gen + 1);
+    Scratch<Vec<Inst*>> revived;
+    Scratch<Vec<Block*>> holes;
+    usize dead = 0;
+    auto mark_operands = [&](Inst* i) {
         for (Inst* o : i->ops) {
             if constexpr (Count) ++uses[o->id];
-            if (lv[o->id] != g) {
-                lv[o->id] = g;
-                if (!o->ops.empty()) *top++ = o;
-            }
+            u8& s = st[o->id];
+            if (s == live) continue;
+            if (s == passed) --dead, revived.push_back(o);
+            s = live;
         }
+    };
+    for (usize bi = f.blocks.size(); bi-- > 0;) {
+        Block* b = f.blocks[bi];
+        bool any = false;
+        for (usize k = b->insts.size(); k-- > 0;) {
+            Inst* i = b->insts[k];
+            u8& s = st[i->id];
+            if (s != live) {
+                if (!((has_side_effects(i->op) && !pure_call(i)) || i->op == Op::Arg)) {
+                    s = passed, ++dead, any = true;
+                    continue;
+                }
+                s = live;
+            }
+            mark_operands(i);
+        }
+        while (!revived.empty()) mark_operands(take_back(revived));
+        if (any) holes.push_back(b);
     }
-    bool changed = false;
-    for (Block* b : f.blocks) changed |= b->erase_if([lv, g](Inst* i) { return lv[i->id] != g; }) != 0;
-    return changed;
+    if (!dead) return false;
+    for (Block* b : holes) b->erase_if([st, live](Inst* i) { return st[i->id] != live; });
+    return true;
 }
 
 bool eliminate_dead_code(Function& f) {

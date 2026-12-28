@@ -13,8 +13,10 @@ template <class A> struct pair<A, __ftl_none> {
 };
 template <class N> inline constexpr long __ftl_node_bytes = (long)sizeof(N) + (alignof(N) > 16 ? 1L << 20 : 0);
 template <class N> N* __ftl_node_make() {
-  if constexpr (alignof(N) <= 16) return (N*)__ftl_node_alloc(sizeof(N));
-  else return (N*)memset(__ftl_alloc_aligned(alignof(N), sizeof(N)), 0, sizeof(N));
+  using V = remove_all_extents_t<decltype(N::kv.second)>;
+  if constexpr (alignof(N) > 16) return (N*)memset(__ftl_alloc_aligned(alignof(N), sizeof(N)), 0, sizeof(N));
+  else if constexpr (is_class_v<V> && !is_trivially_default_constructible_v<V>) return (N*)__ftl_node_alloc(sizeof(N));
+  else return (N*)__ftl_node_take(sizeof(N));
 }
 struct __ftl_node_guard {
   char* p;
@@ -24,7 +26,8 @@ struct __ftl_node_guard {
   }
 };
 template <bool mv, class K> inline void __ftl_node_key(void* nd, long sz, void* dst, const K& k) {
-  if constexpr (!(mv ? is_move_constructible_v<K> : is_copy_constructible_v<K>)) {
+  static_assert(mv || is_copy_constructible_v<K>, "this inserts a copy of the key, and the key type cannot be copied");
+  if constexpr (mv && !is_move_constructible_v<K>) {
     __builtin_unreachable();
   } else if constexpr (mv ? is_nothrow_move_constructible_v<K> : is_nothrow_copy_constructible_v<K>) {
     if constexpr (mv) new (dst) K(move(*const_cast<K*>(&k)));
@@ -156,9 +159,8 @@ struct __ftl_tree : __ftl_value_maker<__ftl_tree<K, V, C, B>, __ftl_tnode<K, V>,
     if (!nd) {
       nd = (Node*)__ftl_node_make<Node>();
       __ftl_node_key<mv>(nd, __ftl_node_bytes<Node>, (void*)&nd->kv.first, k);
-    } else {
-      nd->l = nd->r = nullptr;
     }
+    nd->l = nd->r = nullptr;
     nd->h = 1;
     nd->up = p;
     (p ? (left ? p->l : p->r) : root) = nd;
@@ -275,6 +277,7 @@ struct __ftl_tree : __ftl_value_maker<__ftl_tree<K, V, C, B>, __ftl_tnode<K, V>,
       g.p = nullptr;
     }
     nd->h = s->h;
+    nd->up = nd->next = nullptr;
     if ((nd->l = l)) l->up = nd;
     nd->prev = tail;
     (tail ? tail->next : head) = nd;
@@ -655,16 +658,18 @@ template <class NA> void __ftl_abox_make(NA* p) {
 }
 template <class P, class K, class V> concept __ftl_map_conv_ins = is_constructible_v<pair<const K, V>, P&&>
     && !is_same_v<remove_cvref_t<P>, pair<K, V>> && !is_same_v<remove_cvref_t<P>, pair<const K, V>>;
+template <class K, class V, class... A>
+using __ftl_kv_of = conditional_t<sizeof...(A) == 1 && !is_constructible_v<pair<K, V>, A...>, pair<const K, V>, pair<K, V>>;
 template <class N, bool S, class K, class V, class... A> N* __ftl_new_node(A&&... a) {
   N* nd = (N*)__ftl_node_make<N>();
   __ftl_node_guard g{(char*)nd, __ftl_node_bytes<N>};
   if constexpr (S) new (&nd->kv.first) K(static_cast<A&&>(a)...);
-  else new (&nd->kv) pair<K, V>(static_cast<A&&>(a)...);
+  else new ((void*)&nd->kv) __ftl_kv_of<K, V, A&&...>(static_cast<A&&>(a)...);
   g.p = nullptr;
   return nd;
 }
 template <class K, class V, bool S, class N> struct __ftl_node_nh {
-  using __ftl_lazy_members = void;
+  using __ftl_lazy_class = void;
   N* __p = nullptr;
   using key_type = K;
   using mapped_type = V;
@@ -706,6 +711,7 @@ template <class K, class V, bool S, class N> struct __ftl_node_nh {
   friend void swap(__ftl_node_nh& a, __ftl_node_nh& b) noexcept { a.swap(b); }
 };
 template <class It, class N> struct __ftl_insert_return {
+  using __ftl_lazy_class = void;
   It position;
   bool inserted;
   N node;
@@ -713,6 +719,10 @@ template <class It, class N> struct __ftl_insert_return {
 struct __ftl_no_mlf {
   constexpr __ftl_no_mlf(float) {}
 };
+constexpr unsigned long __ftl_range_room(unsigned long n, unsigned long d, bool multi) {
+  unsigned long cap = n > 16384 ? n : 16384;
+  return n + (multi || d < cap ? d : cap);
+}
 template <class K, class V, class Idx, class I, class CI, bool __multi, bool __set, class C, class E = __ftl_none>
 struct __ftl_assoc {
   using __ftl_lazy_members = void;
@@ -769,8 +779,9 @@ struct __ftl_assoc {
     if constexpr (sizeof...(X) == 1 && (is_same_v<X, pair<const K, V>> && ...))
       return __put_move<false>(a..., h, hinted);
     else {
-      conditional_t<__set, K, pair<K, V>> x(static_cast<X&&>(a)...);
-      return __put_move(x, h, hinted);
+      using T = conditional_t<__set, K, __ftl_kv_of<K, V, X&&...>>;
+      T x(static_cast<X&&>(a)...);
+      return __put_move<!is_same_v<T, pair<const K, V>>>(x, h, hinted);
     }
   }
   template <class X> pair<I, bool> __put_lv(X& v, Node* h = nullptr, bool hinted = false) {
@@ -797,19 +808,21 @@ struct __ftl_assoc {
     using R = remove_cvref_t<decltype(*f)>;
     using X = conditional_t<__set, K, pair<K, V>>;
     if constexpr (sizeof...(B) && requires { l - f; })
-      if ((counted && ...) && l - f > 0) t.reserve((unsigned long)(l - f));
+      if ((counted && ...) && l - f > 0) t.reserve(__ftl_range_room(t.n, (unsigned long)(l - f), __multi));
     for (; f != l; ++f) {
       if constexpr (is_lvalue_reference_v<decltype(*f)> && (is_same_v<R, X> || (!__set && is_same_v<R, pair<const K, V>>))) {
         __put_copy(*f, nullptr, true);
-      } else {
+      } else if constexpr (is_constructible_v<X, decltype(*f)> && is_move_constructible_v<X>) {
         X x(*f);
         __put_move(x, nullptr, true);
+      } else {
+        __emplace_node(*f);
       }
     }
   }
   template <class R> void insert_range(R&& r) {
     if constexpr (__ord) __put_range(__ftl_rb(r), __ftl_re(r));
-    else __put_range(__ftl_rb(r), __ftl_re(r), false);
+    else __put_range(__ftl_rb(r), __ftl_re(r), true);
   }
   __ftl_assoc() noexcept(is_nothrow_default_constructible_v<C> && is_nothrow_default_constructible_v<E>) {}
   explicit __ftl_assoc(const C& c) : t(c) {}
@@ -836,7 +849,8 @@ struct __ftl_assoc {
         t.ls = o.t.ls;
       }
     } else t.cmp = o.t.cmp;
-    t.assign(o.t);
+    if constexpr (!__ord) t.assign_reusing(o.t);
+    else t.assign(o.t);
     return *this;
   }
   __ftl_assoc& operator=(__ftl_assoc&& o) noexcept(is_nothrow_move_assignable_v<C> && is_nothrow_move_assignable_v<E>) {
@@ -1052,7 +1066,7 @@ struct __ftl_assoc {
     while (f.p != l.p) f = erase(f);
     return mk(f.p);
   }
-  template <class P> long __erase_if(P pr) {
+  template <class P> long __erase_if(P& pr) {
     long c = 0;
     if constexpr (__ord) {
       for (CI it = begin(); it.p;) {
@@ -1126,17 +1140,24 @@ struct __ftl_assoc {
       for (auto* q = o.t.first(); q;) {
         auto* nx = q->next;
         if constexpr (!is_same_v<decltype(q), Node*>) {
-          if (__multi || !t.find(q->kv.first)) {
+          unsigned long c = t.code(q->kv.first);
+          Node* f = t.findCode(q->kv.first, c);
+          if (__multi || !f) {
+            t.grow();
             Node* nd;
             if constexpr (__set) nd = t.template make_node<true>(static_cast<K&&>(q->kv.first));
             else nd = t.template make_node<false>(static_cast<decltype(q->kv)&&>(q->kv));
             o.t.erase_node(q);
-            t.insertNode(nd, __multi);
+            t.insertNodeAt(nd, c, f);
           }
         } else if constexpr (requires { t.insertNodeAt(q, 0UL, q); }) {
-          unsigned long c = t.code(q->kv.first);
+          unsigned long c;
+          if constexpr (is_same_v<decltype(o.t.__h), C>) c = t.codeFrom(q);
+          else c = t.code(q->kv.first);
           Node* f = t.n ? t.findCode(q->kv.first, c) : nullptr;
           if (__multi || !f) {
+            last = t.__near(f, last, q->kv.first);
+            t.grow();
             o.t.detach(q);
             t.insertNodeAt(q, c, f, last), last = q;
           }
@@ -1190,14 +1211,20 @@ struct __ftl_assoc {
         Node* qe = b.t.groupEnd(q);
         pe = a.t.groupEnd(p);
         y = qe;
+        while (p != pe && q != qe && same(p, q)) {
+          p = p->next;
+          q = q->next;
+        }
         long n = 0;
         for (Node* x = p; x != pe; x = x->next) n++;
         for (Node* x = q; x != qe; x = x->next) n--;
         if (n) return false;
-        while (p != pe && same(p, q)) p = p->next, q = q->next;
         for (Node* x = p; x != pe; x = x->next) {
-          long c = 0;
-          for (Node* z = p; z != pe; z = z->next) c += same(z, x);
+          Node* prev = p;
+          while (prev != x && !same(prev, x)) prev = prev->next;
+          if (prev != x) continue;
+          long c = 1;
+          for (Node* z = x->next; z != pe; z = z->next) c += same(z, x);
           for (Node* z = q; z != qe; z = z->next) c -= same(z, x);
           if (c) return false;
         }

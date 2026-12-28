@@ -135,7 +135,8 @@ struct __ftl_vraw {
   char* p;
   long n, cap;
 };
-template <bool rv, class T> T* __ftl_vec_insert_obs(void* vp, long at, T* val) {
+template <class T, class X> T* __ftl_vec_insert_obs(void* vp, long at, X* val) {
+  constexpr bool rv = !is_const_v<X>;
   __ftl_vraw* v = (__ftl_vraw*)vp;
   T* d = (T*)v->p;
   long n = v->n;
@@ -161,7 +162,7 @@ template <bool rv, class T> T* __ftl_vec_insert_obs(void* vp, long at, T* val) {
     return d + at;
   }
   long nc = n ? 2 * n : 1;
-  T* nb = (T*)(alignof(T) > 16 ? __ftl_alloc_aligned(alignof(T), nc * sizeof(T)) : __ftl_alloc(nc * sizeof(T)));
+  T* nb = (T*)(alignof(T) > 16 ? __ftl_alloc_aligned(alignof(T), nc * sizeof(T)) : __ftl_alloc_raw(nc * sizeof(T)));
   if constexpr (rv) new (nb + at) T(static_cast<T&&>(*val));
   else new (nb + at) T(*val);
   if constexpr (is_nothrow_move_constructible_v<T> || !is_copy_constructible_v<T>) {
@@ -176,7 +177,7 @@ template <bool rv, class T> T* __ftl_vec_insert_obs(void* vp, long at, T* val) {
   } else {
     long k = 0;
     try {
-      for (; k < n; k++) new (nb + (k < at ? k : k + 1)) T(d[k]);
+      for (; k < n; k++) new (nb + (k < at ? k : k + 1)) T(static_cast<const T&>(d[k]));
     } catch (...) {
       for (long j = 0; j < k; j++) nb[j < at ? j : j + 1].~T();
       nb[at].~T();
@@ -196,7 +197,7 @@ template <class T> void __ftl_vec_reloc_copy(T* d, T* s, long n, T* x) {
   long i = 0;
   try {
     for (; i < n; i++)
-      if constexpr (is_copy_constructible_v<T>) new (d + i) T(s[i]);
+      if constexpr (is_copy_constructible_v<T>) new (d + i) T(static_cast<const T&>(s[i]));
       else new (d + i) T(static_cast<T&&>(s[i]));
   } catch (...) {
     for (long j = 0; j < i; j++) d[j].~T();
@@ -255,11 +256,11 @@ template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at
   constexpr bool mv = is_nothrow_move_constructible_v<E> || !is_copy_constructible_v<E>;
   for (long i = 0; i < at; i++)
     if constexpr (mv) __ftl_vec_put(nv, move(v[i]));
-    else __ftl_vec_put(nv, v[i]);
+    else __ftl_vec_put(nv, static_cast<const E&>(v[i]));
   for (long i = 0; i < k; i++) __ftl_vec_put(nv, src[i]);
   for (long i = at; i < old; i++)
     if constexpr (mv) __ftl_vec_put(nv, move(v[i]));
-    else __ftl_vec_put(nv, v[i]);
+    else __ftl_vec_put(nv, static_cast<const E&>(v[i]));
   v.swap(nv);
 }
 template <class V, class T> void __ftl_insert_n(V& v, long at, long n, const T& x) {

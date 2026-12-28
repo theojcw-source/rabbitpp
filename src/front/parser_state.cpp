@@ -144,11 +144,13 @@ usize Parser::past_name_qualifiers(usize m) const {
     return m;
 }
 
-Parser::SavedState Parser::save() {
+void Parser::note_user_pos() {
     if (!in_runtime()) user_pos_ = pos_ < synth_.first ? pos_ : synth_.second;
-#define X(type, field, member) member,
-    return {FTL_SAVED_STATE(X)};
-#undef X
+}
+
+Parser::SavedState Parser::save() {
+    note_user_pos();
+    return *this;
 }
 
 Parser::SavedState Parser::enter_template(u32 ns) {
@@ -169,9 +171,7 @@ Parser::SavedState Parser::enter_template(u32 ns) {
 }
 
 void Parser::restore(const SavedState& st) {
-#define X(type, field, member) member = st.field;
-    FTL_SAVED_STATE(X)
-#undef X
+    static_cast<SavedState&>(*this) = st;
     peek_lim_ = 0;
 }
 
@@ -250,6 +250,9 @@ bool Parser::std_alias(u32 alias, bool block) {
 bool Parser::ranges_alias(u32 alias) {
     usize k = 0;
     if (is_ident(S_std) && peek(1).kind == Tok::ColonColon) k = 2;
+    else if (const Entry* e = is(Tok::Ident) ? lookup(peek().sym) : nullptr;
+             e && e->kind == EntryKind::Namespace && !std_child_ns(u32(e->value)))
+        return false;
     String pre;
     if (is_ident(S_views, k))
         pre = "__views_";
@@ -307,6 +310,14 @@ u32 Parser::ranges_name(usize k, usize* len) const {
     return mapped;
 }
 
+u32 Parser::ranges_callee(u32 sym, u32 mapped) {
+    if (!interner().name(mapped).starts_with("__ranges_obj_")) return mapped;
+    i64 m = interner().find("__ranges_" + String(interner().name(sym)));
+    if (m < 0) return mapped;
+    if (!lookup(u32(m)) && decl_open_ && pending(u32(m))) declare_pending(u32(m));
+    return lookup(u32(m)) ? u32(m) : mapped;
+}
+
 [[gnu::noinline]] void Parser::range_using_rename() {
     if (!cxx() || in_runtime() || peek().kind != Tok::Ident || peek(1).kind == Tok::ColonColon
         || toks_[pos_ - 1].kind == Tok::ColonColon)
@@ -338,7 +349,7 @@ u32 Parser::ranges_name(usize k, usize* len) const {
     for (usize i = range_names_.size(); i-- > 0;)
         if (range_names_[i].sym == peek().sym && visible(range_names_[i].ns)
             && !(range_names_[i].depth == 0 && member())) {
-            rename_here(peek(), range_names_[i].mapped);
+            rename_here(peek(), peek(1).kind == Tok::LParen ? range_names_[i].call : range_names_[i].mapped);
             return;
         }
     if (range_usings_.empty() || member()) return;
@@ -495,7 +506,7 @@ bool Parser::own_npos(usize k, int ns) const {
     const Type* t = static_cast<const Type*>(e->p);
     if (t->is_enum) return true;
     if (!t->is_struct() || !t->sd) return false;
-    if (contains(t->sd->statics, peek(k + 2).sym, &Pair<u32, Var*>::first)) return true;
+    if (contains(t->sd->statics, peek(k + 2).sym, &PlainPair<u32, Var*>::first)) return true;
     return !t->sd->lib_derived();
 }
 
@@ -618,7 +629,7 @@ bool Parser::using_visible(usize at) const {
     return false;
 }
 
-const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* seen) const {
+const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, NsSeen* seen) const {
     need_decl(sym);
     if (sym >= table_.size()) return nullptr;
     const auto& st = table_[sym];
@@ -639,16 +650,15 @@ const Entry* Parser::lookup_in(u32 ns, u32 sym, bool via_using, const NsSeen* se
         if (!unnamed) unnamed = &st[i];
     }
     if (unnamed) return unnamed;
-    if (via_using)
-        for (usize i = 0; i < nss_[ns].usings.size(); ++i)
-            if (nss_[ns].usings[i] != ns && using_visible(nss_[ns].using_pos[i])
-                && !demand_hidden(nss_[ns].using_pos[i])) {
-                const NsSeen here{ns, seen};
-                bool cycle = false;
-                for (const NsSeen* p = &here; p && !cycle; p = p->up) cycle = p->ns == nss_[ns].usings[i];
-                if (cycle) continue;
-                if (const Entry* e = lookup_in(nss_[ns].usings[i], sym, true, &here)) return e;
-            }
+    if (via_using && !nss_[ns].usings.empty()) {
+        NsSeen local;
+        if (!seen) seen = &local, seen->visit(ns);
+        for (usize i = 0; i < nss_[ns].usings.size(); ++i) {
+            u32 u = nss_[ns].usings[i];
+            if (u != ns && using_visible(nss_[ns].using_pos[i]) && !demand_hidden(nss_[ns].using_pos[i]) && seen->visit(u))
+                if (const Entry* e = lookup_in(u, sym, true, seen)) return e;
+        }
+    }
     if (via_using && ns && nss_[ns].using_std_pos
         && (nss_[ns].using_std_pos == SIZE_MAX || using_visible(nss_[ns].using_std_pos)))
         for (usize i = st.size(); i-- > 0;)
@@ -694,8 +704,14 @@ void Parser::ns_prefix_to(u32 n, String& s) const {
 const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const Entry* skip) const {
     const Entry* best = nullptr;
     int best_rank = 1 << 30;
+    bool chain_only = st.size() >= 16 && block_usings_.empty();
+    for (u32 a = cur_ns_; chain_only; a = nss_[a].parent) {
+        chain_only = nss_[a].usings.empty();
+        if (!a) break;
+    }
     for (usize i = st.size(); i-- > 0;) {
         const Entry& x = st[i];
+        if (chain_only && x.ns && x.depth == 0 && !nss_[x.ns].inl && !encloses(x.ns, cur_ns_)) continue;
         if (x.depth != 0 && local) *local = true;
         if (type_lookup_hides(x)) continue;
         if (x.depth != 0) {
@@ -715,6 +731,7 @@ const Entry* Parser::lookup_ns(const Vec<Entry>& st, u32 sym, bool* local, const
         if (r >= 0 && (over_member || nearer || direct || (r < best_rank && !(x.member && best && !best->member)))) {
             best = &x;
             best_rank = r;
+            if (!r && x.ns == cur_ns_ && !x.member) break;
         }
     }
     if (view_filter_ && !skip && sym < ns_dup_syms_.size() && ns_dup_syms_[sym] && best && best->kind == EntryKind::Namespace
@@ -804,7 +821,7 @@ void Parser::note_deleted_template(TemplateDef* td, usize semi) {
 }
 
 bool Parser::hidden_friend(Func* m) const {
-    if (m->friend_of) return true;
+    if (m->friend_of()) return true;
     return m->inst_of && friend_tmpls_.contains(m->inst_of);
 }
 
@@ -1225,12 +1242,22 @@ const Entry* Parser::lookup_table(u32 sym) const {
     return e;
 }
 
+u32 Parser::usings_before(usize pos) const {
+    UsingSpan& s = using_span_;
+    if (pos - s.from < s.len && s.of == user_using_pos_.size()) return s.n;
+    auto it = std::ranges::upper_bound(user_using_pos_, pos);
+    s.n = u32(it - user_using_pos_.begin()), s.of = user_using_pos_.size();
+    s.from = it == user_using_pos_.begin() ? 0 : it[-1];
+    s.len = (it == user_using_pos_.end() ? SIZE_MAX : *it) - s.from;
+    return s.n;
+}
+
 const Entry* Parser::lookup_ns_memo(const Vec<Entry>& st, u32 sym) const {
     if (pos_ >= demand_from_ || !block_usings_.empty() || view_filter_) [[unlikely]]
         return lookup_ns(st, sym);
     u32 visible_usings = u32(user_using_pos_.size());
     if (visible_usings && user_using_pos_.back() > pos_ && !using_visible(user_using_pos_.back()))
-        visible_usings = u32(std::ranges::upper_bound(user_using_pos_, pos_) - user_using_pos_.begin());
+        visible_usings = usings_before(pos_);
     bool rt = in_runtime();
     u32 flags = 1u | (type_lookup_ ? 2u : 0u) | (rt ? 4u : 0u);
     if (sym >= lk_memo_.size()) lk_memo_.resize(max<usize>(sym + 64, lk_memo_.size() * 2));

@@ -33,7 +33,7 @@ struct Node {
     Inst* anchor = nullptr;
     Block* blk = nullptr;
     Inst* vec = nullptr;
-    enum Kind : u8 { Load, Const, Splat, Bin, Shift, Rot, MulLo, Perm, Gather, Phi, Have } kind;
+    enum Kind : u8 { Load, Const, Splat, Bin, Shift, Rot, MulLo, Perm, Gather, Phi, Have, Alternate } kind;
     u8 where = 0;
 };
 
@@ -58,12 +58,13 @@ class Pass {
                 if (i->op == Op::Store)
                     n64 += i->mem == Ty::I64 && computed(i->ops[1]), n32 += i->mem == Ty::I32 && computed(i->ops[1]),
                         nf += i->mem == Ty::F32;
+            if (target_has_neon && !ai_ && (floats_ ? nf : n32) >= 4) ai_.emplace(m_, f_);
             if (floats_) {
                 if (nf >= 4) changed |= block(b, Ty::F32);
                 if (target_has_x86_vector_ops && accumulators(b)) changed = true;
                 continue;
             }
-            if (n64 >= 4) changed |= block(b, Ty::I64);
+            if (n64 >= 4 && target_has_x86_vector_ops) changed |= block(b, Ty::I64);
             if (n32 >= 4) changed |= block(b, Ty::I32);
         }
         return changed;
@@ -74,7 +75,7 @@ class Pass {
             for (const Inst* i : b->insts)
                 if (i->op == Op::Store)
                     n64 += i->mem == Ty::I64 && computed(i->ops[1]), n32 += i->mem == Ty::I32 && computed(i->ops[1]);
-            if (n64 >= 4 || n32 >= 4) return true;
+            if ((n64 >= 4 && target_has_x86_vector_ops) || n32 >= 4) return true;
         }
         return false;
     }
@@ -132,11 +133,37 @@ class Pass {
         touched_.resize(touched);
     }
 
+    static bool is_index(const Inst* x, int depth) {
+        if (x->is_const()) return true;
+        if (depth == 0) return false;
+        if (x->op == Op::SExt || x->op == Op::ZExt) return x->ops[0]->ty == Ty::I32;
+        if (x->op == Op::Phi)
+            return std::ranges::all_of(x->ops, [x](const Inst* o) {
+                return o->is_const() || (o->op == Op::Add && o->ops[0] == x && o->ops[1]->is_const());
+            });
+        return (x->op == Op::Shl || x->op == Op::Mul || x->op == Op::Add) && is_index(x->ops[0], depth - 1)
+            && is_index(x->ops[1], depth - 1);
+    }
+    bool restrict_apart(const Addr& x, const Addr& y) const {
+        if (!x.ok || !y.ok || !x.n || !y.n) return false;
+        const Inst* base = nullptr;
+        for (int k = 0; k < x.n; ++k)
+            if (const Inst* t = x.t[k]; t->op == Op::Arg && usize(t->imm) < f_.restrict_params.size() && f_.restrict_params[t->imm]) base = t;
+        if (!base) return false;
+        bool other = false;
+        for (int k = 0; k < y.n; ++k) {
+            const Inst* t = y.t[k];
+            if (t == base) return false;
+            if (t->op == Op::Arg) other = true;
+            else if (!is_index(t, 4)) return false;
+        }
+        return other;
+    }
     bool may_touch(Inst* i, const Addr& a, i64 bytes, Inst* at = nullptr) const {
         Addr x = addr_of(i->ops[0]);
         if (!x.same_terms(a)) {
             if (!ai_ || !at) return true;
-            return !ai_->disjoint(i->ops[0], at);
+            return !ai_->disjoint(i->ops[0], at) && !(target_has_neon && (restrict_apart(x, a) || restrict_apart(a, x)));
         }
         i64 wx = ty_size(i->mem);
         return x.off < a.off + bytes && a.off < x.off + wx;
@@ -156,12 +183,16 @@ class Pass {
     bool clash(i32 lo, i32 hi, const Array<Inst*, 4>& g) const {
         Addr a[4];
         for (int k = 0; k < lanes_; ++k) a[k] = addr_of(g[k]->ops[0]);
-        for (i32 p = lo + 1; p < hi; ++p) {
+        for (i32 p = lo + 1; p <= hi; ++p) {
             Inst* i = b_->insts[p];
             if (writes(i) && i->op != Op::Store) return true;
-            if ((i->op != Op::Store && i->op != Op::Load) || std::find(g.begin(), g.begin() + lanes_, i) != g.begin() + lanes_) continue;
-            for (int k = 0; k < lanes_; ++k)
-                if ((i->op == Op::Store || at(g[k]) < p) && may_touch(i, a[k], w_, g[k]->ops[0])) return true;
+            if (i->op != Op::Store && i->op != Op::Load) continue;
+            int lane = int(std::find(g.begin(), g.begin() + lanes_, i) - g.begin());
+            for (int k = 0; k < lanes_; ++k) {
+                bool after = at(g[k]) < p;
+                bool moves = lane == lanes_ ? i->op == Op::Store || after : lane < k && after;
+                if (moves && may_touch(i, a[k], w_, g[k]->ops[0])) return true;
+            }
         }
         return false;
     }
@@ -246,7 +277,7 @@ class Pass {
             }
             if (seen != (1u << lanes_) - 1) return gather(n, l, use);
             if (perm == identity) return src;
-            if (pairs_) return -1;
+            if (pairs_ && !target_has_neon) return -1;
             for (usize k = 0; k < nodes_.size(); ++k)
                 if (nodes_[k].kind == Node::Perm && nodes_[k].kid[0] == src && nodes_[k].imm == perm)
                     return int(k);
@@ -254,6 +285,7 @@ class Pass {
             n.kid[0] = src;
             n.imm = perm;
             n.anchor = nodes_[src].anchor;
+            if (pairs_) n.blk = nodes_[src].blk;
             return add(n);
         }
         bool consts = true, same = true;
@@ -275,6 +307,7 @@ class Pass {
         Op op = l[0]->op;
         bool iso = true;
         for (int k = 0; k < lanes_; ++k) iso &= at(l[k]) >= 0 && l[k]->op == op && l[k]->ty == st_ && l[k]->block == l[0]->block;
+        if (int r = pairs_ && target_has_neon ? complex_node(l, depth, iso) : no_node; r != no_node) return r;
         if (!iso || (op == Op::Phi && (!pairs_ || l[0]->block->preds.size() < 2 || l[0]->block->preds.size() > (target_has_neon_ops ? 8u : 2u)))) return gather(n, l, use);
         Block* blk = l[0]->block;
         if (op == Op::Load) {
@@ -435,6 +468,47 @@ class Pass {
         return id;
     }
     Vec<Vec<int>> more_kids_;
+    static constexpr int no_node = -2;
+    static int alike(const Inst* a, const Inst* b) {
+        if (a == b) return 4;
+        if (a->op != b->op) return 0;
+        int n = 1;
+        if (a->op == Op::FMul)
+            for (const Inst* x : a->ops) n += contains(b->ops, x);
+        return n;
+    }
+    int complex_node(Inst* const* l, int depth, bool iso) {
+        Inst *p = l[0], *q = l[1];
+        if (at(p) < 0 || at(q) < 0 || p->block != q->block || p->ty != Ty::F64 || q->ty != Ty::F64) return no_node;
+        Block* blk = p->block;
+        if (iso && p->op == Op::Load && p->mem == Ty::F64 && q->mem == Ty::F64 && !adjacent(p, q) && adjacent(q, p)) {
+            Inst* r[4] = {q, p};
+            int src = build(r, depth + 1);
+            if (src < 0 || nodes_[src].kind != Node::Load) return -1;
+            Node n{};
+            n.lane[0] = p, n.lane[1] = q;
+            n.kind = Node::Perm, n.kid[0] = src, n.imm = 1, n.anchor = nodes_[src].anchor, n.blk = blk;
+            return add(n);
+        }
+        bool sum = p->op == Op::FAdd && q->op == Op::FSub, difference = p->op == Op::FSub && q->op == Op::FAdd;
+        bool product = iso && p->op == Op::FMul;
+        if (!sum && !difference && !product) return no_node;
+        Inst *x[4] = {p->ops[0], q->ops[0]}, *y[4] = {p->ops[1], q->ops[1]};
+        int s = sum ? 0 : 1;
+        if (alike(x[0], y[1]) + alike(y[0], x[1]) > alike(x[0], x[1]) + alike(y[0], y[1])) swap(x[s], y[s]);
+        Node n{};
+        n.lane[0] = p, n.lane[1] = q;
+        n.kind = product ? Node::Bin : Node::Alternate, n.imm = sum;
+        int id = add_lanes(n);
+        use_ = blk, end_ = nullptr;
+        int kx = build(x, depth + 1);
+        if (kx < 0) return -1;
+        use_ = blk, end_ = nullptr;
+        int ky = build(y, depth + 1);
+        if (ky < 0) return -1;
+        nodes_[id].kid[0] = kx, nodes_[id].kid[1] = ky;
+        return id;
+    }
     Block* use_ = nullptr;
     Block* end_ = nullptr;
     static bool adjacent(Inst* a, Inst* b) {
@@ -479,7 +553,7 @@ class Pass {
                 s = max(s, sd[c]), v = max(v, vd[c]);
             }
         switch (n.kind) {
-            case Node::Bin: s += 1 + 2 * (n.lane[0]->op == Op::Mul), v += 1 + 9 * (n.lane[0]->op == Op::Mul); break;
+            case Node::Bin: s += 1 + 2 * (n.lane[0]->op == Op::Mul), v += 1 + (target_has_neon ? 3 : 9) * (n.lane[0]->op == Op::Mul); break;
             case Node::Shift: s += 1, v += 1; break;
             case Node::Rot: s += 1, v += rot_cost(n.imm) == 1 ? 1 : 2; break;
             case Node::MulLo: s += 3, v += 5; break;
@@ -513,6 +587,11 @@ class Pass {
         u8 where;
         int slot;
     };
+    bool pairs_next(const Inst* u) {
+        if (u->op != Op::FAdd && u->op != Op::FSub) return false;
+        Users us = users(u);
+        return us.end() - us.begin() == 1 && (*us.begin())->op == Op::Store && (*us.begin())->ops[1] == u;
+    }
     bool plan_extracts(Vec<Ext>& ex, int* cost) {
         ex.clear();
         *cost = 0;
@@ -540,7 +619,7 @@ class Pass {
                     bool phi = n.kind == Node::Phi;
                     if (u->op == Op::Phi || u->block != n.blk || (!phi && u != sink_ && at(u) <= at(n.anchor))) return false;
                     ex.push_back({s, node, lane, u, n.blk, phi ? nullptr : n.anchor, 0, -1});
-                    here = true;
+                    here |= !(pairs_ && target_has_neon && pairs_next(u));
                 }
             }
             if (pairs_) *cost += here || (other && n.blk->loop_depth > 0) ? 1 + (lane > 0) : 0;
@@ -556,7 +635,7 @@ class Pass {
         for (i32 q = p - 1; q >= 0 && q >= p - 512; --q) {
             Inst* i = b_->insts[q];
             if (i->op == Op::Load && i->ops[0] == x->ops[0] && i->mem == x->mem && i->ty == x->ty)
-                return conflict(q, p, a, w_, false) ? x : forward(i);
+                return conflict(q, p, a, w_, false, nullptr, x->ops[0]) ? x : forward(i);
         }
         return x;
     }
@@ -604,6 +683,7 @@ class Pass {
         k->fimm = f64(f32(s->fimm));
         return k;
     }
+    static constexpr i64 lane_blend_high = 0x0E | 2 << vop_map_shift | vop_has_imm | i64{0xF0} << vop_imm_shift;
     i64 ymm() const { return vt_ == Ty::V256 ? vop_l256 | vop_d256 | vop_x256 | vop_y256 : 0; }
     Vec<Pair<i64, Inst*>> vconsts_;
     Inst* vconst(const u8* bytes) {
@@ -655,7 +735,7 @@ class Pass {
                     for (int k = 0; k < 4; ++k) s[k] = make(Op::Splat, Ty::V128, {to_f32(n.lane[k], n.anchor)}, n.anchor);
                     auto zip = [&](Inst* p, Inst* q, i64 enc) {
                         Inst* z = make(Op::VOp, Ty::V128, {p, q}, n.anchor);
-                        z->imm = enc;
+                        z->imm = enc | nv_raw;
                         return z;
                     };
                     Inst *lo = zip(s[0], s[1], 0x4E803800), *hi = zip(s[2], s[3], 0x4E803800);
@@ -699,7 +779,7 @@ class Pass {
                     Inst* two = make(Op::Load, Ty::F64, {addr}, n.anchor, n.blk);
                     two->mem = Ty::F64;
                     v = make(Op::VOp, vt_, {two}, n.anchor, n.blk);
-                    v->imm = 0x0E617800;  // fcvtl .2d, .2s
+                    v->imm = 0x0E617800 | nv_raw;  // fcvtl .2d, .2s
                     break;
                 }
                 if (n.imm) {
@@ -731,9 +811,18 @@ class Pass {
                 v = make(Op::VOp, vt_, {a, c}, n.anchor);
                 v->imm = 0xF4 | ymm();
                 break;
+            case Node::Alternate: {
+                Inst* sub = make(Op::FSub, vt_, {a, c}, n.anchor, n.blk);
+                Inst* sum = make(Op::FAdd, vt_, {a, c}, n.anchor, n.blk);
+                v = make(Op::VOp, vt_, {n.imm ? sum : sub, n.imm ? sub : sum}, n.anchor, n.blk);
+                v->imm = lane_blend_high;
+                break;
+            }
             case Node::Perm:
-                v = make(Op::VOp, vt_, {a}, n.anchor);
-                if (lane_ == Ty::I64)
+                v = make(Op::VOp, vt_, {a}, n.anchor, pairs_ ? n.blk : nullptr);
+                if (pairs_)
+                    v->imm = 0x70 | vop_unary | vop_has_imm | i64{0x4E} << vop_imm_shift;
+                else if (lane_ == Ty::I64)
                     v->imm = 0x00 | 2 << vop_map_shift | vop_w | vop_vex | vop_unary | vop_has_imm | n.imm << vop_imm_shift
                         | vop_l256 | vop_d256 | vop_x256;
                 else
@@ -950,16 +1039,18 @@ class Pass {
         if (seed_.size() < n) seed_.resize(n, 0), gone_.resize(n, 0), splat_.resize(n, nullptr);
         if (g) seed_[(*g)[0]->id] = seed_[(*g)[1]->id] = 1;
         use_ = b_, end_ = nullptr;
-        int r = build(l, 0), gain = g ? 2 : 0, cost = 0;
+        int r = build(l, 0), gain = g && !target_has_neon ? 2 : 0, cost = 0;
         Vec<Ext> ex;
         bool ok = r >= 0 && nodes_[r].kind != Node::Splat && nodes_[r].kind != Node::Gather
             && nodes_[r].kind != Node::Const;
         for (const Node& n : nodes_) {
             if (n.kind == Node::Gather) ok &= member(n.lane[0]) == 0 && member(n.lane[1]) == 0;
             bool out = (n.blk ? n.blk : b_)->loop_depth < b_->loop_depth;
-            gain += n.kind == Node::Bin ? (n.lane[0]->op == Op::FDiv ? 6 : 2) : n.kind == Node::Load || n.kind == Node::Phi ? 2 : 0;
+            gain += n.kind == Node::Bin ? (n.lane[0]->op == Op::FDiv ? 6 : 2)
+                : n.kind == Node::Load || n.kind == Node::Phi ? (target_has_neon && n.kind == Node::Load ? 0 : 2) : 0;
+            gain -= n.kind == Node::Perm || n.kind == Node::Alternate;
             if (n.kind == Node::Splat && n.lane[0]->op == Op::FConst && n.lane[0]->fimm == 0 && target_has_neon_ops) continue;
-            gain -= out ? 0 : n.kind == Node::Gather ? 3 : n.kind == Node::Splat && !splat_[n.lane[0]->id] ? 2 : 0;
+            gain -= out ? 0 : n.kind == Node::Gather ? 3 : n.kind == Node::Splat && !splat_[n.lane[0]->id] ? (target_has_neon ? 1 : 2) : 0;
         }
         ok = ok && plan_extracts(ex, &cost) && gain > cost;
         if (ok) {
@@ -970,7 +1061,7 @@ class Pass {
                 Inst* last = at((*g)[0]) < at((*g)[1]) ? (*g)[1] : (*g)[0];
                 if ((*g)[0]->mem == Ty::F32) {
                     v = make(Op::VOp, Ty::F64, {v}, last);
-                    v->imm = 0x0E616800;  // fcvtn .2s, .2d
+                    v->imm = 0x0E616800 | nv_raw;  // fcvtn .2s, .2d
                     make(Op::Store, Ty::None, {(*g)[0]->ops[0], v}, last)->mem = Ty::F64;
                 } else {
                     make(Op::Store, Ty::None, {(*g)[0]->ops[0], v}, last)->mem = vt_;
@@ -1080,6 +1171,7 @@ class Pass {
                     pairs.push_back(k), used[k] = used[k + 1] = 1;
             for (usize k = 0; k + 1 < pairs.size(); k += 2) {
                 usize p = pairs[k], q = pairs[k + 1];
+                if (at(ss[q].st) < at(ss[p].st)) swap(p, q);
                 groups.push_back({ss[p].st, ss[p + 1].st, ss[q].st, ss[q + 1].st});
             }
         }
@@ -1138,7 +1230,7 @@ class Pass {
                 case Node::Const:
                 case Node::Splat:
                 case Node::Perm: vector += 1; break;
-                case Node::Gather: vector += vt_ == Ty::V256 ? 8 : 7; break;
+                case Node::Gather: vector += target_has_neon ? 12 : vt_ == Ty::V256 ? 8 : 7; break;
                 default: break;
             }
             ops |= n.kind != Node::Load && n.kind != Node::Gather;
@@ -1217,7 +1309,7 @@ bool slp_vectorize_f32x4(const Module& m, Function& f) {
 }
 
 bool slp_vectorize_int(const Module& m, Function& f) {
-    if (!(isa_of(m.isa, f) & Avx2) || !SlpQ::Pass::int_seeds(f)) return false;
+    if (!(target_has_neon || (isa_of(m.isa, f) & Avx2)) || !SlpQ::Pass::int_seeds(f)) return false;
     compute_dominators(f);
     compute_loop_depth(f);
     return SlpQ::Pass(m, f, false).run();

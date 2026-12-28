@@ -8,6 +8,7 @@
 #include "ir/alias.h"
 #include "ir/cfg.h"
 #include "ir/util.h"
+#include "ir/neon_vops.h"
 #include "ir/x86_vops.h"
 
 namespace Ftl::IR {
@@ -136,7 +137,7 @@ bool fold_vector_constants(const Module& m, Function& f) {
                 u64 v = w == 8 ? std::bit_cast<u64>(c) : std::bit_cast<u32>(f32_value(c));
                 for (u32 k = 0; k < size; ++k) out[k] = i->imm && k >= w ? u8{0} : u8(v >> (8 * (k % w)));
                 ok = true;
-            } else if (target_has_x86_vector_ops && i->op == Op::VOp && !i->ops.empty()) {
+            } else if (target_has_vec128_int && i->op == Op::VOp && !(i->imm & nv_raw) && !i->ops.empty()) {
                 in.clear();
                 ok = true;
                 for (Inst* o : i->ops) {
@@ -156,7 +157,7 @@ bool fold_vector_constants(const Module& m, Function& f) {
             bytes.insert(bytes.end(), out, out + size);
             found.push_back(i);
         }
-    bool shifts = target_has_x86_vector_ops && shift_count_immediates(f, [&](const Inst* c, u64& count) {
+    bool shifts = target_has_vec128_int && shift_count_immediates(f, [&](const Inst* c, u64& count) {
         if (usize(c->id) >= n || known[c->id] < 0) return false;
         std::memcpy(&count, bytes.data() + known[c->id], 8);
         return true;
@@ -309,7 +310,7 @@ static bool may_fold_to_address(const Inst* a) {
         a = a->ops[0];
     return a->op == Op::GlobalAddr || a->op == Op::StrAddr;
 }
-static bool fold_candidate(const Inst* i) {
+bool fold_candidate(const Inst* i) {
     const Inst* a = i->ops[0];
     bool vec, flt;
     return (may_fold_to_address(a)
@@ -426,7 +427,10 @@ GlobalUses scan_global_uses(const Function& f, usize n) {
         for (Inst* i : b->insts)
             if (i->op == Op::GlobalAddr) names_global = true;
             else if (i->op == Op::Load && fold_candidate(i)) u.loads.push_back({b, i});
-    if (!names_global) return u;
+    if (names_global) finish_global_uses(f, n, u);
+    return u;
+}
+void finish_global_uses(const Function& f, usize n, GlobalUses& u) {
     InstMap<i32> indexed(f, -1);
     bool any_indexed = false;
     for (Inst* i : insts_of(f)) {
@@ -448,7 +452,7 @@ GlobalUses scan_global_uses(const Function& f, usize n) {
             if (!read) u.escaped.push_back(u32(g->imm));
         }
     }
-    if (!any_indexed) return u;
+    if (!any_indexed) return;
     auto field = [&](const Inst* i) {
         return i->op == Op::Add && i->ops[1]->is_const() && indexed.has(i)
             && indexed.has(i->ops[0]) && indexed[i->ops[0]] >= 0;
@@ -467,8 +471,11 @@ GlobalUses scan_global_uses(const Function& f, usize n) {
                 u.escaped.push_back(u32(indexed[o]));
         }
     }
-    return u;
 }
+
+#if defined(FTL_ARCH_A64)
+#include "arch/a64/string_lengths.h"
+#endif
 
 void fold_unwritten_globals(Module& m) {
     usize n = m.globals.size();
@@ -508,6 +515,9 @@ void fold_unwritten_globals(Module& m) {
         }
         f.global_uses = {};
     });
+#if defined(FTL_ARCH_A64)
+    tabulate_string_lengths(m);
+#endif
     resolve_local_constants(m);
 }
 
@@ -1271,11 +1281,29 @@ bool fold_counting_loops(Function& f) {
             b->erase_inst(x);
             pre->insert_before_terminator(x);
         };
+        Inst* gate = pre->terminator();
+        bool entered = false;
+        if (cmp->op != Op::Ne && gate->op == Op::CondBr && pre->succs[0] == b && pre->succs[1] != b) {
+            Inst* test = gate->ops[0];
+            entered = (test->op == cmp->op && same_value(test->ops[0], c.start) && same_value(test->ops[1], n))
+                      || (test->op == mirrored_compare(cmp->op) && same_value(test->ops[0], n)
+                          && same_value(test->ops[1], c.start));
+        }
+        auto index_step = [&](const Inst* x) -> const Inst* {
+            if (entered && iv->ty == Ty::I32 && x->ty == Ty::I64 && x->op == (cmp->op == Op::Slt ? Op::SExt : Op::ZExt))
+                x = x->ops[0];
+            if (x == iv || x == c.next) return x;
+            if (x->op == Op::Add && x->ty == iv->ty && x->ops[0] == iv && x->ops[1]->is_const(step)) return c.next;
+            return nullptr;
+        };
         auto step_of = [&](const Inst* u, const Inst* p, Rec& r) {
-            if ((u->op != Op::Add && u->op != Op::Sub) || u->block != b || u->ty != p->ty || u->ops[0] != p
-                || !invariant(u->ops[1]))
+            if ((u->op != Op::Add && u->op != Op::Sub) || u->block != b || u->ty != p->ty || u->ops[0] != p)
                 return false;
-            r.op = u->op, r.c = u->ops[1];
+            Inst* delta = u->ops[1];
+            if (index_step(delta)) {
+                if (r.cond || delta->ty != p->ty) return false;
+            } else if (!invariant(delta)) return false;
+            r.op = u->op, r.c = delta;
             return true;
         };
         auto recurrence = [&](Inst* v, Rec& r) {
@@ -1334,14 +1362,14 @@ bool fold_counting_loops(Function& f) {
         for (usize q = 0; q < used.size() && ok; ++q) ok = recurrence(used[q], recs[q]);
         if (!ok) continue;
         for (const Rec& r : recs) {
-            hoist(r.c);
+            if (!index_step(r.c)) hoist(r.c);
             if (r.cond) hoist(r.cond);
         }
         hoist(n);
         IRBuilder ib = IRBuilder(f).before_terminator(pre);
         Inst* s = iv->ops[1 - back];
         Inst* k;
-        if (cmp->op == Op::Ne) {
+        if (cmp->op == Op::Ne || entered) {
             k = step == 1 ? ib.make(Op::Sub, iv->ty, {n, s}) : ib.make(Op::Sub, iv->ty, {s, n});
         } else {
             Inst* first = ib.cmp(cmp->op, ib.make(Op::Add, iv->ty, {s, ib.constant(iv->ty, 1)}), n);
@@ -1353,13 +1381,31 @@ bool fold_counting_loops(Function& f) {
             const Rec& r = recs[q];
             Ty t = r.p->ty;
             Inst* kx = k;
-            if (ty_size(t) > ty_size(k->ty))
-                kx = ib.make(Op::Add, t, {ib.make(Op::ZExt, t, {ib.make(Op::Sub, k->ty, {k, ib.constant(k->ty, 1)})}),
-                                          ib.constant(t, 1)});
-            else if (ty_size(t) < ty_size(k->ty)) kx = ib.make(Op::Trunc, t, {k});
+            if (ty_size(t) > ty_size(k->ty)) {
+                if (entered) kx = ib.make(Op::ZExt, t, {k});
+                else {
+                    Inst* prev = ib.make(Op::Sub, k->ty, {k, ib.constant(k->ty, 1)});
+                    kx = ib.make(Op::Add, t, {ib.make(Op::ZExt, t, {prev}), ib.constant(t, 1)});
+                }
+            } else if (ty_size(t) < ty_size(k->ty)) kx = ib.make(Op::Trunc, t, {k});
             Inst* c = r.c;
             if (r.cond) c = r.on_true ? ib.select(r.cond, c, ib.constant(t, 0)) : ib.select(r.cond, ib.constant(t, 0), c);
-            Inst* last = ib.make(r.op, t, {r.p->ops[1 - back], ib.make(Op::Mul, t, {kx, c})});
+            Inst* total;
+            if (const Inst* index = index_step(c)) {
+                Inst* one = ib.constant(t, 1);
+                Inst* m = ib.make(Op::Sub, t, {kx, one});
+                Inst* half = entered ? ib.make(Op::Shr, t, {kx, one})
+                                     : ib.make(Op::Add, t, {ib.make(Op::Shr, t, {m, one}), ib.make(Op::And, t, {m, one})});
+                Inst* tri = ib.make(Op::Mul, t, {half, ib.make(Op::Or, t, {m, one})});
+                Op dir = step == 1 ? Op::Add : Op::Sub;
+                Inst* start = t == iv->ty ? s : ib.make(c->op, t, {s});
+                Inst* first = index == iv ? start : ib.make(dir, t, {start, one});
+                total = ib.make(dir, t, {ib.make(Op::Mul, t, {kx, first}), tri});
+                if (v == r.p) c = ib.make(dir, t, {first, m});
+            } else {
+                total = ib.make(Op::Mul, t, {kx, c});
+            }
+            Inst* last = ib.make(r.op, t, {r.p->ops[1 - back], total});
             exit_value.emplace_back(v, v != r.p ? last : ib.make(r.op == Op::Add ? Op::Sub : Op::Add, t, {last, c}));
         }
         for (Block* o : f.blocks) {
@@ -1379,6 +1425,13 @@ bool fold_counting_loops(Function& f) {
     return did;
 }
 
+static bool same_address(const Inst* a, const Inst* b, int depth) {
+    if (a == b) return true;
+    return depth && a->op == b->op && (a->op == Op::Add || a->op == Op::Shl) && a->ty == b->ty && same_address(a->ops[0], b->ops[0], depth - 1)
+        && (a->ops[1]->is_const() && b->ops[1]->is_const() ? a->ops[1]->imm == b->ops[1]->imm
+                                                          : same_address(a->ops[1], b->ops[1], depth - 1));
+}
+
 bool count_up_loops(Function& f) {
     auto above_min = [](const Inst* x) {
         return (x->is_const() && x->imm != std::numeric_limits<i64>::min()) || x->op == Op::SExt;
@@ -1396,12 +1449,17 @@ bool count_up_loops(Function& f) {
             if (a->op != Op::Add || a->block != b) return a;
             return a->ops[1]->is_const() || a->ops[1]->block == b ? self(a->ops[0]) : self(a->ops[1]);
         };
-        bool shift = false;
+        bool shift = false, below = target_has_neon;
         for (Inst* x : b->insts)
             if (x->op == Op::Store)
                 for (Inst* l : b->insts)
-                    shift |= l->op == Op::Load && root(x->ops[0]) == root(l->ops[0]) && x->ops[0] != l->ops[0];
-        if (shift) continue;
+                    if (l->op == Op::Load && root(x->ops[0]) == root(l->ops[0]) && x->ops[0] != l->ops[0]) {
+                        shift = true;
+                        auto [xb, xo] = base_offset(x->ops[0], false);
+                        auto [lb, lo] = base_offset(l->ops[0], false);
+                        below &= same_address(xb, lb, 3) && lo < xo && x->mem == l->mem && b->index_of(l) < b->index_of(x);
+                    }
+        if (shift && !below) continue;
         auto users = [&](const Inst* v, Vec<Inst*>& out) {
             out.clear();
             for (Inst* x : insts_of(f))
@@ -1444,6 +1502,12 @@ bool count_up_loops(Function& f) {
         for (Inst* x : insts_of(f))
             if (x != iv && x != i) replace_operand(x, iv, i);
         Inst* jsh[4] = {j, nullptr, nullptr, nullptr};
+        struct Start {
+            const Inst* base;
+            i64 c, d;
+            Inst* at;
+        };
+        Vec<Start> starts;
         for (usize q = pos + 1; q < b->insts.size(); ++q) {
             Inst* a = b->insts[q];
             if (a->op != Op::Add || a->ty != Ty::I64) continue;
@@ -1455,12 +1519,31 @@ bool count_up_loops(Function& f) {
                 if (x->op == Op::Add && x->ops[0] == i && x->ops[1]->is_const()) d = x->ops[1]->imm, x = i;
                 if (x != i || c < 0 || c > 3 || (!base->is_const() && base->block == b)) continue;
                 if (!jsh[c]) jsh[c] = IRBuilder(f).at_index(b, pos + 1).make(Op::Shl, Ty::I64, {j, ib.constant(Ty::I64, c)});
+                Inst* start = nullptr;
+                for (const Start& k : starts)
+                    if (shift && k.base == base && k.c == c && k.d == d) start = k.at;
+                if (start) {
+                    a->set_op(Op::Sub);
+                    set_operands(a, {start, jsh[c]});
+                    break;
+                }
                 Inst* sc = d ? ib.make(Op::Add, Ty::I64, {s, ib.constant(Ty::I64, d)}) : s;
                 if (c) sc = ib.make(Op::Shl, Ty::I64, {sc, ib.constant(Ty::I64, c)});
                 a->set_op(Op::Sub);
-                set_operands(a, {ib.make(Op::Add, Ty::I64, {base, sc}), jsh[c]});
+                start = ib.make(Op::Add, Ty::I64, {base, sc});
+                starts.push_back({base, c, d, start});
+                set_operands(a, {start, jsh[c]});
                 break;
             }
+        }
+        for (usize q = pos + 1; shift && q < b->insts.size(); ++q) {
+            Inst *a = b->insts[q], *p = a->ops.empty() ? nullptr : a->ops[0];
+            if (a->op != Op::Add || a->ty != Ty::I64 || !a->ops[1]->is_const() || p->op != Op::Sub || p->block != b
+                || p->ops[0]->block == b)
+                continue;
+            Inst* moved = ib.make(Op::Add, Ty::I64, {p->ops[0], a->ops[1]});
+            a->set_op(Op::Sub);
+            set_operands(a, {moved, p->ops[1]});
         }
         Inst* jn = IRBuilder(f).before_terminator(b).make(Op::Add, Ty::I64, {j, IRBuilder(f).entry_const(Ty::I64, 1)});
         jn->nsw = true;
@@ -1555,97 +1638,98 @@ bool image_before(Addressed& ad, const Inst* x, const Inst* at, const Inst* cons
 }
 }
 
-static void propagate_constant_copies(Module& m, const Vec<Vec<Inst*>>& calls) {
-    struct Site {
-        Inst* call;
-        usize caller, at;
-    };
-    UnorderedMap<Function*, Vec<Site>> sites;
-    for (usize k = 0; k < calls.size(); ++k) {
-        const Block* b = nullptr;
-        usize at = 0;
-        for (Inst* c : calls[k]) {
-            if (c->block != b) b = c->block, at = 0;
-            while (b->insts[at] != c) ++at;
-            sites[c->callee].push_back({c, k, at});
-        }
-    }
-    Vec<Unique<Addressed>> callers(m.funcs.size());
-    for (Function* g : m.funcs) {
-        auto st = sites.find(g);
-        if (g->blocks.empty() || g->is_runtime || st == sites.end()) continue;
-        u64 cand = 0;
-        for (usize k = 0; k < g->params.size() && k < 64; ++k)
-            if (g->params[k] == ptr_ty && std::ranges::all_of(st->second, [&](const Site& cs) {
-                    const Inst* a = k < cs.call->ops.size() ? cs.call->ops[k] : nullptr;
-                    if (!a || a->op != Op::Alloca || a->imm <= 0 || a->imm > 64
-                        || std::count(cs.call->ops.begin(), cs.call->ops.end(), a) != 1)
-                        return false;
-                    const Vec<Inst*>& in = cs.call->block->insts;
-                    for (usize q = cs.at; q-- > 0 && cs.at - q <= 16;)
-                        if (const Inst* w = in[q]; (w->op == Op::Store || w->op == Op::MemCopy)
-                            && (w->ops[0] == a || (w->ops[0]->op == Op::Add && w->ops[0]->ops[0] == a)))
-                            return true;
+namespace {
+struct CallSite {
+    Inst* call;
+    u32 callee, caller, at;
+};
+struct KnownParam {
+    u8 s = 0;
+    i64 v = 0;
+};
+struct CopyLoads {
+    usize param;
+    Vec<Pair<Inst*, i64>> loads;
+};
+Vec<CopyLoads> loads_of_copies(const Function& g, std::span<const CallSite> sites) {
+    Vec<CopyLoads> found;
+    if (g.is_runtime) return found;
+    u64 cand = 0;
+    for (usize k = 0; k < g.params.size() && k < 64; ++k)
+        if (g.params[k] == ptr_ty && std::ranges::all_of(sites, [&](const CallSite& cs) {
+                const Inst* a = k < cs.call->ops.size() ? cs.call->ops[k] : nullptr;
+                if (!a || a->op != Op::Alloca || a->imm <= 0 || a->imm > 64
+                    || std::count(cs.call->ops.begin(), cs.call->ops.end(), a) != 1)
                     return false;
-                }))
-                cand |= u64{1} << k;
-        if (!cand) continue;
-        Addressed arg(*g, [&](const Inst* i) { return i->op == Op::Arg && i->imm >= 0 && i->imm < 64 && (cand >> i->imm & 1); });
-        u64 bad = 0;
-        Unique<Addressed> locals;
-        UnorderedMap<const Inst*, Vec<const Inst*>> copies;
-        auto read_only_copy = [&](const Inst* u, i64 off) {
-            const Inst* d = u->ops[0];
-            if (u->op != Op::MemCopy || off != 0 || !arg.of(u->ops[1]) || arg.offset[u->ops[1]->id] != 0 || arg.of(d)
-                || d->op != Op::Alloca || d->imm != u->imm || d->imm <= 0 || d->imm > 64)
+                const Vec<Inst*>& in = cs.call->block->insts;
+                for (usize q = cs.at; q-- > 0 && cs.at - q <= 16;)
+                    if (const Inst* w = in[q]; (w->op == Op::Store || w->op == Op::MemCopy)
+                        && (w->ops[0] == a || (w->ops[0]->op == Op::Add && w->ops[0]->ops[0] == a)))
+                        return true;
                 return false;
-            if (!locals) locals = std::make_unique<Addressed>(*g, [](const Inst* i) { return i->op == Op::Alloca; });
-            auto lu = locals->uses.find(d);
-            if (lu == locals->uses.end()) return false;
-            for (auto [v, voff] : lu->second)
-                if (v != u && !(v->op == Op::Load && (v->ty == Ty::I32 || v->ty == Ty::I64) && access_bytes(v->mem)
-                                && voff >= 0 && voff + i64(access_bytes(v->mem)) <= d->imm))
-                    return false;
-            return true;
-        };
-        for (auto& [r, us] : arg.uses)
-            for (auto [u, off] : us) {
-                if (read_only_copy(u, off)) {
-                    copies[r].push_back(u->ops[0]);
-                    continue;
-                }
-                if (!(u->op == Op::Load && (u->ty == Ty::I32 || u->ty == Ty::I64) && access_bytes(u->mem)
-                      && off + i64(access_bytes(u->mem)) <= 64))
-                    bad |= u64{1} << r->imm;
-            }
-        IRBuilder ib(*g);
+            }))
+            cand |= u64{1} << k;
+    if (!cand) return found;
+    Addressed arg(g, [&](const Inst* i) { return i->op == Op::Arg && i->imm >= 0 && i->imm < 64 && (cand >> i->imm & 1); });
+    Unique<Addressed> locals;
+    auto read_only_copy = [&](const Inst* u, i64 off) {
+        const Inst* d = u->ops[0];
+        if (u->op != Op::MemCopy || off != 0 || !arg.of(u->ops[1]) || arg.offset[u->ops[1]->id] != 0 || arg.of(d)
+            || d->op != Op::Alloca || d->imm != u->imm || d->imm <= 0 || d->imm > 64)
+            return false;
+        if (!locals) locals = std::make_unique<Addressed>(g, [](const Inst* i) { return i->op == Op::Alloca; });
+        auto lu = locals->uses.find(d);
+        if (lu == locals->uses.end()) return false;
+        for (auto [v, voff] : lu->second)
+            if (v != u && !(v->op == Op::Load && (v->ty == Ty::I32 || v->ty == Ty::I64) && access_bytes(v->mem)
+                            && voff >= 0 && voff + i64(access_bytes(v->mem)) <= d->imm))
+                return false;
+        return true;
+    };
+    u64 bad = 0;
+    for (auto& [r, us] : arg.uses) {
+        CopyLoads c{usize(r->imm), {}};
+        Vec<const Inst*> copies;
+        for (auto [u, off] : us)
+            if (read_only_copy(u, off)) copies.push_back(u->ops[0]);
+            else if (u->op == Op::Load && (u->ty == Ty::I32 || u->ty == Ty::I64) && access_bytes(u->mem)
+                     && off + i64(access_bytes(u->mem)) <= 64)
+                c.loads.push_back({u, off});
+            else bad |= u64{1} << c.param;
+        for (const Inst* d : copies)
+            for (auto [v, voff] : locals->uses.find(d)->second)
+                if (v->op == Op::Load) c.loads.push_back({v, voff});
+        if (!c.loads.empty()) found.push_back(std::move(c));
+    }
+    erase_if(found, [&](const CopyLoads& c) { return (bad >> c.param & 1) != 0; });
+    std::ranges::sort(found, {}, &CopyLoads::param);
+    return found;
+}
+}
+
+static void propagate_constant_copies(Module& m, const Vec<u32>& start, const Vec<CallSite>& sites,
+                                      const Vec<Vec<CopyLoads>>& copies) {
+    auto is_alloca = [](const Inst* i) { return i->op == Op::Alloca; };
+    Vec<Unique<Addressed>> callers(m.funcs.size());
+    for (usize g = 0; g < copies.size(); ++g) {
+        if (copies[g].empty()) continue;
         UnorderedMap<const Inst*, Inst*> repl;
-        for (auto& [r, us] : arg.uses) {
-            usize k = usize(r->imm);
-            if (bad >> k & 1) continue;
+        IRBuilder ib(*m.funcs[g]);
+        for (const auto& [k, loads] : copies[g]) {
             ConstImage all;
             for (usize q = 0; q < 64; ++q) all.known[q] = 1;
             bool ok = true, first = true;
-            for (auto [c, ck, at] : st->second) {
-                Unique<Addressed>& ad = callers[ck];
-                if (!ad) ad = std::make_unique<Addressed>(*m.funcs[ck], [](const Inst* i) { return i->op == Op::Alloca; });
+            for (u32 s = start[g]; s < start[g + 1] && ok; ++s) {
+                const Inst* c = sites[s].call;
+                Unique<Addressed>& ad = callers[sites[s].caller];
+                if (!ad) ad = std::make_unique<Addressed>(*m.funcs[sites[s].caller], is_alloca);
                 ConstImage img;
-                if (!image_before(*ad, c->ops[k], c, c, img, 0)) {
-                    ok = false;
-                    break;
-                }
+                ok = image_before(*ad, c->ops[k], c, c, img, 0);
                 for (usize q = 0; q < 64; ++q)
                     all.known[q] = all.known[q] && img.known[q] && (first || all.v[q] == img.v[q]), all.v[q] = img.v[q];
                 first = false;
             }
             if (!ok) continue;
-            Vec<Pair<Inst*, i64>> loads;
-            for (auto [u, off] : us)
-                if (u->op == Op::Load) loads.push_back({u, off});
-            if (auto cp = copies.find(r); cp != copies.end())
-                for (const Inst* d : cp->second)
-                    for (auto [v, voff] : locals->uses.find(d)->second)
-                        if (v->op == Op::Load) loads.push_back({v, voff});
             for (auto [ld, off] : loads) {
                 usize w = access_bytes(ld->mem);
                 u64 v = 0;
@@ -1657,7 +1741,7 @@ static void propagate_constant_copies(Module& m, const Vec<Vec<Inst*>>& calls) {
             }
         }
         if (repl.empty()) continue;
-        for (Inst* i : insts_of(*g))
+        for (Inst* i : insts_of(*m.funcs[g]))
             map_operands(i, [&](Inst* o) {
                 auto r = repl.find(o);
                 return r != repl.end() ? r->second : o;
@@ -1672,48 +1756,65 @@ void propagate_constant_arguments(Module& m) {
         for (const auto& [f, fixes] : *m.asm_fixes)
             for (const AsmFix& x : fixes)
                 if (x.fn) from_asm.insert(x.fn);
-    Vec<Vec<Inst*>> calls(m.funcs.size());
+    usize n = m.funcs.size();
+    UnorderedMap<const Function*, u32> pos;
+    pos.reserve(n);
+    for (usize k = 0; k < n; ++k)
+        if (const Function* f = m.funcs[k]; !f->is_runtime && f != m.main && !f->params.empty() && !f->blocks.empty()
+            && !from_asm.contains(f))
+            pos.emplace(f, u32(k));
+    Vec<Vec<CallSite>> calls(n);
     for_each_function(m, m.funcs, [&](Function& f, usize k) {
-        for (Inst* i : insts_of(f))
-            if (i->op == Op::Call && i->callee && !i->callee->is_runtime && i->callee != m.main
-                && !i->callee->params.empty() && !from_asm.contains(i->callee))
-                calls[k].push_back(i);
-    });
-    struct Param {
-        u8 s = 0;
-        i64 v = 0;
-    };
-    UnorderedMap<Function*, Vec<Param>> seen;
-    for (usize k = 0; k < m.funcs.size(); ++k)
-        for (Inst* c : calls[k]) {
-            Function* g = c->callee;
-            Vec<Param>& ps = seen[g];
-            if (ps.empty()) ps.resize(g->params.size());
-            for (usize a = 0; a < ps.size(); ++a) {
-                Param& p = ps[a];
-                if (p.s == 2) continue;
-                const Inst* o = a < c->ops.size() ? c->ops[a] : nullptr;
-                if (o && o->op == Op::Arg && o->imm == i64(a) && m.funcs[k] == g) continue;
-                if (!o || !o->is_const() || (o->ty != Ty::I32 && o->ty != Ty::I64) || o->ty != g->params[a]
-                    || (p.s == 1 && p.v != o->imm)) {
-                    p.s = 2;
-                    continue;
-                }
-                p.s = 1, p.v = o->imm;
-            }
+        check_calls(f);
+        const Block* b = nullptr;
+        u32 at = 0;
+        for (Inst* i : f.calls) {
+            if (i->block != b) b = i->block, at = 0;
+            while (b->insts[at] != i) ++at;
+            if (i->callee && !i->callee->is_runtime)
+                if (auto g = pos.find(i->callee); g != pos.end()) calls[k].push_back({i, g->second, u32(k), at});
         }
-    propagate_constant_copies(m, calls);
-    Vec<Function*> targets;
-    for (Function* g : m.funcs)
-        if (auto it = seen.find(g); it != seen.end() && !g->blocks.empty())
-            for (const Param& p : it->second)
-                if (p.s == 1) {
-                    targets.push_back(g);
+    });
+    Vec<u32> start(n + 1, 0);
+    for (const Vec<CallSite>& cs : calls)
+        for (const CallSite& c : cs) ++start[c.callee + 1];
+    for (usize g = 0; g < n; ++g) start[g + 1] += start[g];
+    Vec<CallSite> sites(start[n]);
+    Vec<u32> fill(start.begin(), start.end() - 1);
+    for (const Vec<CallSite>& cs : calls)
+        for (const CallSite& c : cs) sites[fill[c.callee]++] = c;
+    Vec<Vec<KnownParam>> seen(n);
+    Vec<Vec<CopyLoads>> copies(n);
+    Vec<u32> called;
+    u64 work = 0;
+    for (usize g = 0; g < n; ++g)
+        if (u32 count = start[g + 1] - start[g]) called.push_back(u32(g)), work += count + m.funcs[g]->next_id;
+    parallel_for(called, work * work_ns, [&](u32 k) {
+        const Function& g = *m.funcs[k];
+        std::span<const CallSite> to(sites.data() + start[k], start[k + 1] - start[k]);
+        Vec<KnownParam> ps(g.params.size());
+        for (usize a = 0; a < ps.size(); ++a)
+            for (const CallSite& c : to) {
+                const Inst* o = a < c.call->ops.size() ? c.call->ops[a] : nullptr;
+                if (o && o->op == Op::Arg && o->imm == i64(a) && c.caller == k) continue;
+                if (!o || !o->is_const() || (o->ty != Ty::I32 && o->ty != Ty::I64) || o->ty != g.params[a]
+                    || (ps[a].s == 1 && ps[a].v != o->imm)) {
+                    ps[a].s = 2;
                     break;
                 }
+                ps[a] = {1, o->imm};
+            }
+        if (any_of(ps, [](const KnownParam& p) { return p.s == 1; })) seen[k] = std::move(ps);
+        copies[k] = loads_of_copies(g, to);
+    });
+    propagate_constant_copies(m, start, sites, copies);
+    Vec<Function*> targets;
+    Vec<Vec<KnownParam>> known;
+    for (usize k = 0; k < n; ++k)
+        if (!seen[k].empty()) targets.push_back(m.funcs[k]), known.push_back(std::move(seen[k]));
     if (targets.empty()) return;
-    for_each_function(m, targets, [&](Function& g) {
-        const Vec<Param>& ps = seen.find(&g)->second;
+    for_each_function(m, targets, [&](Function& g, usize k) {
+        const Vec<KnownParam>& ps = known[k];
         Vec<Inst*> made(ps.size(), nullptr);
         IRBuilder ib(g);
         for (usize a = 0; a < ps.size(); ++a)

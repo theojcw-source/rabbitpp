@@ -24,14 +24,16 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
     if (allocas.empty()) return false;
     compute_rpo(f);
     usize n = usize(f.next_id);
-    Vec<i32> slot_of(n, -1);
+    Scratch<Vec<i32>> slot_of;
+    slot_of.assign(n, -1);
     struct Slot {
         Ty mem = Ty::None, val = Ty::None;
         u8 ok = 1, punned = 0, wide8 = 0;
         i8 load_signed = -1;
-        i32 promo = -1;
+        i32 promo = -1, last_store = -1;
     };
-    Vec<Slot> sl(allocas.size());
+    Scratch<Vec<Slot>> sl;
+    sl.assign(allocas.size(), {});
     auto pun_int = [](Ty mem) { return mem == Ty::F32 ? Ty::I32 : mem == Ty::F64 ? Ty::I64 : mem; };
     auto punnable = [](Ty mem, Ty ty) {
         return ((mem == Ty::I32 || mem == Ty::I64) && ty == mem)
@@ -40,7 +42,6 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
     for (usize k = 0; k < allocas.size(); ++k) slot_of[allocas[k]->id] = i32(k);
     BlockMap<u8> accessed(f);
     Scratch<Vec<Pair<i32, Block*>>> stores;
-    Vec<i32> last_store(allocas.size(), -1);
     for (Inst* i : insts_of(f)) {
         Inst* const* iops = i->ops.data();
         for (usize k = 0, nk = i->ops.size(); k < nk; ++k) {
@@ -50,8 +51,8 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
             bool fine = false;
             if ((i->op == Op::Load || i->op == Op::Store) && k == 0) {
                 accessed[i->block] = 1;
-                if (i->op == Op::Store && last_store[s] != i->block->id) {
-                    last_store[s] = i->block->id;
+                if (i->op == Op::Store && sl[s].last_store != i->block->id) {
+                    sl[s].last_store = i->block->id;
                     stores.push_back({s, i->block});
                 }
                 lifetime_seen |= i->lifetime;
@@ -118,9 +119,9 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
     std::fill(df_last.begin(), df_last.end(), 0);
     frontier_walk([&](Block* r, Block* b) { df[--df_at[r->id]] = b; });
     Vec<Vec<Inst*>> phi_at(nb);
-    Vec<Block*> phi_blocks;
-    Vec<u32> def_at(usize(np) + 1, 0);
-    Scratch<Vec<Block*>> def_blocks, work;
+    Scratch<Vec<u32>> def_at;
+    def_at.assign(usize(np) + 1, 0);
+    Scratch<Vec<Block*>> def_blocks, work, phi_blocks;
     {
         for (auto [s, b] : stores)
             if (sl[s].promo >= 0) ++def_at[usize(sl[s].promo)];
@@ -131,27 +132,30 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
             if (sl[s].promo >= 0) def_blocks[--def_at[usize(sl[s].promo)]] = b;
         }
     }
-    Vec<i32> has_phi(nb, -1);
-    Vec<i32> in_work(nb, -1);
+    struct Placed {
+        i32 phi = -1, work = -1;
+    };
+    Scratch<Vec<Placed>> placed;
+    placed.assign(nb, {});
     for (usize k = 0; k < allocas.size(); ++k) {
         i32 p = sl[k].promo;
         if (p < 0) continue;
         work.assign(def_blocks.begin() + def_at[p], def_blocks.begin() + def_at[p + 1]);
-        for (Block* b : work) in_work[b->id] = p;
+        for (Block* b : work) placed[b->id].work = p;
         while (!work.empty()) {
             Block* b = take_back(work);
             for (u32 e = df_at[b->id]; e < df_at[b->id + 1]; ++e) {
                 Block* d = df[e];
-                if (has_phi[d->id] == p) continue;
-                has_phi[d->id] = p;
+                if (placed[d->id].phi == p) continue;
+                placed[d->id].phi = p;
                 Inst* phi = f.new_inst(Op::Phi, sl[k].val);
                 phi->imm = p;
                 phi->block = d;
                 phi->ops.assign(d->preds.size(), nullptr);
                 if (phi_at[d->id].empty()) phi_blocks.push_back(d);
                 phi_at[d->id].push_back(phi);
-                if (in_work[d->id] != p) {
-                    in_work[d->id] = p;
+                if (placed[d->id].work != p) {
+                    placed[d->id].work = p;
                     work.push_back(d);
                 }
             }
@@ -162,7 +166,8 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
         b->edit_insts([&](Vec<Inst*>& v) { v.insert(v.begin(), phis.begin(), phis.end()); });
     }
     Replacer rep(f);
-    Vec<Inst*> undef(usize(np), nullptr);
+    Scratch<Vec<Inst*>> undef, cur;
+    undef.assign(usize(np), nullptr);
     auto promo_of = [&](const Inst* a) { return slot_of[a->id] < 0 ? -1 : sl[slot_of[a->id]].promo; };
     Block* entry = f.blocks[0];
     {
@@ -174,8 +179,8 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
             }
         entry->edit_insts([&](Vec<Inst*>& v) { v.insert(v.begin(), undef.begin(), undef.end()); });
     }
-    Vec<Inst*> cur = undef;
-    Vec<Pair<Inst*, Inst*>> inserts;
+    cur.assign(undef.begin(), undef.end());
+    Scratch<Vec<Pair<Inst*, Inst*>>> inserts;
     auto convert = [&](Inst* at, Op op, Ty ty, Inst* x, Inst* y = nullptr) {
         Inst* c = f.new_inst(op, ty);
         if (x) c->ops = {x};
@@ -189,7 +194,7 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
         usize child;
         usize pushed;
     };
-    Vec<Frame> st;
+    Scratch<Vec<Frame>> st;
     st.reserve(f.blocks.size());
     Scratch<Vec<Pair<i32, Inst*>>> pushed;
     auto define = [&](i32 p, Inst* v) {
@@ -284,8 +289,7 @@ static bool promote_allocas_impl(Function& f, bool& lifetime_seen, const Vec<Ins
     enter(entry);
     while (!st.empty()) {
         Frame& fr = st.back();
-        if (fr.child < fr.b->dom_children.size()) {
-            Block* c = fr.b->dom_children[fr.child++];
+        if (Block* c = fr.b->next_dom_child(fr.child)) {
             enter(c);
             continue;
         }

@@ -349,7 +349,7 @@ template <class T, class It> void __ftl_vec_extend(vector<T>& v, It f, It l, uns
     else if constexpr (is_pointer_v<It>) for (unsigned long i = 0; i < k; i++) d[i] = static_cast<T>(f[i]);
     else for (unsigned long i = 0; i < k; i++, (void)++f) d[i] = static_cast<T>(*f);
     r->n += (long)k;
-  } else if constexpr (is_rvalue_reference_v<decltype(*f)>) {
+  } else if constexpr (is_rvalue_reference_v<decltype(*f)> && is_move_constructible_v<T>) {
     for (; f != l; ++f) v.emplace_back(*f);
   } else {
     for (; f != l; ++f, (void)++d) {
@@ -362,6 +362,14 @@ template <class V, class It, bool R20 = false> requires requires(It i) { *i; ++i
   if constexpr (is_same_v<V, string> && is_pointer_v<It> && sizeof(remove_cvref_t<decltype(*f)>) == 1
                 && !is_same_v<remove_cvref_t<decltype(*f)>, bool>) {
     v.assign((const char*)f, (unsigned long)(l - f));
+    return;
+  }
+  if constexpr (is_same_v<V, string> && __ftl_seg_v<It> && is_same_v<remove_cvref_t<decltype(*f)>, char>) {
+    const auto count = static_cast<unsigned long>(l - f);
+    v.resize_and_overwrite(count, [&](char* target, unsigned long) {
+      std::copy(f, l, target);
+      return count;
+    });
     return;
   }
   v.clear();
@@ -379,7 +387,8 @@ template <class V, class It, bool R20 = false> requires requires(It i) { *i; ++i
     if constexpr (requires { l - f; }) n = (unsigned long)(l - f);
     else for (It i = f; i != l; ++i) ++n;
     if (!n) return;
-    v.reserve(n);
+    if constexpr (is_move_constructible_v<typename V::value_type>) v.reserve(n);
+    else v.__fresh(n);
     if constexpr (is_class_v<typename V::value_type>) try {
         __ftl_vec_extend(v, f, l, n);
       } catch (...) {
@@ -387,23 +396,22 @@ template <class V, class It, bool R20 = false> requires requires(It i) { *i; ++i
         throw;
       }
     else __ftl_vec_extend(v, f, l, n);
-    return;
-  }
-
-  if constexpr (is_pointer_v<It>) {
-    if (l - f > 0) v.reserve((unsigned long)(l - f));
-  } else if constexpr (R20 ? __ftl_fwd20<It>() : __ftl_fwd17<It>()) {
-    unsigned long n = 0;
-    for (It i = f; i != l; ++i) ++n;
-    if (n) v.reserve(n);
-  }
-  if constexpr (is_class_v<typename V::value_type>) try {
-      for (; f != l; ++f) v.emplace_back(*f);
-    } catch (...) {
-      v.clear();
-      throw;
+  } else {
+    if constexpr (is_pointer_v<It>) {
+      if (l - f > 0) v.reserve((unsigned long)(l - f));
+    } else if constexpr (R20 ? __ftl_fwd20<It>() : __ftl_fwd17<It>()) {
+      unsigned long n = 0;
+      for (It i = f; i != l; ++i) ++n;
+      if (n) v.reserve(n);
     }
-  else for (; f != l; ++f) v.push_back(*f);
+    if constexpr (is_class_v<typename V::value_type>) try {
+        for (; f != l; ++f) v.emplace_back(*f);
+      } catch (...) {
+        v.clear();
+        throw;
+      }
+    else for (; f != l; ++f) v.push_back(*f);
+  }
 }
 template <class V, class R> void __ftl_range_assign(V& v, from_range_t, R&& r) {
   if constexpr (is_same_v<decltype(__ftl_rb(r)), decltype(__ftl_re(r))>) __ftl_range_assign<V, decltype(__ftl_rb(r)), true>(v, __ftl_rb(r), __ftl_re(r));
@@ -567,7 +575,7 @@ struct array {
   void swap(array& o) noexcept(N == 0 || is_nothrow_swappable_v<T>) {
     for (unsigned long i = 0; i < N; i++) __ftl_adl_swap(__a[i], o.__a[i]);
   }
-  friend void swap(array& x, array& y) noexcept(N == 0 || is_nothrow_swappable_v<T>) requires(N > 0 && is_swappable_v<T> && !__ftl_movable_v<T>) {
+  friend void swap(array& x, array& y) noexcept(N == 0 || is_nothrow_swappable_v<T>) requires(N > 0 && !__ftl_movable_v<T> && is_swappable_v<T>) {
     x.swap(y);
   }
   T* data() { return &__a[0]; }
@@ -793,7 +801,7 @@ template <class... Ts> struct tuple {
   }
   void swap(tuple& o) noexcept((is_nothrow_swappable_v<Ts> && ...)) requires((is_swappable_v<Ts> && ...)) { __swap(*this, o, make_index_sequence<sizeof...(Ts)>{}); }
   friend void swap(tuple& x, tuple& y) noexcept((is_nothrow_swappable_v<Ts> && ...))
-    requires((is_swappable_v<Ts> && ...) && !(__ftl_movable_v<Ts> && ...)) { x.swap(y); }
+    requires(!(__ftl_movable_v<Ts> && ...) && (is_swappable_v<Ts> && ...)) { x.swap(y); }
   void swap(const tuple& o) const noexcept((is_nothrow_swappable_v<const Ts> && ...))
     requires((is_swappable_v<const Ts> && ...)) { __swap(*this, o, make_index_sequence<sizeof...(Ts)>{}); }
   friend void swap(const tuple& x, const tuple& y) noexcept((is_nothrow_swappable_v<const Ts> && ...))

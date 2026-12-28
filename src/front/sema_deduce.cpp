@@ -8,7 +8,7 @@ constexpr i32 value_ptr_to = 1 << 20;
 static bool given_bit(u64 given, usize i) { return given >> min<usize>(i, 63) & 1; }
 static u64 given_prefix(usize n) { return n >= 64 ? ~0ull : (1ull << n) - 1; }
 static Type* value_arg_type(const TArg& a) {
-    return a.vty ? a.vty : a.fn ? Types::ptr(a.fn->ty) : a.obj ? Types::unqual(a.obj->ty) : nullptr;
+    return a.vty ? a.vty : a.fn() ? Types::ptr(a.fn()->ty) : a.obj() ? Types::unqual(a.obj()->ty) : nullptr;
 }
 
 struct PackAt {
@@ -23,8 +23,8 @@ struct Deduction {
     bool nondeduced = false;
     bool ordering = false;
     u64 given = 0;
-    const Vec<i32>* value_type_of = nullptr;
-    const Vec<bool>* value_packs = nullptr;
+    const ThinVec<i32>* value_type_of = nullptr;
+    const ThinVec<bool>* value_packs = nullptr;
     usize conflict = SIZE_MAX;
     Type *conflict_a = nullptr, *conflict_b = nullptr;
     struct Cur {
@@ -86,8 +86,10 @@ struct Deduction {
         return Types::array(elems_cv(t->base, cv), t->count);
     }
     static TArg elem_targ(const Type* t) {
-        TArg a{nullptr, t->count, t->nt_obj};
-        a.tt = t->tmpl, a.vph = t->vph, a.vty = t->base, a.fn = t->nt_fn, a.ref_param = t->nt_ref;
+        TArg a{nullptr, t->count, t->nt_obj()};
+        if (t->tmpl) a.set_tt(t->tmpl);
+        if (Func* f = t->nt_fn()) a.set_fn(f);
+        a.vph = t->vph, a.vty = t->base, a.ref_param = t->nt_ref;
         return a;
     }
     static Type* expansion(Type* t) {
@@ -108,8 +110,8 @@ struct Deduction {
         x = uq(const_cast<Type*>(x)), y = uq(const_cast<Type*>(y));
         if (x == y) return true;
         if (is_value(x) || is_value(y))
-            return is_value(x) && is_value(y) && x->count == y->count && x->vph == y->vph && x->nt_fn == y->nt_fn
-                && x->nt_obj == y->nt_obj;
+            return is_value(x) && is_value(y) && x->count == y->count && x->vph == y->vph && x->nt_fn() == y->nt_fn()
+                && x->nt_obj() == y->nt_obj();
         if (x->kind != y->kind || x->pcv != y->pcv || x->rref != y->rref || !x->mem_of != !y->mem_of || x->mref != y->mref)
             return false;
         if (x->mem_of && !same(x->mem_of, y->mem_of)) return false;
@@ -154,7 +156,7 @@ struct Deduction {
     bool bind_value(usize i, TArg v) {
         grow(i);
         v.ty = nullptr;
-        if (bound[i]) return !out[i].ty && !out[i].tt && ps.same_value_targ(out[i], v);
+        if (bound[i]) return !out[i].ty && !out[i].tt() && ps.same_value_targ(out[i], v);
         out[i] = v;
         bound[i] = true;
         return true;
@@ -164,9 +166,9 @@ struct Deduction {
         if (!pt->ttp_kinds_fit(to)) return false;
         usize i = usize(pt->ttp_index);
         grow(i);
-        if (bound[i]) return out[i].tt == to;
+        if (bound[i]) return out[i].tt() == to;
         out[i] = TArg{};
-        out[i].tt = to;
+        out[i].set_tt(to);
         bound[i] = true;
         return true;
     }
@@ -338,7 +340,7 @@ struct Deduction {
         }
     }
 
-    static Els elems_of(const Vec<Type*>& ts) {
+    static Els elems_of(ListRef<Type*> ts) {
         Els r;
         r.reserve(ts.size());
         for (Type* t : ts) r.push_back({t});
@@ -347,7 +349,7 @@ struct Deduction {
 
     bool template_args(Type* p, Type* a, usize n, TemplateDef** tt, Els& al, SmallVec<TArg, 4>& own) {
         *tt = nullptr;
-        auto view = [&](TemplateDef* t, const Vec<Type*>& as) {
+        auto view = [&](TemplateDef* t, ListRef<Type*> as) {
             *tt = t;
             for (usize j = 0; j < as.size() && j < n; ++j) al.push_back({as[j]});
             return true;
@@ -411,7 +413,7 @@ struct Deduction {
             if (is_arg_pack(b.ty)) {
                 Type* pd = q && !q->is_type && !q->is_template ? ps.nttp_declared_int(t, q) : nullptr;
                 for (Type* e : b.ty->params) {
-                    bool plain = e->ntv && !e->nt_obj && !e->nt_fn && !e->vph;
+                    bool plain = e->ntv && !e->nt_obj() && !e->nt_fn() && !e->vph;
                     al.push_back({e, nullptr, !plain ? nullptr : pd ? pd : autop ? (e->base ? e->base : int_type) : nullptr,
                                   autop && p->tmpl->ttp_index < 0});
                 }
@@ -419,14 +421,14 @@ struct Deduction {
                 al.push_back({b.ty});
             } else {
                 const TArg* v = &b;
-                bool plain = !b.tt && !b.vph && !b.obj && !b.fn;
+                bool plain = !b.tt() && !b.vph && !b.obj() && !b.fn();
                 if (autop && plain && !b.vty) {
                     own.push_back(b);
                     own.back().vty = int_type;
                     v = &own.back();
                 }
                 Type* decl = !plain ? nullptr : autop ? v->vty : q && !q->is_pack ? ps.nttp_declared_int(t, q) : nullptr;
-                al.push_back({ps.pack_elem(b), b.tt ? nullptr : v, decl, autop && p->tmpl->ttp_index < 0});
+                al.push_back({ps.pack_elem(b), b.tt() ? nullptr : v, decl, autop && p->tmpl->ttp_index < 0});
             }
         }
         return true;
@@ -451,12 +453,12 @@ struct Deduction {
 
     bool template_id(Type* p, Type* a) {
         if (usize i = usize(p->tmpl->ttp_index); p->tmpl->ttp_index >= 0 && i < out.size() && bound[i]
-            && out[i].tt && out[i].tt->is_alias && !ps.alias_of_template(out[i].tt)
+            && out[i].tt() && out[i].tt()->is_alias && !ps.alias_of_template(out[i].tt())
             && std::ranges::all_of(p->params, [](Type* q) { return q && q->kind != TypeKind::Void; })) {
             Vec<TArg> as;
             for (Type* q : p->params) as.push_back(TArg{q});
             bool sv = exchange(ps.in_pattern_, true);
-            Type* sub = ps.instantiate_alias(out[i].tt, std::move(as));
+            Type* sub = ps.instantiate_alias(out[i].tt(), std::move(as));
             ps.in_pattern_ = sv;
             return sub && sub != p && type(sub, a);
         }
@@ -493,7 +495,7 @@ struct Deduction {
         if (Type* pat = expansion(q)) packs_in(pat, idx);
         return !idx.empty() && std::ranges::all_of(idx, [&](const PackAt& k) { return in_cur(k.first); });
     }
-    bool list(const Vec<Type*>& pl0, const Els& al, bool fn = false) {
+    bool list(ListRef<Type*> pl0, const Els& al, bool fn = false) {
         SmallVec<Type*, 8> pl;
         for (Type* q : pl0)
             if (is_arg_pack(q))
@@ -514,7 +516,7 @@ struct Deduction {
             if (pat) packs_in(pat, idx);
             if (pat) {
                 if (i + 1 != pl.size()) return nondeduced = true;
-                Vec<Vec<Type*>> got(idx.size());
+                Vec<ThinVec<Type*>> got(idx.size());
                 for (; j < al.size(); ++j) {
                     Type* ae = expansion(al[j].t);
                     usize n0 = cur.size();
@@ -597,8 +599,8 @@ bool Parser::deduce_conv(TemplateDef* td, Type* to, Vec<TArg>& out, TBound& boun
 
 bool Parser::deduce_instance_args(TemplateDef* td, Type* fty, Vec<TArg>& out) {
     Deduction d(*this, td->params.size());
-    const Vec<Type*>& pp = td->pattern->params;
-    const Vec<Type*>& fp = fty->params;
+    const auto& pp = td->pattern->params;
+    const auto& fp = fty->params;
     for (usize i = 0; i < pp.size(); ++i) {
         Type *pt = pp[i], *at = fp[fp.size() - pp.size() + i];
         if (pt->kind == TypeKind::Ref && at->kind == TypeKind::Ref) pt = pointee(pt), at = pointee(at);
@@ -737,7 +739,7 @@ Type* Parser::ctad_inherited(TemplateDef* td, Vec<Expr*>& args, bool copy_init, 
         softly([&] {
             SavedState st = enter_template(td->ns);
             if (td->owner) enter_class_scope(td->owner), push_scope();
-            Vec<Pair<u32, TArg>> b;
+            ThinVec<PlainPair<u32, TArg>> b;
             for (usize j = 0; j < td->params.size(); ++j) {
                 Type* ph = tparam_type(j);
                 TArg a = td->params[j].is_type ? TArg{ph, 0} : TArg{nullptr, value_param(j)};
@@ -824,6 +826,15 @@ bool Parser::class_arg_mismatch(TemplateDef* td, const Vec<Expr*>& args) {
             if (!known) return true;
             auto other = [&](const BaseSpec& b) { return b.ty && !instance_in_hierarchy(b.ty, p->tmpl); };
             if (Deduction::has_literal(p) && std::ranges::all_of(at->sd->bases, other)) {
+                const auto& bs = at->sd->primary_args.empty() ? at->sd->bindings : at->sd->primary_args;
+                for (usize j = 0; j < bs.size() && j < p->params.size(); ++j) {
+                    const TArg& arg = bs[j].second;
+                    if (is_arg_pack(arg.ty) || Deduction::expansion(arg.ty)) break;
+                    const Type* q = p->params[j];
+                    if (!arg.ty && !arg.tt() && q && Deduction::is_value(q) && q->vph != 1 && q->vph != 2
+                        && q->count != arg.value)
+                        return true;
+                }
                 auto [it, fresh] = literal_mismatch_memo_.try_emplace({p, at}, false);
                 if (fresh || verify_memos()) {
                     bool m = literal_mismatch(*this, p, at);
@@ -889,7 +900,7 @@ Type* Parser::ctad_subst(Type* t, const Vec<TArg>& a) {
         Type* e = ctad_subst(t->base, a);
         return e ? instantiate_class(t->sd->tmpl, {{e, 0}}) : nullptr;
     }
-    if (t->kind != TypeKind::Dep || !t->tmpl || t->dep || !t->tmpl->is_class) return is_dependent(t) ? nullptr : t;
+    if (t->kind != TypeKind::Dep || !t->tmpl || t->dep() || !t->tmpl->is_class) return is_dependent(t) ? nullptr : t;
     Type* c = arena().make<Type>(*t);
     c->ptr_cache = c->unq = c->quals = nullptr;
     Vec<TArg> xs;

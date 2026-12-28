@@ -37,7 +37,7 @@ struct PartialOrder {
         else if ((y.cv & ~x.cv) && !(x.cv & ~y.cv)) a_ge = false;
     }
 
-    static bool deduces(Parser& ps, const Vec<Type*>& pl, const Vec<Type*>& al, const TemplateDef* td) {
+    static bool deduces(Parser& ps, ListRef<Type*> pl, ListRef<Type*> al, const TemplateDef* td) {
         Deduction d(ps, 0);
         d.ordering = true;
         if (!d.list(pl, Deduction::elems_of(al))) return false;
@@ -211,7 +211,7 @@ int Parser::partial_spec_order(TemplateDef* td, TemplateDef* x, TemplateDef* y) 
                 continue;
             }
             if (t.ty) out.push_back(t.ty);
-            else if (t.tt) out.push_back(tt_marker(t.tt));
+            else if (t.tt()) out.push_back(tt_marker(t.tt()));
             else out.push_back(ntv_type(t.value, nullptr, t.vph));
         }
     };

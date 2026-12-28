@@ -197,14 +197,14 @@ namespace {
 struct AnalysisSnapshot {
     Vec<Block*> order, idom;
     Vec<i32> id, rpo, depth;
-    Vec<BlockList> kids;
+    Vec<Vec<Block*>> kids;
     explicit AnalysisSnapshot(const Function& f) : order(f.blocks) {
         for (const Block* b : f.blocks) {
             id.push_back(b->id);
             idom.push_back(b->idom);
             rpo.push_back(b->rpo);
             depth.push_back(b->loop_depth);
-            kids.push_back(b->dom_children);
+            for (kids.emplace_back(); Block* c : b->dom_children()) kids.back().push_back(c);
         }
     }
     [[nodiscard]] bool same(const AnalysisSnapshot& o) const {
@@ -255,7 +255,8 @@ namespace {
 void compute_rpo_now(Function& f) {
     usize nb = f.blocks.size();
     number_blocks(f);
-    Vec<Block*> order(nb, nullptr);
+    Scratch<Vec<Block*>> order;
+    order.assign(nb, nullptr);
     Marks<struct Rpo> state_t(nb);
     thread_local Vec<Pair<Block*, usize>> stack;
     if (stack.size() < nb) stack.resize(nb);
@@ -291,8 +292,7 @@ void compute_rpo_now(Function& f) {
             }
         order.erase(order.begin(), order.begin() + (out - order.data()));
     }
-    if (!equal(order, f.blocks)) f.cfg_changed();
-    f.blocks = std::move(order);
+    if (!equal(order, f.blocks)) f.cfg_changed(), f.blocks.swap(order);
     for (usize i = 0; i < f.blocks.size(); ++i) {
         f.blocks[i]->id = i32(i);
         f.blocks[i]->rpo = i32(i);
@@ -306,7 +306,7 @@ void compute_dominators_now(Function& f) {
     for (usize i = 0; i < nb; ++i) {
         Block* b = blocks[i];
         b->idom = nullptr;
-        b->dom_children.clear();
+        b->last_kid = 0;
         settled &= b->rpo == i32(i);
     }
     Block* entry = blocks[0];
@@ -357,7 +357,13 @@ void compute_dominators_now(Function& f) {
             }
         }
     }
-    for (usize i = 1; i < nb; ++i) blocks[i]->idom->dom_children.push_back(blocks[i]);
+    f.dom_kids.resize(nb);
+    DomKid* kids = f.dom_kids.data();
+    for (u32 i = 1; i < nb; ++i) {
+        u32& last = blocks[i]->idom->last_kid;
+        kids[i] = {blocks[i], last ? exchange(kids[last].next, i) : i};
+        last = i;
+    }
     ++f.dom_trees;
 }
 
@@ -377,8 +383,7 @@ void number_dominators(Function& f) {
     dfs.push_back({f.blocks[0], 0});
     while (!dfs.empty()) {
         auto& [x, k] = dfs.back();
-        if (k < x->dom_children.size()) {
-            Block* c = x->dom_children[k++];
+        if (Block* c = x->next_dom_child(k)) {
             c->dom_pre = t++;
             dfs.push_back({c, 0});
         } else {
@@ -415,6 +420,8 @@ void release_body(Function& f) {
 #endif
     }
     Vec<Block*>().swap(f.blocks);
+    Vec<DomKid>().swap(f.dom_kids);
+    Vec<BlockFreq>().swap(f.block_freq);
 }
 
 bool runs_on_entry(const Block* x, const Block* h, const Vec<Block*>& body, const Vec<Block*>& latches,
@@ -519,11 +526,57 @@ Block* dedicated_preheader(Function& f, Block* h, Block* pre) {
     return ph;
 }
 
+u64 edge_count(const Function& f, const Block* p, const Block* s) {
+    if (p->succs.size() == 1) return p->count;
+    f32 m = measured_share(f, p, s);
+    return m >= 0 ? to_count(f64(m) * f64(p->count)) : min(p->count, s->count) / 2;
+}
+
+void profile_leave_count(const Function& f, const Block* p, Block* b, int side) {
+    if (!f.profiled || !b->count) return;
+    f64 n = f64(edge_count(f, p, b)), left = max(f64(b->count) - n, 1.0);
+    Inst* t = b->terminator();
+    if (side >= 0 && t->op == Op::CondBr)
+        if (f32 e = taken_share(t); e >= 0) set_taken_share(t, f32(max(f64(e) * f64(b->count) - (side == 0 ? n : 0), 0.0) / left));
+    b->count = to_count(left);
+}
+
+void move_count(Block* from, Block* to, u64 part, u64 whole) {
+    if (!whole || !from->count) return;
+    to->count = max<u64>(to_count(f64(from->count) * min(f64(part) / f64(whole), 1.0)), 1);
+    from->count = max<u64>(from->count - min(from->count, to->count), 1);
+}
+
+void profile_split_loop_count(const Function& f, Block* guard, Block* wide, Block* after, Block* rest, i64 factor) {
+    if (!f.profiled || !rest->count || factor < 2) return;
+    const Block* to = guard;
+    while (to->preds.size() == 1 && !to->preds[0]->count) to = to->preds[0];
+    u64 entries = 0;
+    for (const Block* p : to->preds) entries += min(edge_count(f, p, to), ~entries);
+    entries = std::clamp<u64>(entries, 1, rest->count);
+    f64 left = min(f64(entries) * f64(factor - 1) / 2, f64(rest->count) * 0.75);
+    guard->count = entries;
+    wide->count = max<u64>(to_count((f64(rest->count) - left) / f64(factor)), 1);
+    after->count = min(entries, wide->count);
+    rest->count = max<u64>(to_count(left), 1);
+    for (Block* h : {wide, rest})
+        for (Block* l : h->preds) {
+            Inst* t = l->terminator();
+            if (l == guard || l == after || !t || t->op != Op::CondBr || l->succs.size() != 2) continue;
+            f32 again = f32(1 - min(f64(h == wide ? after->count : entries) / f64(h->count), 1.0));
+            set_taken_share(t, l->succs[0] == h ? again : 1 - again);
+        }
+}
+
 Block* split_edge(Function& f, Block* b, usize k) {
     Block* s = b->succs[k];
     Block* mid = f.new_block();
     IRBuilder(f, mid).make(Op::Br, Ty::None);
     mid->count = min(b->count, s->count);
+    if (f32 e = measured_share(f, b, s); e >= 0 && b->count) {
+        mid->count = to_count(f64(b->count) * e);
+        if (mid->count == 0 && e == 0) mid->cold = true;
+    }
     mid->preds.push_back(b);
     mid->succs.push_back(s);
     s->preds.replace_first(b, mid);
@@ -531,7 +584,60 @@ Block* split_edge(Function& f, Block* b, usize k) {
     return mid;
 }
 
+namespace {
+Vec<f64> solve_edge_counts(Function& f, Vec<u32>& at) {
+    usize nb = f.blocks.size();
+    at.assign(nb + 1, 0);
+    for (usize k = 0; k < nb; ++k) at[k + 1] = at[k] + u32(f.blocks[k]->succs.size());
+    Vec<f64> e(at[nb], 1.0), x(nb, 0.0), in(nb, 0.0);
+    Vec<u8> known(nb, 0);
+    for (Block* b : f.blocks)
+        if (b->preds.size() == 1 && b->preds[0]->succs.size() == 1 && b->preds[0] != b) {
+            const Block* p = b->preds[0];
+            if (p->count || p->cold) b->count = p->count, b->cold |= p->cold && !p->count;
+        }
+    for (usize k = 0; k < nb; ++k) {
+        const Block* b = f.blocks[k];
+        known[k] = b->count > 0 || b->cold || k == 0, x[k] = f64(b->count);
+        if (const Inst* t = b->terminator(); t && t->op == Op::CondBr && b->succs.size() == 2)
+            if (f32 s = taken_share(t); s >= 0) e[at[k]] = s, e[at[k] + 1] = 1 - s;
+    }
+    for (int round = 0; round < 16; ++round) {
+        in.assign(nb, 0.0);
+        for (usize k = 0; k < nb; ++k) {
+            f64 sum = 0;
+            for (u32 j = at[k]; j < at[k + 1]; ++j) sum += e[j];
+            if (!round && !known[k]) x[k] = in[k] > 0 ? in[k] : sum;
+            f64 scale = sum > 0 ? x[k] / sum : 0;
+            for (u32 j = at[k]; j < at[k + 1]; ++j) in[f.blocks[k]->succs[j - at[k]]->id] += e[j] = max(e[j] * scale, 1e-6);
+        }
+        f64 off = 0, all = 0;
+        for (usize k = 1; k < nb; ++k) {
+            if (!known[k]) x[k] = in[k];
+            off += std::abs(in[k] - x[k]), all += x[k];
+        }
+        if (off <= all * 1e-4) break;
+        for (usize k = 0; k < nb; ++k)
+            for (u32 j = at[k]; j < at[k + 1]; ++j)
+                if (usize s = usize(f.blocks[k]->succs[j - at[k]]->id); s && in[s] > 0) e[j] *= x[s] / in[s];
+    }
+    for (usize k = 0; k < nb; ++k)
+        if (!known[k]) f.blocks[k]->count = to_count(x[k] + 0.5);
+    return e;
+}
+}
+
+void repair_counts(Function& f) {
+    if (!f.profiled || !f.blocks[0]->count) return;
+    number_blocks(f);
+    Vec<u32> at;
+    solve_edge_counts(f, at);
+}
+
 void split_critical_edges(Function& f) {
+    Vec<f64> edges;
+    Vec<u32> edges_at;
+    if (f.profiled && f.blocks[0]->count) number_blocks(f), edges = solve_edge_counts(f, edges_at);
     Vec<Block*> order;
     order.reserve(f.blocks.size() * 2);
     for (usize bi = 0, nb = f.blocks.size(); bi < nb; ++bi) {
@@ -542,6 +648,7 @@ void split_critical_edges(Function& f) {
             Block* s = b->succs[k];
             if (s->preds.size() < 2) continue;
             order.push_back(split_edge(f, b, k));
+            if (!edges.empty()) order.back()->count = to_count(edges[edges_at[bi] + k] + 0.5);
             f.blocks.pop_back();
         }
     }
@@ -578,17 +685,17 @@ void compact_ids(Function& f) {
             if (by_id[k]) lines[next++] = k < f.lines.size() ? f.lines[k] : 0;
         lines.resize(usize(next));
         if (lines.empty()) lines.push_back(0);
-        f.lines = std::move(lines);
+        f.lines = lines;
         next = 0;
     }
+#ifdef FTL_CHECKED
     auto renumber = [&](auto& by) {
         usize to = 0;
         for (usize k = 0; k < min(by.size(), n); ++k)
             if (by_id[k]) by[to++] = by[k];
         by.resize(to);
     };
-    if constexpr (edit_stamps) renumber(f.inst_stamps);
-#ifdef FTL_CHECKED
+    renumber(f.inst_stamps);
     renumber(f.inst_hashes);
     renumber(f.op_hashes);
     f.edits_checked_ids = 0;
@@ -622,7 +729,7 @@ void compute_loop_depth_now(Function& f) {
             if (retreating(h, p) && h->dom_holds(p)) latches.push_back(p);
         if (latches.empty()) continue;
         loop_body(h, latches, body, mark);
-        for (Block* x : body) ++x->loop_depth, mark[x->id] = 0;
+        for (Block* x : body) x->loop_depth += x->loop_depth < INT16_MAX, mark[x->id] = 0;
     }
 }
 }
@@ -645,7 +752,9 @@ f32 opcode_weight(const Block* b, usize j) {
     bool rare_false = c->op == Op::Sgt || c->op == Op::Sge || (null && c->op == Op::Ne);
     return (j == 0 && rare_true) || (j == 1 && rare_false) ? 0.5f : 1.0f;
 }
-f32 succ_weight(const Block* b, usize j) { return b->succs[j]->branch_w * opcode_weight(b, j); }
+f32 succ_weight(const Function& f, const Block* b, usize j) {
+    return freq_of(f, b->succs[j]).branch_w * opcode_weight(b, j);
+}
 bool measured_weights(const Function& f, const Block* b, f32 (&w)[2]) {
     if (b->succs.size() != 2 || b->succs[0]->loop_depth < b->loop_depth || b->succs[1]->loop_depth < b->loop_depth)
         return false;
@@ -656,14 +765,33 @@ bool measured_weights(const Function& f, const Block* b, f32 (&w)[2]) {
 }
 }
 
-f32 measured_share(const Function& f, const Block* b, const Block* s) {
-    if (!f.profiled || b->count == 0 || b->succs.size() != 2 || b->succs[0] == b->succs[1]) return -1;
+f32 profile_share(const Function& f, const Block* b, const Block* s) {
+    if (!f.profiled || b->succs.size() != 2 || b->succs[0] == b->succs[1]) return -1;
+    if (const Inst* t = b->terminator(); t && t->op == Op::CondBr)
+        if (f32 e = taken_share(t); e >= 0) return b->succs[0] == s ? e : 1 - e;
+    if (b->count == 0) return -1;
+    auto known = [](const Block* x) { return x->count > 0 || x->cold; };
     auto edge = [&](const Block* x) {
-        return x->preds.size() == 1 && (x->count > 0 || x->cold)
-            ? min(f32(x->count) / f32(b->count), 1.0f)
-            : -1.0f;
+        if (!known(x)) return -1.0f;
+        if (x->preds.size() == 1) return min(f32(x->count) / f32(b->count), 1.0f);
+        if (x->preds.size() > 16) return -1.0f;
+        u64 others = 0;
+        for (const Block* p : x->preds) {
+            if (p == b) continue;
+            if (!known(p) || p->succs.size() > 2) return -1.0f;
+            if (p->succs.size() == 1) {
+                others += p->count;
+                continue;
+            }
+            const Block* q = p->succs[p->succs[0] == x];
+            if (q == x || q->preds.size() != 1 || !known(q)) return -1.0f;
+            others += p->count - min(p->count, q->count);
+        }
+        return min(f32(x->count - min(x->count, others)) / f32(b->count), 1.0f);
     };
     const Block* o = b->succs[0] == s ? b->succs[1] : b->succs[0];
+    if (s->preds.size() != 1 && o->preds.size() == 1)
+        if (f32 e = edge(o); e >= 0) return 1 - e;
     if (f32 e = edge(s); e >= 0) return e;
     if (f32 e = edge(o); e >= 0) return 1 - e;
     return -1;
@@ -674,7 +802,7 @@ f32 succ_share(const Function& f, const Block* b, const Block* s) {
     f32 sum = 0, mine = 0;
     for (usize j = 0; j < b->succs.size(); ++j)
         if (b->succs[j]->loop_depth >= b->loop_depth) {
-            f32 w = succ_weight(b, j);
+            f32 w = succ_weight(f, b, j);
             sum += w;
             if (b->succs[j] == s) mine += w;
         }
@@ -683,30 +811,35 @@ f32 succ_share(const Function& f, const Block* b, const Block* s) {
 
 void compute_block_freq(Function& f) {
     usize nb = f.blocks.size();
-    Vec<u32> succ_at(nb + 1, 0);
+    Scratch<Vec<u32>> succ_at;
+    succ_at.assign(nb + 1, 0);
     for (Block* b : f.blocks) succ_at[b->id + 1] = u32(b->succs.size());
     for (usize k = 0; k < nb; ++k) succ_at[k + 1] += succ_at[k];
-    Vec<u8> back(succ_at[nb], 0), header(nb, 0), done(nb, 0);
-    Vec<i32> fwd_preds(nb, 0);
+    Scratch<Vec<u8>> back, header, done;
+    Scratch<Vec<i32>> fwd_preds;
+    back.assign(succ_at[nb], 0), header.assign(nb, 0), done.assign(nb, 0), fwd_preds.assign(nb, 0);
+    Vec<BlockFreq>& fr = f.block_freq;
+    fr.resize(nb);
     for (Block* b : f.blocks) {
-        b->freq = b->loop_freq = 0, b->branch_w = branch_weight(b);
+        fr[b->id] = {0, 0, branch_weight(b)};
         for (usize j = 0; j < b->succs.size(); ++j) {
             Block* s = b->succs[j];
             if (s->loop_depth > 0 && is_back_edge(s, b)) back[succ_at[b->id] + j] = 1, header[s->id] = 1;
             else ++fwd_preds[s->id];
         }
     }
-    Vec<Block*> work{f.blocks[0]};
-    f.blocks[0]->freq = f.blocks[0]->loop_freq = 1;
+    Scratch<Vec<Block*>> work;
+    work.push_back(f.blocks[0]);
+    fr[f.blocks[0]->id].freq = fr[f.blocks[0]->id].loop_freq = 1;
     while (!work.empty()) {
         Block* b = take_back(work);
         done[b->id] = 1;
-        f32 qb = b->loop_freq = header[b->id] ? 1.0f : min(b->loop_freq, 1.0f);
-        f32 fb = b->freq = min(b->freq, depth_weight(b->loop_depth));
+        f32 qb = fr[b->id].loop_freq = header[b->id] ? 1.0f : min(fr[b->id].loop_freq, 1.0f);
+        f32 fb = fr[b->id].freq = min(fr[b->id].freq, depth_weight(b->loop_depth));
         usize ns = b->succs.size();
         f32 w2[2] = {1, 1};
         if (ns == 2)
-            for (usize j = 0; j < 2; ++j) w2[j] = succ_weight(b, j);
+            for (usize j = 0; j < 2; ++j) w2[j] = succ_weight(f, b, j);
         const Inst* t = b->insts.empty() ? nullptr : b->insts.back();
         const f32* sw = t && t->op == Op::Switch && f.switches[t->imm].weights != ~0u
             ? f.switch_weights.data() + f.switches[t->imm].weights
@@ -714,7 +847,7 @@ void compute_block_freq(Function& f) {
         if (sw && ns == 2) w2[0] *= sw[0], w2[1] *= sw[1];
         if (ns == 2) (void)measured_weights(f, b, w2);
         auto weight = [&](usize j) {
-            return ns == 2 ? w2[j] : ns == 1 ? 1.0f : succ_weight(b, j) * (sw ? sw[j] : 1.0f);
+            return ns == 2 ? w2[j] : ns == 1 ? 1.0f : succ_weight(f, b, j) * (sw ? sw[j] : 1.0f);
         };
         f32 sum = 0;
         for (usize j = 0; j < ns; ++j)
@@ -723,14 +856,22 @@ void compute_block_freq(Function& f) {
             Block* s = b->succs[j];
             if (back[succ_at[b->id] + j]) continue;
             f32 share = s->loop_depth >= b->loop_depth && sum > 0 ? weight(j) / sum : 1.0f;
-            s->loop_freq += qb * share;
+            fr[s->id].loop_freq += qb * share;
             int dd = std::clamp(s->loop_depth - b->loop_depth, -6, 6);
-            s->freq += fb * share * (dd >= 0 ? depth_weight(dd) : 1.0f / depth_weight(-dd));
+            fr[s->id].freq += fb * share * (dd >= 0 ? depth_weight(dd) : 1.0f / depth_weight(-dd));
             if (--fwd_preds[s->id] == 0) work.push_back(s);
         }
     }
     for (Block* b : f.blocks)
-        if (!done[b->id]) b->loop_freq = 1, b->freq = depth_weight(b->loop_depth);
+        if (!done[b->id]) fr[b->id].loop_freq = 1, fr[b->id].freq = depth_weight(b->loop_depth);
+    if (!f.profiled || !f.blocks[0]->count) return;
+    f64 entry = f64(f.blocks[0]->count);
+    for (Block* b : f.blocks) fr[b->id].freq = f32(f64(b->count) / entry);
+    for (Block* b : f.blocks) {
+        const Block* h = b;
+        while (h && h->loop_depth && !(header[h->id] && h->loop_depth == b->loop_depth)) h = h->idom != h ? h->idom : nullptr;
+        if (h && fr[h->id].freq > 0) fr[b->id].loop_freq = min(fr[b->id].freq / fr[h->id].freq, 1.0f);
+    }
 }
 
 }

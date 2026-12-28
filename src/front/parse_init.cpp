@@ -15,7 +15,7 @@ Expr* Parser::wide_string_elements(Type* ty, Expr* init) {
         fatal(init->loc, "cannot initialize array of '{}' from a string literal with type array of '{}'",
               Types::display(ty->base), Types::display(init->var->ty->base));
     Expr* l = mk(ExprKind::InitList, void_type, init->loc);
-    const auto& d = init->var->data;
+    const auto& d = init->var->data();
     usize w = init->var->ty->kind == TypeKind::Array && init->var->ty->base->size == 2 ? 2 : 4;
     for (usize k = 0; k + w <= d.size(); k += w) {
         u32 v = 0;
@@ -40,7 +40,7 @@ void Parser::complete_static_array(Var* g, Expr*& init) {
     Type* t = complete_array(g->ty, init);
     if (t != g->ty && (t->size > g->ty->size || (g->ty->count < 0 && t->count >= 0))) {
         g->ty = t;
-        g->data.resize(t->size, 0);
+        g->data().resize(t->size, 0);
     }
 }
 
@@ -97,14 +97,12 @@ Expr* Parser::string_ctor_n(Expr* target, Vec<Expr*>& args, SrcLoc loc, bool che
         Expr* pre;
         Vec<Expr*> a = args;
         a[0] = str_bind(args[0], &pre);
-        Var* pv = new_temp(ulong_type, loc);
-        Expr* set = assign(var_ref(pv, loc), cast(rvalue(args[1]), ulong_type));
-        a[1] = var_ref(pv, loc);
+        a[1] = cast(rvalue(a[1]), ulong_type);
+        for (usize i = 1; i < a.size(); ++i) a[i] = evaluate_first(a[i], &pre, loc);
         Expr* chk = lib_call(
-            HookId::lib_str_range, {var_ref(pv, loc), cast(str_size(a[0]), ulong_type), str_literal("basic_string", loc)}, loc
+            HookId::lib_str_range, {a[1], cast(str_size(a[0]), ulong_type), str_literal("basic_string", loc)}, loc
         );
-        pre = comma(pre, comma(set, cast(chk, void_type)));
-        return comma(pre, string_ctor_n(target, a, loc, true));
+        return comma(comma(pre, cast(chk, void_type)), string_ctor_n(target, a, loc, true));
     }
     if (args.size() >= 3 && args[0]->ty->is_string() && args[1]->ty->is_arith()
         && args[2]->ty->is_arith())
@@ -275,7 +273,7 @@ usize Parser::after_union_member(Type* ty, usize cur) {
 }
 
 static bool shares_storage(const StructDef* sd, usize i, usize j) {
-    const Vec<Field>& fs = sd->fields;
+    const ThinVec<Field>& fs = sd->fields;
     const Type* g = fs[i].top_anon;
     if (!g || g != fs[j].top_anon) return sd->is_union;
     usize s = min(i, j);
@@ -284,7 +282,7 @@ static bool shares_storage(const StructDef* sd, usize i, usize j) {
 }
 
 usize Parser::next_slot(const StructDef* sd, usize prev) {
-    const Vec<Field>& fs = sd->fields;
+    const ThinVec<Field>& fs = sd->fields;
     const Type* gt = fs[prev].top_anon;
     if (!gt) return sd->is_union ? fs.size() : prev + 1;
     const StructDef* g = gt->sd;
@@ -296,7 +294,7 @@ usize Parser::next_slot(const StructDef* sd, usize prev) {
 }
 
 static Type* anon_at(const StructDef* sd, usize i) {
-    const Vec<Field>& fs = sd->fields;
+    const ThinVec<Field>& fs = sd->fields;
     Type* g = i < fs.size() ? fs[i].top_anon : nullptr;
     if (!g) return nullptr;
     usize s = i;
@@ -573,7 +571,7 @@ bool Parser::converts_to_number_only(Type* cls) {
 }
 
 [[gnu::noinline]] void Parser::check_minmax_deduction(StringView name, const Vec<Expr*>& a, SrcLoc loc) {
-    auto decl = [](const Expr* e) { return Types::unqual(e->ty->bf_of ? e->ty->bf_of : e->ty); };
+    auto decl = [](const Expr* e) { return Types::unqual(e->ty->bf_of() ? e->ty->bf_of() : e->ty); };
     Type* x = decl(a[0]);
     Type* y = decl(a[1]);
     if (x == y || same_type(x, y) || a[1]->kind == ExprKind::InitList || in_template_code()) return;
@@ -733,11 +731,11 @@ Expr* Parser::check_init(Type* ty, Expr* init, InitKind k) {
 }
 
 static void copy_image(Var* g, u32 off, const Var* src, usize size, u32 from = 0) {
-    if (size) std::memcpy(g->data.data() + off, src->data.data() + from, size);
-    for (Var::Reloc r : src->relocs)
+    if (size) std::memcpy(g->data().data() + off, src->data().data() + from, size);
+    for (Var::Reloc r : src->crelocs())
         if (r.offset >= from && r.offset < from + size) {
             r.offset += off - from;
-            g->relocs.push_back(r);
+            g->relocs().push_back(r);
         }
 }
 
@@ -746,7 +744,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         Override fn(fn_, nullptr);
         e = sf_const(ty, b, e->loc);
     }
-    bool no_layout_yet = u64(off) + ty->size > g->data.size();
+    bool no_layout_yet = u64(off) + ty->size > g->cdata().size();
     if (no_layout_yet) fatal(e->loc, "initializer of a variable whose type is incomplete");
     if (e->kind == ExprKind::InitList) {
         if (ty->is_class() && ty->size == 0 && !e->args().empty())
@@ -764,9 +762,9 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
                 u64 mask = f.bit_width >= 64 ? ~0ULL : ((1ULL << f.bit_width) - 1);
                 u64 unit = 0;
                 usize n = min<usize>((f.bit_offset + f.bit_width + 7) / 8, 8);
-                std::memcpy(&unit, g->data.data() + off + f.offset, n);
+                std::memcpy(&unit, g->data().data() + off + f.offset, n);
                 unit = (unit & ~(mask << f.bit_offset)) | ((u64(iv) & mask) << f.bit_offset);
-                std::memcpy(g->data.data() + off + f.offset, &unit, n);
+                std::memcpy(g->data().data() + off + f.offset, &unit, n);
                 continue;
             }
             u32 o = ty->kind == TypeKind::Array ? off + u32(i) * ty->base->size
@@ -778,7 +776,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
                 && (a->kind == ExprKind::InitList || (a->kind == ExprKind::Str && ft->base->size == 1))) {
                 usize n = a->kind == ExprKind::InitList ? a->args().size() : lx_.strings[a->ival].size() + 1;
                 ft = array(ft->base, i64(n));
-                if (g->data.size() < o + ft->size) g->data.resize(o + ft->size, 0);
+                if (g->cdata().size() < o + ft->size) g->data().resize(o + ft->size, 0);
             }
             write_const(g, ft, a, o);
         }
@@ -786,7 +784,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
     }
     if (e->kind == ExprKind::Str && ty->kind == TypeKind::Array) {
         const String& s = lx_.strings[e->ival];
-        std::memcpy(g->data.data() + off, s.data(), min<usize>(s.size(), ty->size));
+        std::memcpy(g->data().data() + off, s.data(), min<usize>(s.size(), ty->size));
         return;
     }
     if (ty->is_aggregate()) {
@@ -794,7 +792,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         const Expr* s = e;
         for (; !cxx() && s->kind == ExprKind::Member && !s->bit_width; s = s->a) from += u32(s->ival);
         if (s->kind == ExprKind::Var && s->var != g && s->var->global && s->var->const_agg
-            && s->var->data.size() >= from + ty->size && same_type(e->ty, ty)) {
+            && s->var->cdata().size() >= from + ty->size && same_type(e->ty, ty)) {
             copy_image(g, off, s->var, ty->size, from);
             return;
         }
@@ -805,7 +803,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
         if (w->kind == ExprKind::Var)
             for (auto& [wf, wg] : prog_.weak_addrs)
                 if (wg == w->var) {
-                    std::memcpy(g->data.data() + off, wg->data.data(), target_ptr_size);
+                    std::memcpy(g->data().data() + off, wg->data().data(), target_ptr_size);
                     prog_.weak_inits.push_back({g, off, wf});
                     return;
                 }
@@ -821,7 +819,7 @@ void Parser::write_const(Var* g, Type* ty, Expr* e, u32 off) {
 }
 
 bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
-    u8* at = g->data.data() + off;
+    u8* at = g->data().data() + off;
     if (e->kind == ExprKind::Int && !ty->is_float()) return std::memcpy(at, &e->ival, ty->size), true;
     if (e->kind == ExprKind::Float) return write_float_const(at, ty->is_float() ? ty : e->ty, e->fval), true;
     ConstVal c = const_value(e);
@@ -833,7 +831,7 @@ bool Parser::write_scalar(Var* g, Type* ty, Expr* e, u32 off) {
             Var::Reloc r{off, c.var ? -1 : i32(c.str)};
             r.target = c.var;
             r.addend = c.i;
-            g->relocs.push_back(r);
+            g->relocs().push_back(r);
             return true;
         }
         case ConstVal::Float:
@@ -867,12 +865,12 @@ void Parser::write_float_const(u8* at, Type* ty, f64 d) {
 
 bool Parser::const_false(Expr* e) {
     if (e->kind == ExprKind::LogAnd) return const_false(e->a) || (const_false(e->b) && const_true(e->a));
-    ConstVal c = const_value(e, ConstVal::Ice);
+    ConstVal c = const_value(e, ConstVal::Arm);
     return (c.kind == ConstVal::Int && c.i == 0) || (c.kind == ConstVal::Float && c.f == 0);
 }
 
 bool Parser::const_true(Expr* e) {
-    ConstVal c = const_value(e, ConstVal::Ice);
+    ConstVal c = const_value(e, ConstVal::Arm);
     return (c.kind == ConstVal::Int && c.i != 0) || (c.kind == ConstVal::Float && c.f != 0) || c.kind == ConstVal::Sym;
 }
 

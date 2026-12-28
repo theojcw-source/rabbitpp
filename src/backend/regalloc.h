@@ -9,7 +9,8 @@ namespace Ftl::Backend {
 struct LiveRange {
     i32 from, to;
 };
-inline bool ranges_cover(const Vec<LiveRange>& r, i32 pos) {
+using LiveRanges = SmallVec<LiveRange, 1>;
+template <class List> bool ranges_cover(const List& r, i32 pos) {
     auto it = std::upper_bound(r.begin(), r.end(), pos, [](i32 p, const LiveRange& x) { return p < x.to; });
     return it != r.end() && it->from <= pos;
 }
@@ -27,7 +28,7 @@ void give_back_bundle(C&... c) {
     std::apply([&](auto&... b) { ((c.clear(), swap(c, b)), ...); }, spare_bundle<C...>());
 }
 inline constexpr auto range_starts_before = [](const LiveRange& a, const LiveRange& b) { return a.from < b.from; };
-inline void normalize_ranges(Vec<LiveRange>& all) {
+template <class List> void normalize_ranges(List& all) {
     sort(all, range_starts_before);
     usize w = 0;
     for (usize k = 0; k < all.size(); ++k) {
@@ -61,17 +62,21 @@ static_assert(sizeof(LiveIntervalFields) <= 64);
 inline constexpr LiveIntervalFields fresh_interval_fields{};
 
 struct LiveIntervalRanges {
-    Vec<LiveRange> ranges;
+    LiveRanges ranges;
+};
+struct LiveCopy {
+    i32 partner;
+    f32 weight;
+    Pair<i32, i32> edge;
 };
 struct LiveIntervalLists {
-    Vec<Pair<i32, f32>> copies;
-    Vec<Pair<i32, i32>> copy_edge;
+    Vec<LiveCopy> copies;
 };
 
 struct LiveInterval : LiveIntervalRanges, LiveIntervalFields, LiveIntervalLists {
     [[nodiscard]] bool empty() const { return ranges.empty(); }
     void reset() {
-        ranges.clear(), copies.clear(), copy_edge.clear();
+        ranges.clear(), copies.clear();
         static_cast<LiveIntervalFields&>(*this) = fresh_interval_fields;
     }
     [[nodiscard]] i32 start() const { return ranges.front().from; }
@@ -105,6 +110,7 @@ struct LiveInterval : LiveIntervalRanges, LiveIntervalFields, LiveIntervalLists 
             }
     }
 };
+static_assert(sizeof(void*) != 8 || sizeof(LiveInterval) == 112, "LiveInterval: the first range inline");
 
 struct SplitInfo {
     Vec<i32> from, to;
@@ -174,6 +180,6 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
 
 void undo_splits(Vec<LiveInterval>& ivs, usize n);
 
-void split_ranges(const Vec<LiveRange>& r, const Vec<LiveRange>& lr, Vec<LiveRange>& keep, Vec<LiveRange>& cut);
+void split_ranges(const LiveRanges& r, const LiveRanges& lr, LiveRanges& keep, LiveRanges& cut);
 
 }

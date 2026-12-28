@@ -123,14 +123,15 @@ void pair_divisions(Function& f) {
             usize j = 0;
             for (usize x = k + 1; x < b->insts.size() && !at; ++x)
                 if (is_mate(b->insts[x])) at = b, j = x;
-            sub.assign(b->dom_children.begin(), b->dom_children.end());
+            sub.clear();
+            for (Block* c : b->dom_children()) sub.push_back(c);
             usize budget = 4096;
             while (!at && !sub.empty() && budget > 0) {
                 Block* c = take_back(sub);
                 budget -= min(budget, c->insts.size());
                 for (usize x = 0; x < c->insts.size() && !at; ++x)
                     if (is_mate(c->insts[x])) at = c, j = x;
-                sub.insert(sub.end(), c->dom_children.begin(), c->dom_children.end());
+                for (Block* d : c->dom_children()) sub.push_back(d);
             }
             if (!at) continue;
             Inst* d = at->insts[j];

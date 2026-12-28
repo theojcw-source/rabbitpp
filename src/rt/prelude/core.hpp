@@ -73,12 +73,7 @@ template <class T> T __ftl_frombits(long b) {
   if constexpr (is_same_v<T, bool>) return (U)b != 0;
   else if constexpr (is_integral_v<T> || is_enum_v<T>) return (T)(U)b;
   else if constexpr (is_pointer_v<T>) return (T)b;
-  else {
-    U u = (U)b;
-    T v;
-    memcpy(&v, &u, sizeof(T));
-    return v;
-  }
+  else return __builtin_bit_cast(T, (U)b);
 }
 template <class T> constexpr bool __ftl_lock_free = sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4 || sizeof(T) == 8;
 template <class T> bool __ftl_aeq(const T& a, const T& b) {
@@ -87,8 +82,13 @@ template <class T> bool __ftl_aeq(const T& a, const T& b) {
     return (U)__ftl_tobits(a) == (U)__ftl_tobits(b);
   } else return memcmp(&a, &b, sizeof(T)) == 0;
 }
-template <class T> T __ftl_aload(const T* p) {
-  if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(11 | sizeof(T) << 8, 0, p));
+#if defined(__aarch64__)
+#define __FTL_ORDER(...) , __VA_ARGS__
+#else
+#define __FTL_ORDER(...)
+#endif
+template <class T> T __ftl_aload(const T* p __FTL_ORDER(int m = 5)) {
+  if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(11 | sizeof(T) << 8, 0, p __FTL_ORDER(m)));
   else if constexpr (sizeof(T) == 16) {
     alignas(16) unsigned char b[16];
     __ftl_atomic_load16(p, b);
@@ -102,8 +102,12 @@ template <class T> T __ftl_aload(const T* p) {
 }
 template <class T> void __ftl_astore(T* p, T v, int o) {
   if constexpr (__ftl_lock_free<T>) {
+#if defined(__aarch64__)
+    __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v), o);
+#else
     if (o == 5) __builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
     else __builtin_ftl_asm(12 | sizeof(T) << 8, 0, p, __ftl_tobits(v));
+#endif
   } else if constexpr (sizeof(T) == 16) __ftl_atomic_rmw16(p, &v, nullptr, 6);
   else {
     __ftl_atomic_lock(p);
@@ -111,8 +115,8 @@ template <class T> void __ftl_astore(T* p, T v, int o) {
     __ftl_atomic_unlock(p);
   }
 }
-template <class T> T __ftl_axchg(T* p, T v) {
-  if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v)));
+template <class T> T __ftl_axchg(T* p, T v __FTL_ORDER(int m = 5)) {
+  if constexpr (__ftl_lock_free<T>) return __ftl_frombits<T>(__builtin_ftl_asm(13 | sizeof(T) << 8, 0, p, __ftl_tobits(v) __FTL_ORDER(m)));
   else if constexpr (sizeof(T) == 16) {
     alignas(16) unsigned char b[16];
     __ftl_atomic_rmw16(p, &v, b, 6);
@@ -125,11 +129,11 @@ template <class T> T __ftl_axchg(T* p, T v) {
     return o;
   }
 }
-template <class T> bool __ftl_acas(T* p, T& e, T d) {
+template <class T> bool __ftl_acas(T* p, T& e, T d __FTL_ORDER(int m = 5, int f = 0)) {
   if constexpr (__ftl_lock_free<T>) {
     using U = typename __ftl_uint_n<sizeof(T)>::type;
     long eb = __ftl_tobits(e);
-    long o = __builtin_ftl_asm(15 | sizeof(T) << 8, eb, p, __ftl_tobits(d));
+    long o = __builtin_ftl_asm(15 | sizeof(T) << 8, eb, p, __ftl_tobits(d) __FTL_ORDER(m | f << 3));
     if ((U)o == (U)eb) return true;
     e = __ftl_frombits<T>(o);
     return false;
@@ -143,16 +147,16 @@ template <class T> bool __ftl_acas(T* p, T& e, T d) {
     return ok;
   }
 }
-template <int Op, class T, class D> T __ftl_afetch(T* p, D d) {
+template <int Op, class T, class D> T __ftl_afetch(T* p, D d __FTL_ORDER(int m = 5)) {
   if constexpr (__ftl_lock_free<T> && (is_pointer_v<T> || (is_integral_v<T> && !is_same_v<T, bool>))) {
     long v;
     if constexpr (is_pointer_v<T>) v = (long)d * (long)sizeof(**p);
     else v = (long)(T)d;
-    if constexpr (Op == 0) return __ftl_frombits<T>(__builtin_ftl_asm(14 | sizeof(T) << 8, 0, p, v));
-    else if constexpr (Op == 1) return __ftl_frombits<T>(__builtin_ftl_asm(14 | sizeof(T) << 8, 0, p, -v));
-    else if constexpr (Op == 2) return __ftl_frombits<T>(__builtin_ftl_asm(16 | sizeof(T) << 8, 0, p, v));
-    else if constexpr (Op == 3) return __ftl_frombits<T>(__builtin_ftl_asm(17 | sizeof(T) << 8, 0, p, v));
-    else return __ftl_frombits<T>(__builtin_ftl_asm(18 | sizeof(T) << 8, 0, p, v));
+    if constexpr (Op == 0) return __ftl_frombits<T>(__builtin_ftl_asm(14 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
+    else if constexpr (Op == 1) return __ftl_frombits<T>(__builtin_ftl_asm(14 | sizeof(T) << 8, 0, p, -v __FTL_ORDER(m)));
+    else if constexpr (Op == 2) return __ftl_frombits<T>(__builtin_ftl_asm(16 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
+    else if constexpr (Op == 3) return __ftl_frombits<T>(__builtin_ftl_asm(17 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
+    else return __ftl_frombits<T>(__builtin_ftl_asm(18 | sizeof(T) << 8, 0, p, v __FTL_ORDER(m)));
   } else {
     T o = __ftl_aload(p);
     for (;;) {
@@ -162,57 +166,62 @@ template <int Op, class T, class D> T __ftl_afetch(T* p, D d) {
       else if constexpr (Op == 2) n = (T)(o & d);
       else if constexpr (Op == 3) n = (T)(o | d);
       else n = (T)(o ^ d);
-      if (__ftl_acas(p, o, n)) return o;
+      if (__ftl_acas(p, o, n __FTL_ORDER(m))) return o;
     }
   }
 }
 inline void* __ftl_cas_null(void** p, void* d) { return (void*)__builtin_ftl_asm(15 | sizeof(void*) << 8, 0, p, (long)d); }
-template <class T> T __atomic_load_n(const T* p, int) { return __ftl_aload(p); }
-template <class T, class U> void __atomic_load(const volatile T* p, U* r, int) { *(T*)r = __ftl_aload((const T*)p); }
+template <class T> T __atomic_load_n(const T* p, int m) { return __ftl_aload(p __FTL_ORDER(m)); }
+template <class T, class U> void __atomic_load(const volatile T* p, U* r, int m) { *(T*)r = __ftl_aload((const T*)p __FTL_ORDER(m)); }
 template <class T, class U> void __atomic_store_n(T* p, U v, int o) {
   using N = remove_volatile_t<T>;
   __ftl_astore((N*)p, (N)v, o);
 }
 template <class T, class U> void __atomic_store(volatile T* p, U* v, int o) { __ftl_astore((T*)p, *(T*)v, o); }
-template <class T, class U> T __atomic_exchange_n(T* p, U v, int) {
+template <class T, class U> T __atomic_exchange_n(T* p, U v, int m) {
   using N = remove_volatile_t<T>;
-  return __ftl_axchg((N*)p, (N)v);
+  return __ftl_axchg((N*)p, (N)v __FTL_ORDER(m));
 }
-template <class T, class U, class V> void __atomic_exchange(volatile T* p, U* v, V* r, int) {
-  *(T*)r = __ftl_axchg((T*)p, *(T*)v);
+template <class T, class U, class V> void __atomic_exchange(volatile T* p, U* v, V* r, int m) {
+  *(T*)r = __ftl_axchg((T*)p, *(T*)v __FTL_ORDER(m));
 }
-template <class T, class E, class U> bool __atomic_compare_exchange_n(T* p, E* e, U d, bool, int, int) {
+template <class T, class E, class U> bool __atomic_compare_exchange_n(T* p, E* e, U d, bool, int m, int f) {
   using N = remove_volatile_t<T>;
-  return __ftl_acas((N*)p, *(N*)e, (N)d);
+  return __ftl_acas((N*)p, *(N*)e, (N)d __FTL_ORDER(m, f));
 }
-template <class T, class U, class V> bool __atomic_compare_exchange(volatile T* p, U* e, V* d, bool, int, int) {
-  return __ftl_acas((T*)p, *(T*)e, *(T*)d);
+template <class T, class U, class V> bool __atomic_compare_exchange(volatile T* p, U* e, V* d, bool, int m, int f) {
+  return __ftl_acas((T*)p, *(T*)e, *(T*)d __FTL_ORDER(m, f));
 }
-template <int Op, bool New = false, class T, class U> T __ftl_abyte(T* p, U v) {
+template <int Op, bool New = false, class T, class U> T __ftl_abyte(T* p, U v __FTL_ORDER(int m = 5)) {
   if constexpr (is_pointer_v<T>) {
-    unsigned long o = __ftl_afetch<Op>((unsigned long*)p, (unsigned long)v);
+    unsigned long o = __ftl_afetch<Op>((unsigned long*)p, (unsigned long)v __FTL_ORDER(m));
     return (T)(New ? (Op ? o - v : o + v) : o);
   } else {
-    auto o = __ftl_afetch<Op>(p, v);
+    auto o = __ftl_afetch<Op>(p, v __FTL_ORDER(m));
     if constexpr (New && is_integral_v<T> && sizeof(T) <= 8)
       return (T)(Op ? (unsigned long)o - (unsigned long)(T)v : (unsigned long)o + (unsigned long)(T)v);
     else return New ? (T)(Op ? o - v : o + v) : o;
   }
 }
-template <class T, class U> T __atomic_fetch_add(T* p, U v, int) { return __ftl_abyte<0>(p, v); }
-template <class T, class U> T __atomic_fetch_sub(T* p, U v, int) { return __ftl_abyte<1>(p, v); }
-template <class T, class U> T __atomic_fetch_and(T* p, U v, int) { return __ftl_afetch<2>(p, v); }
-template <class T, class U> T __atomic_fetch_or(T* p, U v, int) { return __ftl_afetch<3>(p, v); }
-template <class T, class U> T __atomic_fetch_xor(T* p, U v, int) { return __ftl_afetch<4>(p, v); }
-template <class T, class U> T __atomic_add_fetch(T* p, U v, int) { return __ftl_abyte<0, true>(p, v); }
-template <class T, class U> T __atomic_sub_fetch(T* p, U v, int) { return __ftl_abyte<1, true>(p, v); }
-template <class T, class U> T __atomic_and_fetch(T* p, U v, int) { return (T)(__ftl_afetch<2>(p, v) & v); }
-template <class T, class U> T __atomic_or_fetch(T* p, U v, int) { return (T)(__ftl_afetch<3>(p, v) | v); }
-template <class T, class U> T __atomic_xor_fetch(T* p, U v, int) { return (T)(__ftl_afetch<4>(p, v) ^ v); }
-template <class T> bool __atomic_test_and_set(T* p, int) { return __ftl_axchg((bool*)p, true); }
+template <class T, class U> T __atomic_fetch_add(T* p, U v, int m) { return __ftl_abyte<0>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_fetch_sub(T* p, U v, int m) { return __ftl_abyte<1>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_fetch_and(T* p, U v, int m) { return __ftl_afetch<2>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_fetch_or(T* p, U v, int m) { return __ftl_afetch<3>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_fetch_xor(T* p, U v, int m) { return __ftl_afetch<4>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_add_fetch(T* p, U v, int m) { return __ftl_abyte<0, true>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_sub_fetch(T* p, U v, int m) { return __ftl_abyte<1, true>(p, v __FTL_ORDER(m)); }
+template <class T, class U> T __atomic_and_fetch(T* p, U v, int m) { return (T)(__ftl_afetch<2>(p, v __FTL_ORDER(m)) & v); }
+template <class T, class U> T __atomic_or_fetch(T* p, U v, int m) { return (T)(__ftl_afetch<3>(p, v __FTL_ORDER(m)) | v); }
+template <class T, class U> T __atomic_xor_fetch(T* p, U v, int m) { return (T)(__ftl_afetch<4>(p, v __FTL_ORDER(m)) ^ v); }
+template <class T> bool __atomic_test_and_set(T* p, int m) { return __ftl_axchg((bool*)p, true __FTL_ORDER(m)); }
 template <class T> void __atomic_clear(T* p, int o) { __ftl_astore((bool*)p, false, o); }
 inline void __atomic_thread_fence(int o) {
+#if defined(__aarch64__)
+  if (o == 1 || o == 2) __builtin_ftl_asm(6 | 1 << 8);
+  else if (o) __builtin_ftl_asm(6);
+#else
   if (o == 5) __builtin_ftl_asm(6);
+#endif
   else __builtin_ftl_asm(10);
 }
 inline void __atomic_signal_fence(int) { __builtin_ftl_asm(10); }

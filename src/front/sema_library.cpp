@@ -54,7 +54,7 @@ Var* Parser::header_static_pick(Var* v) const {
         u32 r = read_of_line(w->loc.line);
         return r && reads_have((*parse_setup.exact_reads)[tu_count_], r);
     };
-    if (pos_ < tu_start_ || tu_count_ >= parse_setup.exact_reads->size() || !read_of_line(v->loc.line) || read_in(v))
+    if (no_static_pick_ || pos_ < tu_start_ || tu_count_ >= parse_setup.exact_reads->size() || !read_of_line(v->loc.line) || read_in(v))
         return v;
     const auto& st = table_[v->name];
     auto at = std::ranges::find(st, static_cast<void*>(v), &Entry::p);
@@ -552,6 +552,21 @@ Expr* Parser::str_bind(Expr* s, Expr** pre) {
     return deref(var_ref(p, s->loc), s->loc);
 }
 
+Expr* Parser::evaluate_first(Expr* arg, Expr** pre, SrcLoc loc) {
+    if (arg->kind == ExprKind::InitList || is_pure(arg)) return arg;
+    Expr* set;
+    if (arg->ty->is_struct() || arg->ty->is_string()) {
+        arg = str_bind(arg, &set);
+    } else {
+        arg = arg->ty->kind == TypeKind::Array ? decay(arg) : rvalue(arg);
+        Var* t = new_temp(arg->ty, loc);
+        set = assign(var_ref(t, loc), arg);
+        arg = var_ref(t, loc);
+    }
+    *pre = comma(*pre, set);
+    return arg;
+}
+
 Expr* Parser::class_array_init(Expr* arr, Expr* init, SrcLoc loc, bool dflt) {
     if (dflt)
         if (Expr* c = default_construct_elements(arr, false, loc)) return c;
@@ -797,37 +812,31 @@ Expr* Parser::string_method(Expr* s0, StringView name, Vec<Expr*>& args, SrcLoc 
         ++not_noexcept_;
     Expr* pre;
     Expr* s = str_bind(s0, &pre);
-    auto checked_pos = [&](Expr*& pos, Expr* str, StringView member, Expr* before = nullptr, Expr** evaluated = nullptr) {
-        Var* pv = new_temp(ulong_type, loc);
-        Expr* set = assign(var_ref(pv, loc), cast(rvalue(pos), ulong_type));
-        pos = var_ref(pv, loc);
+    auto is_pos = [&](usize i) { return args.size() > i && args[i]->ty->is_integer() && !args[i]->ty->is_ptr(); };
+    auto range_check = [&](Expr* pos, Expr* str, StringView member) {
         Expr* what = str_literal(String(member), loc);
-        Expr* chk = lib_call(HookId::lib_str_range, {var_ref(pv, loc), cast(str_size(str), ulong_type), what}, loc);
-        if (evaluated) *evaluated = set, set = nullptr;
-        return comma(comma(before, set), cast(chk, void_type));
+        return cast(lib_call(HookId::lib_str_range, {pos, cast(str_size(str), ulong_type), what}, loc), void_type);
     };
     usize pi = name == "copy" ? 2 : 0;
-    Expr* late = nullptr;
-    Expr* pre_pos = nullptr;
-    if (args.size() > pi && args[pi]->ty->is_integer() && !args[pi]->ty->is_ptr()
-        && (name == "substr" || name == "erase" || name == "replace" || (name == "insert" && args.size() >= 2)
-            || (name == "compare" && args.size() >= 3) || name == "copy"))
-        late = checked_pos(args[pi], s, name == "insert" && !(args.size() == 3 && args[1]->ty->is_integer()
-                                                             && !args[1]->ty->is_ptr()) ? StringView("replace") : name,
-                           nullptr, name == "insert" && args.size() == 4 && !target_args_right_to_left ? &pre_pos : nullptr);
-    pre = comma(pre, pre_pos);
-    if (!(name == "insert" && args.size() == 4)) pre = comma(pre, late), late = nullptr;
     usize si = name == "append" || name == "assign" ? 0
         : name == "insert"                          ? 1
         : name == "replace" || name == "compare"    ? 2
                                                     : 9;
-    if (args.size() > si + 1 && args[si]->ty->is_string() && args[si + 1]->ty->is_integer()
-        && !args[si + 1]->ty->is_ptr() && (si != 1 || args.size() >= 3)) {
-        Expr* spre;
-        args[si] = str_bind(args[si], &spre);
-        pre = comma(pre, checked_pos(args[si + 1], args[si], name, spre));
+    bool at_pos = is_pos(pi)
+        && (name == "substr" || name == "erase" || name == "replace" || (name == "insert" && args.size() >= 2)
+            || (name == "compare" && args.size() >= 3) || name == "copy");
+    bool part = is_pos(si + 1) && args[si]->ty->is_string() && (si != 1 || args.size() >= 3);
+    if (at_pos) args[pi] = cast(rvalue(args[pi]), ulong_type);
+    if (part) args[si + 1] = cast(rvalue(args[si + 1]), ulong_type);
+    for (usize i = 0; (at_pos || part) && i < args.size(); ++i) {
+        Expr*& arg = args[target_args_right_to_left ? args.size() - 1 - i : i];
+        arg = evaluate_first(arg, &pre, loc);
     }
-    pre = comma(pre, late);
+    Expr* part_check = part ? range_check(args[si + 1], args[si], name) : nullptr;
+    if (name != "compare") pre = comma(pre, part_check), part_check = nullptr;
+    if (at_pos)
+        pre = comma(pre, range_check(args[pi], s, name == "insert" && !(args.size() == 3 && is_pos(1)) ? StringView("replace") : name));
+    pre = comma(pre, part_check);
     Expr* r = string_method_on(s, name, args, loc);
     if (pre && r->kind == ExprKind::Comma && r->b->kind == ExprKind::Var && r->b->var->prvalue)
         return comma(comma(pre, r->a), r->b);
@@ -1441,7 +1450,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
         bool same = a->ty->is_class() && a->ty->sd == et->sd;
         auto make_src = [&]() -> Expr* {
             if (a->kind != ExprKind::InitList && same && (!observable_copy(et) || !a->is_lvalue())) {
-                src = un(ExprKind::Deref, a->ty, addr_of(materialize(a)));
+                src = un(ExprKind::Deref, Types::qual(a->ty, Type::cv_const), addr_of(materialize(a)));
                 return nullptr;
             }
             Expr* c = nullptr;
@@ -1459,7 +1468,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
             }
             if (starts.empty()) temp_dtor(tmp);
             else staged_tmps.push_back(tmp);
-            src = var_ref(tmp, list->loc);
+            src = un(ExprKind::Deref, Types::qual(et, Type::cv_const), addr_of(var_ref(tmp, list->loc)));
             return c;
         };
         if (prev_tmp) {
@@ -1470,7 +1479,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
         Expr* c = starts.empty() ? make_src() : build_before_later_temps(starts[k + 1], starts, make_src);
         prev_tmp = staged_tmps.size() > made ? staged_tmps.back() : nullptr;
         if (staged) {
-            Var* p = new_temp(ptr(et), list->loc);
+            Var* p = new_temp(ptr(src->ty), list->loc);
             pre = comma(pre, comma(c, assign(var_ref(p, list->loc), addr_of(src))));
             staged_src.push_back(deref(var_ref(p, list->loc), list->loc));
             continue;
@@ -1679,19 +1688,10 @@ bool Parser::inert_push_arg(const Expr* e, const Var* self) {
             while (l->kind == ExprKind::Member) l = l->a;
             return l->kind == ExprKind::Var && l->var == self && inert_push_arg(e->b, self);
         }
-        case ExprKind::Neg:
-        case ExprKind::BitNot:
-        case ExprKind::LogNot:
-        case ExprKind::Cast:
+        case ExprKind::Neg: case ExprKind::BitNot: case ExprKind::LogNot: case ExprKind::Cast:
         case ExprKind::Member: return inert_push_arg(e->a, self);
-        case ExprKind::Add:
-        case ExprKind::Sub:
-        case ExprKind::Mul:
-        case ExprKind::Shl:
-        case ExprKind::Shr:
-        case ExprKind::BitAnd:
-        case ExprKind::BitOr:
-        case ExprKind::BitXor:
+        case ExprKind::Add: case ExprKind::Sub:    case ExprKind::Mul:    case ExprKind::Shl:
+        case ExprKind::Shr: case ExprKind::BitAnd: case ExprKind::BitOr:  case ExprKind::BitXor:
         case ExprKind::Comma: return inert_push_arg(e->a, self) && inert_push_arg(e->b, self);
         default: return e->kind >= ExprKind::Eq && e->kind <= ExprKind::Ge && inert_push_arg(e->a, self)
                      && inert_push_arg(e->b, self);
@@ -2067,17 +2067,28 @@ Expr* Parser::vec_construct_from(Expr* ve, Expr* src, SrcLoc loc) {
     );
 }
 
+Func* Parser::swap_specialization(Type* t) {
+    const Entry* e = lookup_q(qual_std, interner().intern("swap"));
+    for (TemplateDef* td = e && e->kind == EntryKind::Template ? static_cast<TemplateDef*>(e->p) : nullptr; td; td = td->next) {
+        if (!td->runtime) continue;
+        auto it = td->func_inst.find(targ_key({TArg{Types::unqual(t), 0}}));
+        if (it != td->func_inst.end() && !it->second->runtime) return it->second;
+    }
+    return nullptr;
+}
+
 bool Parser::own_swap(Type* t) {
     if (!cxx() || !t->is_class() || !t->sd) return false;
+    if (swap_specialization(t)) return true;
     Vec<Expr*> a{lvalue_of(t), lvalue_of(t)};
     Vec<Func*> cands;
     adl_cands(interner().intern("swap"), a, nullptr, nullptr, cands);
     for (Func* f : cands) {
         if (f->runtime || (f->inst_of != nullptr) || f->ty->params.size() != f->hidden + 2u) continue;
         bool same = true;
-        for (usize i = 0; i < 2; ++i) {
+        for (usize i = 0; same && i < 2; ++i) {
             Type* pt = f->ty->params[f->hidden + i];
-            same &= pt->kind == TypeKind::Ref && same_type(pt->base, t);
+            same = pt->kind == TypeKind::Ref && same_type(pt->base, t);
         }
         if (same) return true;
     }
@@ -2209,9 +2220,9 @@ void Parser::check_wide_format(StringView name, Vec<Expr*>& args, SrcLoc loc) {
     const Expr* lit = as_wide_string_var(args[0]);
     if (!lit || lit->var->ty->base->chr != 4) return;
     String s;
-    for (usize i = 0; i + 4 < lit->var->data.size(); i += 4) {
+    for (usize i = 0; i + 4 < lit->var->cdata().size(); i += 4) {
         u32 cp;
-        std::memcpy(&cp, &lit->var->data[i], 4);
+        std::memcpy(&cp, &lit->var->data()[i], 4);
         put_utf8(s, cp);
     }
     format_call(name, args, loc, nullptr, nullptr, &s);
@@ -3001,6 +3012,21 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
         if (a.size() > at && !constant_int(cast(rvalue(a[at]), long_type), &o)) o = 5;
         return o == 5;
     };
+    constexpr bool a64 = arch_info.arch == Arch::A64;
+    auto order = [&](Vec<Expr*> ops, usize at, usize fail = 0) {
+        if (!a64 || op.starts_with("__sync_")) return ops;
+        i64 o = 5, f = 0;
+        if (a.size() > at && !constant_int(cast(rvalue(a[at]), long_type), &o)) o = 5;
+        if (fail && a.size() > fail && !constant_int(cast(rvalue(a[fail]), long_type), &f)) f = 5;
+        ops.push_back(int_lit((o & 7) | (f & 7) << 3, long_type, loc));
+        return ops;
+    };
+    if (a64 && kind == ThreadFence && !a.empty() && !seq_cst(0)) {
+        i64 o = 5;
+        constant_int(cast(rvalue(a[0]), long_type), &o);
+        bool acquire = o == 1 || o == 2;
+        return cast(comma(cast(a[0], void_type), asm_op(o ? AsmOp::Mfence : AsmOp::Barrier, acquire, {})), void_type);
+    }
     if (kind == ThreadFence || kind == SignalFence) {
         bool full = kind == ThreadFence && (a.empty() || seq_cst(0));
         Expr* seq = a.empty() ? nullptr : cast(a[0], void_type);
@@ -3166,30 +3192,30 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
         fatal(loc, "{}: this atomic operand type is not supported by FTLC yet", name);
     }
     if (kind == Load) {
-        Expr* r = as_t(asm_op(AsmOp::AtomicLoad, w, {int_lit(0, long_type, loc), addr}));
+        Expr* r = as_t(asm_op(AsmOp::AtomicLoad, w, order({int_lit(0, long_type, loc), addr}, by_ptr ? 2 : 1)));
         if (by_ptr) return cast(comma(seq, assign(deref(rvalue(arg_at(a, 1)), loc), r)), void_type);
         return comma(seq, r);
     }
     if (kind == Store) {
-        bool sc = seq_default && seq_cst(2);
+        bool sc = !a64 && seq_default && seq_cst(2);
         Expr* v = op == "__sync_lock_release" ? cast(int_lit(0, int_type, loc), t) : val(1);
-        Expr* st = asm_op(sc ? AsmOp::AtomicXchg : AsmOp::AtomicStore, w, {int_lit(0, long_type, loc), addr, v});
+        Expr* st = asm_op(sc ? AsmOp::AtomicXchg : AsmOp::AtomicStore, w, order({int_lit(0, long_type, loc), addr, v}, 2));
         return cast(comma(seq, st), void_type);
     }
     if (kind == TestAndSet) {
-        Expr* old = asm_op(AsmOp::AtomicXchg, 1, {int_lit(0, long_type, loc), addr, int_lit(1, long_type, loc)});
+        Expr* old = asm_op(AsmOp::AtomicXchg, 1, order({int_lit(0, long_type, loc), addr, int_lit(1, long_type, loc)}, 1));
         return comma(seq, cast(as_t(old), bool_type));
     }
     if (kind == Clear) {
-        bool sc = seq_cst(1);
+        bool sc = !a64 && seq_cst(1);
         Expr* st = asm_op(
             sc ? AsmOp::AtomicXchg : AsmOp::AtomicStore, 1,
-            {int_lit(0, long_type, loc), addr, int_lit(0, long_type, loc)}
+            order({int_lit(0, long_type, loc), addr, int_lit(0, long_type, loc)}, 1)
         );
         return cast(comma(seq, st), void_type);
     }
     if (kind == Exchange) {
-        Expr* r = as_t(asm_op(AsmOp::AtomicXchg, w, {int_lit(0, long_type, loc), addr, val(1)}));
+        Expr* r = as_t(asm_op(AsmOp::AtomicXchg, w, order({int_lit(0, long_type, loc), addr, val(1)}, by_ptr ? 3 : 2)));
         if (op == "__atomic_exchange")
             return cast(comma(seq, assign(deref(rvalue(arg_at(a, 2)), loc), r)), void_type);
         return comma(seq, r);
@@ -3207,7 +3233,7 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
         if (k == 1) x = bin(ExprKind::Sub, long_type, int_lit(0, long_type, loc), x);
         static const AsmOp kinds[] = {AsmOp::AtomicXadd, AsmOp::AtomicXadd, AsmOp::AtomicAnd, AsmOp::AtomicOr,
             AsmOp::AtomicXor, AsmOp::AtomicNand};
-        Expr* old = as_t(asm_op(kinds[k], w, {int_lit(0, long_type, loc), addr, x}));
+        Expr* old = as_t(asm_op(kinds[k], w, k == 5 ? Vec<Expr*>{int_lit(0, long_type, loc), addr, x} : order({int_lit(0, long_type, loc), addr, x}, 2)));
         if (kind == FetchOp) return comma(seq, old);
         Expr* nv = t->is_ptr() || k <= 1
             ? cast(bin(ek[k], ulong_type, cast(old, ulong_type), cast(var_ref(v, loc), ulong_type)), t)
@@ -3231,7 +3257,7 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
         seq = comma(seq, assign(var_ref(ev, loc), val(1)));
     }
     Var* old = new_temp(t, loc);
-    Expr* cas = asm_op(AsmOp::AtomicCas, w, {var_ref(ev, loc), addr, val(2)});
+    Expr* cas = asm_op(AsmOp::AtomicCas, w, order({var_ref(ev, loc), addr, val(2)}, gcc ? 4 : 3, gcc ? 5 : 4));
     seq = comma(seq, assign(var_ref(old, loc), cast(cas, t)));
     if (kind == CasOld) return comma(seq, as_t(var_ref(old, loc)));
     Var* ok = new_temp(bool_type, loc);
@@ -3296,13 +3322,13 @@ Expr* Parser::minmax_call(StringView name, bool adl, SrcLoc loc) {
     bool fast = name[0] != 'm';
     if (!fast && a.size() == 2 && a[0]->kind != ExprKind::InitList && a[1]->kind != ExprKind::InitList) {
         if (!explicit_t) check_minmax_deduction(name, a, loc);
-        auto decl = [](const Expr* e) { return Types::unqual(e->ty->bf_of ? e->ty->bf_of : e->ty); };
+        auto decl = [](const Expr* e) { return Types::unqual(e->ty->bf_of() ? e->ty->bf_of() : e->ty); };
         fast = a[0]->ty->is_arith() && a[1]->ty->is_arith()
             && (explicit_t ? explicit_t->is_arith() : same_type(decl(a[0]), decl(a[1])));
         if (fast && !explicit_t) explicit_t = decl(a[0]);
     }
     if (!fast && !explicit_t && a[0]->kind == ExprKind::InitList && !a[0]->args().empty() && !in_template_code()) {
-        auto decl = [&](Expr* e) { return Types::unqual(e->ty->bf_of ? e->ty->bf_of : decayed_type(e)); };
+        auto decl = [&](Expr* e) { return Types::unqual(e->ty->bf_of() ? e->ty->bf_of() : decayed_type(e)); };
         Expr* first = a[0]->args()[0];
         for (Expr* x : a[0]->args())
             if (first->kind != ExprKind::InitList && x->kind != ExprKind::InitList && !same_type(decl(x), decl(first)))
@@ -3325,6 +3351,7 @@ Expr* Parser::minmax_call(StringView name, bool adl, SrcLoc loc) {
     bool addr = amp_pos_ && amp_pos_ <= at && at - amp_pos_ < 8;
     for (usize k = amp_pos_; addr && k < at; ++k)
         addr = toks_[k].kind == Tok::LParen || toks_[k].kind == Tok::ColonColon || toks_[k].sym == S_std;
+    bool object = addr;
     if (ref_return_ctx_ && !addr && name[0] == 'm') {
         usize s = at;
         while (s >= 2 && toks_[s - 1].kind == Tok::ColonColon && toks_[s - 2].kind == Tok::Ident) s -= 2;
@@ -3339,7 +3366,15 @@ Expr* Parser::minmax_call(StringView name, bool adl, SrcLoc loc) {
             }
         Tok after = peek().kind;
         addr = (s == ret_at_ || s == arm[0] || s == arm[1]) && (after == Tok::Semi || after == Tok::Colon);
+        Tok before = toks_[s - 1].kind;
+        object = addr || before == Tok::LParen || before == Tok::Comma || before == Tok::Question || before == Tok::Colon;
     }
+    if (object)
+        for (Expr*& x : a) {
+            Var* v = folded_object(x);
+            x = v ? use_var(v, x->loc) : lvalue_node(x);
+            lvalue |= x->is_lvalue();
+        }
     return finish_minmax(name, explicit_t, a, loc, addr || lvalue);
 }
 
@@ -3361,7 +3396,7 @@ Expr* Parser::finish_minmax(StringView name, Type* explicit_t, Vec<Expr*>& a, Sr
         Expr* list = a[0];
         if (list->args().empty()) fatal(loc, "empty initializer list");
         Type* t = explicit_t ? Types::unqual(explicit_t) : decayed_type(list->args()[0]);
-        auto decl = [&](Expr* e) { return Types::unqual(e->ty->bf_of ? e->ty->bf_of : decayed_type(e)); };
+        auto decl = [&](Expr* e) { return Types::unqual(e->ty->bf_of() ? e->ty->bf_of() : decayed_type(e)); };
         for (Expr* x : list->args())
             if (!explicit_t && !in_template_code() && !same_type(decl(x), decl(list->args()[0])))
                 fatal(x->loc, "no matching function for call to '{}': the list's elements are '{}' and '{}'",
@@ -3407,8 +3442,6 @@ Expr* Parser::finish_minmax(StringView name, Type* explicit_t, Vec<Expr*>& a, Sr
         for (Expr*& e : a)
             if (is_sf(rvalue(e)->ty)) e = cast(rvalue(e), double_type);
     bool ref = cxx() && name[0] == 'm' && a.size() == 2 && addr;
-    if (ref)
-        for (Expr*& x : a) x = x->bit_width ? rvalue(x) : x;
     if (ref || a.size() != 2 || !a[0]->ty->is_arith() || !a[1]->ty->is_arith()) {
         Expr* x = arg_at(a, 0);
         Expr* y = arg_at(a, 1);
@@ -3416,8 +3449,8 @@ Expr* Parser::finish_minmax(StringView name, Type* explicit_t, Vec<Expr*>& a, Sr
         if (ref && a.size() == 2 && x->ty->is_arith() && y->ty->is_arith()) {
             Expr* pre = nullptr;
             for (Expr** e : {&x, &y})
-                if ((*e)->is_lvalue() && is_pure(*e)) continue;
-                else if (!(*e)->is_lvalue()) {
+                if (bool object = (*e)->is_lvalue() && !(*e)->bit_width; object && is_pure(*e)) continue;
+                else if (!object) {
                     Var* v = new_temp(Types::unqual(t), loc);
                     pre = comma(pre, assign(var_ref(v, loc), *e));
                     *e = var_ref(v, loc);
@@ -3875,9 +3908,9 @@ Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc l
                 || deleted_specs_.contains(f))
                 continue;
             bool same = true;
-            for (usize i = 0; i < 2; ++i) {
+            for (usize i = 0; same && i < 2; ++i) {
                 Type* pt = f->ty->params[f->hidden + i];
-                same &= ((pt->kind != TypeKind::Ref || pt->copy_in) && same_type(Types::unqual(unref(pt)), Types::unqual(a[i]->ty)))
+                same = ((pt->kind != TypeKind::Ref || pt->copy_in) && same_type(Types::unqual(unref(pt)), Types::unqual(a[i]->ty)))
                     || (pt->kind == TypeKind::Ref
                     && (same_type(Types::unqual(pt->base), Types::unqual(a[i]->ty))
                         || (own_only && pt->base->is_class() && a[i]->ty->is_class() && is_base_of(pt->base, a[i]->ty, nullptr)))
@@ -3920,6 +3953,9 @@ Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc l
                 && (!trait_value("is_move_constructible", {et}) || !trait_value("is_move_assignable", {et}))))
             fatal(loc, "no matching function for call to 'swap'");
     }
+    StringView in = fn_ && fn_->inst_of ? interner().name(fn_->inst_of->name) : StringView();
+    if (cxx() && ty->is_class() && a.size() == 2 && in != "__ranges_swap" && in != "__ftl_iswap_deref")
+        if (Func* f = swap_specialization(ty)) return call_func(f, std::move(a), loc);
     if (cxx() && ty->is_class() && ty->sd && ty->sd->tmpl && ty->sd->tmpl->runtime && a.size() == 2
         && same_type(ty, a[1]->ty)) {
         if (is_vector_template(ty->sd->tmpl) || is_hook(ty->sd->tmpl->name, HookId::lib_astring)) {

@@ -63,6 +63,17 @@ extern thread_local jmp_buf* worker_fatal_jmp;
 void report_worker_fatal();
 
 void prefault(void* p, usize bytes);
+class SmallPages {
+   public:
+    explicit SmallPages(bool on);
+    ~SmallPages();
+    SmallPages(const SmallPages&) = delete;
+    SmallPages& operator=(const SmallPages&) = delete;
+    void keep(void* p, usize bytes) const;
+
+   private:
+    bool on_;
+};
 inline Vec<u32> iota_order(usize n) {
     Vec<u32> order(n);
     std::iota(order.begin(), order.end(), 0u);
@@ -80,6 +91,12 @@ inline usize thread_count(usize items, u64 work) {
 }
 
 void parallel_for_erased(const Vec<u32>& order, u64 work, void (*fn)(void*, u32), void* ctx);
+void parallel_team_erased(usize threads, u64 work, void (*fn)(void*), void* ctx);
+template <class F>
+void parallel_team(usize threads, u64 work, F&& fn) {
+    auto call = [](void* c) { (*static_cast<std::remove_reference_t<F>*>(c))(); };
+    parallel_team_erased(threads, work, call, const_cast<void*>(static_cast<const void*>(&fn)));
+}
 template <class F>
 void parallel_for(const Vec<u32>& order, u64 work, F&& fn) {
     auto call = [](void* c, u32 i) { (*static_cast<std::remove_reference_t<F>*>(c))(i); };

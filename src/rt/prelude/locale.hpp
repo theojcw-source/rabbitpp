@@ -293,10 +293,10 @@ template <class C, class OutIt, class T> OutIt __ftl_put_int(OutIt s, ios_base& 
 template <class C, class OutIt, class T> OutIt __ftl_put_flt(OutIt s, ios_base& f, C fill, T v) {
   constexpr bool ld = is_same_v<T, long double>;
   char sb[64], *b = sb;
-  int n = __ftl_fmt_float(b, sizeof sb, ld ? 0 : (double)v, ld ? v : 0, ld, f.flags(), f.precision());
+  int n = __ftl_od_fmt_float(b, sizeof sb, ld ? 0 : (double)v, ld ? v : 0, ld, f.flags(), f.precision());
   if (n >= (int)sizeof sb) {
     b = (char*)malloc((unsigned long)n + 1);
-    __ftl_fmt_float(b, n + 1, ld ? 0 : (double)v, ld ? v : 0, ld, f.flags(), f.precision());
+    __ftl_od_fmt_float(b, n + 1, ld ? 0 : (double)v, ld ? v : 0, ld, f.flags(), f.precision());
   }
   s = __ftl_put_num(s, f, fill, b, n, true);
   if (b != sb) free(b);

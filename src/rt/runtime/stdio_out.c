@@ -121,53 +121,110 @@ void __ftl_statics_register(long* seq, void (*fn)(void)) {
   __ftl_static_seq_p = seq;
   __ftl_statics_hook = fn;
 }
-unsigned long* __ftl_prof_live;
+unsigned long long* __ftl_prof_live;
 int __ftl_prof_lock;
-void __ftl_prof_thread(unsigned long* c, long n) {
+static unsigned long long __ftl_prof_enter(void) {
+  unsigned long long all = ~0ull, old = 0;
+  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, (long)&old, 8);
   __ftl_spin_lock(&__ftl_prof_lock);
+  return old;
+}
+static void __ftl_prof_leave(unsigned long long old) {
+  __ftl_spin_unlock(&__ftl_prof_lock);
+  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&old, 0, 8);
+}
+void __ftl_prof_thread(unsigned long long* c, long n) {
+  unsigned long long mask = __ftl_prof_enter();
   c[n] = (unsigned long)__ftl_prof_live;
   __ftl_prof_live = c;
-  __ftl_spin_unlock(&__ftl_prof_lock);
+  __ftl_prof_leave(mask);
 }
-void __ftl_prof_thread_exit(unsigned long* c, unsigned long* total, long n) {
-  __ftl_spin_lock(&__ftl_prof_lock);
+void __ftl_prof_thread_exit(unsigned long long* c, unsigned long long* total, long n) {
+  unsigned long long mask = __ftl_prof_enter();
   for (long i = 0; i < n; i++) total[i] += c[i], c[i] = 0;
-  for (unsigned long** p = &__ftl_prof_live; *p; p = (unsigned long**)&(*p)[n])
+  for (unsigned long long** p = &__ftl_prof_live; *p; p = (unsigned long long**)&(*p)[n])
     if (*p == c) {
-      *p = (unsigned long*)c[n];
+      *p = (unsigned long long*)(unsigned long)c[n];
       break;
     }
-  __ftl_spin_unlock(&__ftl_prof_lock);
+  __ftl_prof_leave(mask);
 }
 unsigned long __ftl_auxval(unsigned long type);
-void __ftl_prof_write(const char* desc, long d, unsigned long* total, long n, const char* path) {
+void __ftl_prof_write(const char* desc, long d, unsigned long long* total, long n, const char* path) {
   const char* env = getenv("FTLC_PROFILE");
   if (env && *env && !__ftl_auxval(23)) path = env;
-  long size = d + n * 8, got = 0, k, pl = strlen(path);
-  if (pl > 4096) return;
+  long size = d + n * 8, got = 0, k, pl = strlen(path), fd, atomic = 0;
   char* buf = (char*)__builtin_syscall(__FTL_NR_mmap, 0, size + 1, 3, 0x22, -1, 0);
   char tmp[4096 + 32];
   if ((long)buf < 0) return;
-  long fd = __builtin_syscall(__FTL_NR_openat, -100, path, 0);
-  while (fd >= 0 && got <= size && (k = __builtin_syscall(__FTL_NR_read, fd, buf + got, size + 1 - got)) > 0) got += k;
-  if (fd >= 0) __builtin_syscall(__FTL_NR_close, fd);
+#ifdef __linux__
+  for (;;) {
+    long whole[4] = {1, 0, 0, 0}, st[32], now[32];
+    while ((fd = __builtin_syscall(__FTL_NR_openat, -100, path, 0102 | 02000000, 0644)) == -4) {}
+    if (fd < 0) return;
+    while (__builtin_syscall(__FTL_NR_fcntl, fd, 38, (long)whole) == -4) {}
+    if (__builtin_syscall(__FTL_NR_fstat, fd, (long)st) != 0 || (((unsigned*)st)[__FTL_STAT_MODE_WORD] & 0170000) != 0100000) break;
+    k = __builtin_syscall(__FTL_NR_newfstatat, -100, (long)path, (long)now, 0x100);
+    if (k == 0 && (((unsigned*)now)[__FTL_STAT_MODE_WORD] & 0170000) == 0120000) break;
+    if (k == 0 && now[0] == st[0] && now[1] == st[1]) {
+      atomic = pl <= 4096;
+      break;
+    }
+    __builtin_syscall(__FTL_NR_close, fd);
+  }
+#else
+  fd = __builtin_syscall(__FTL_NR_openat, -100, path, 0102 | 02000000, 0644);
+  if (fd < 0) return;
+#endif
+  while (got <= size && ((k = __builtin_syscall(__FTL_NR_read, fd, buf + got, size + 1 - got)) > 0 || k == -4)) got += k > 0 ? k : 0;
   int same = got == size && memcmp(buf, desc, d) == 0;
-  unsigned long* c = (unsigned long*)(buf + d);
+  unsigned long long* c = (unsigned long long*)(buf + d);
   memcpy(buf, desc, d);
   for (long i = 0; i < n; i++) c[i] = (same ? c[i] : 0) + total[i];
-  for (unsigned long* t = __ftl_prof_live; t; t = (unsigned long*)t[n])
+  for (unsigned long long* t = __ftl_prof_live; t; t = (unsigned long long*)(unsigned long)t[n])
     for (long i = 0; i < n; i++) c[i] += t[i];
-  memcpy(tmp, path, pl);
-  memcpy(tmp + pl, ".tmp", 4);
-  k = pl + 4;
-  for (long v = __builtin_syscall(__FTL_NR_getpid); v; v /= 10) tmp[k++] = (char)('0' + v % 10);
-  tmp[k] = 0;
-  fd = __builtin_syscall(__FTL_NR_openat, -100, tmp, 01101, 0644);
-  if (fd < 0) return;
-  for (got = 0; got < size && (k = __builtin_syscall(__FTL_NR_write, fd, buf + got, size - got)) > 0;) got += k;
+  long out = fd;
+  if (atomic) {
+    memcpy(tmp, path, pl);
+    memcpy(tmp + pl, ".tmp", 5);
+    out = __builtin_syscall(__FTL_NR_openat, -100, tmp, 01101 | 02000000, 0644);
+    if (out < 0) atomic = 0, out = fd;
+  }
+  if (!atomic) {
+    if (!same) __builtin_syscall(__FTL_NR_ftruncate, fd, 0);
+    __builtin_syscall(__FTL_NR_lseek, fd, 0, 0);
+  }
+  for (got = 0; got < size && ((k = __builtin_syscall(__FTL_NR_write, out, buf + got, size - got)) > 0 || k == -4);) got += k > 0 ? k : 0;
+  if (atomic) {
+    __builtin_syscall(__FTL_NR_close, out);
+    if (got != size || __builtin_syscall(__FTL_NR_renameat2, -100, tmp, -100, path, 0) != 0)
+      __builtin_syscall(__FTL_NR_unlinkat, -100, tmp, 0);
+  }
   __builtin_syscall(__FTL_NR_close, fd);
-  if (got != size || __builtin_syscall(__FTL_NR_renameat2, -100, tmp, -100, path, 0) != 0)
-    __builtin_syscall(__FTL_NR_unlinkat, -100, tmp, 0);
+}
+void __ftl_prof_flush(const char* desc, long d, unsigned long long* total, long n, const char* path) {
+  unsigned long long mask = __ftl_prof_enter();
+  for (unsigned long long* t = __ftl_prof_live; t; t = (unsigned long long*)(unsigned long)t[n])
+    for (long i = 0; i < n; i++) total[i] += t[i], t[i] = 0;
+  const char* env = getenv("FTLC_PROFILE");
+  if (env && *env && !__ftl_auxval(23)) path = env;
+  long fd = __builtin_syscall(__FTL_NR_openat, -100, path, 0101 | 02000000, 0644);
+  if (fd >= 0) {
+    __builtin_syscall(__FTL_NR_close, fd);
+    __ftl_prof_write(desc, d, total, n, path);
+  } else {
+    const char* part[] = {"ftlc: cannot write the profile ", path, ": ", strerror((int)-fd), "\n"};
+    for (int i = 0; i < 5; i++) __builtin_syscall(__FTL_NR_write, 2, part[i], strlen(part[i]));
+  }
+  for (long i = 0; i < n; i++) total[i] = 0;
+  __ftl_prof_leave(mask);
+}
+void __ftl_prof_fork(unsigned long long* c, unsigned long long* total, long n, int child) {
+  if (!child) return;
+  __ftl_prof_lock = 0;
+  __ftl_prof_live = c;
+  for (long i = 0; i < n; i++) total[i] = c[i] = 0;
+  c[n] = 0;
 }
 void __ftl_exit(int code) {
   if (__ftl_statics_hook) {
@@ -626,7 +683,7 @@ static int __ftl_scaled_round(unsigned long mant, int e2, int j, unsigned long* 
       *r = lo;
       return 1;
     }
-    if (-e2 >= 128) return 0;
+    if (-e2 >= 128) return *r = 0, 1;
     unsigned long hi, lo;
     hi = __ftl_mul128(mant, __ftl_p10x[j], &lo);
     return __ftl_round_shift(hi, lo, -e2, r);
@@ -642,35 +699,65 @@ static int __ftl_scaled_round(unsigned long mant, int e2, int j, unsigned long* 
   *r = q;
   return 1;
 }
-static int __ftl_fast_digits(double x, int P, unsigned long* r, int* ex) {
-  if (!(x >= 1e-5 && x < 9.2e18) || P < 1 || P > 17 || __ftl_fmt_rmode) return 0;
-  unsigned long bits = *(unsigned long*)&x;
-  unsigned long mant = (bits & 4503599627370495UL) | 4503599627370496UL;
-  int e2 = (int)((bits >> 52) & 2047) - 1075;
-  int X = 0;
-  if (x >= 1.0) {
-    X = (((int)((bits >> 52) & 2047) - 1023) * 1233) >> 12;
-    if (X < 18 && x >= __ftl_p10[X + 1]) X++;
-  } else {
-    int m = 1;
-    for (;; m++) {
-      unsigned long hi, lo;
-      hi = __ftl_mul128(mant, __ftl_p10x[m], &lo);
-      int k = -e2;
-      int ge = k >= 64 ? (hi >> (k - 64)) != 0 : (hi != 0 || (lo >> k) != 0);
-      if (ge) break;
-    }
-    X = -m;
+__attribute__((always_inline)) static int __ftl_mul_pow10(unsigned long c, int ec, int j, unsigned long* r) {
+  static const union { char s[545]; unsigned long w[68]; } tb = {
+  "\xd0\x38\x82\x47\x97\xb8\x00\xfd\xb4\x22\x55\x95\x98\xb0\x20\x89\xca\xc6\x9a\xc7\x17\xfe\x70\xab\x06\xf4\xaa\x48\x0a\x63\xbd\x6d"
+  "\xc9\x22\x5c\x8f\x24\xad\x58\xe8\x68\xff\x9c\x8f\x0f\x40\xb3\xd1\xb5\xc9\xa6\xad\x8f\xac\x71\x9d\xa9\xb4\x3d\x60\xc3\x3f\x77\x6f"
+  "\xd6\xe1\x32\xcf\xcd\x5f\x60\xd5\x64\x0a\x88\x90\x9a\x4a\x1e\xfb\x4f\x98\x48\x38\x6f\xea\x96\x90\x21\x76\xef\x5d\xc8\xd2\xf0\x3f"
+  "\xfc\x60\xbd\x77\xaa\x90\xf4\xc3\x9c\x8a\x06\x11\x44\xfc\xdb\xbe\x3b\x3f\xc6\xd2\xdf\xd4\xc8\x84\x73\xe0\x41\x00\xf4\xd9\xec\x29"
+  "\x93\xa0\x73\xdb\x93\xe0\xf4\xb3\x56\x0f\x69\x65\x67\x21\xed\x59\x26\xf1\xc3\xde\x93\xf8\xe2\xf3\xfa\xcc\xef\xc3\xa3\xdb\x89\x5a"
+  "\xfe\xb8\xed\x1e\xfe\x94\x43\xa5\x28\x88\x65\xee\xb4\x4e\x97\xc2\xbd\x7e\x29\x70\x24\x77\xf9\xdf\xf7\x56\xbc\x93\x2b\x7e\x78\x59"
+  "\xa5\x19\x09\x6b\xba\x60\xc5\x97\x1a\xd4\x67\xc9\x9f\x87\xcd\xdc\xb6\x31\x31\x65\x55\x25\xb0\xcd\x4d\x79\x06\xcb\x12\xf4\x92\x37"
+  "\xc6\xe2\xbc\xba\x3b\x31\x61\x8b\x15\xa0\x3d\x3b\x4b\xac\x23\x23\xea\x1a\x11\x92\x64\x08\xe5\xbc\x84\xf5\xbc\xa6\x1c\xbb\xf4\x88"
+  "\x00\x00\x00\x00\x00\x00\x00\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x62\xac\xc5\xeb\x78\xad\x00\x00\x00\x00\x00\x00\x00\x00"
+  "\xfd\x25\xe5\x1a\x8e\x4f\x19\xeb\x00\x00\x00\x00\x08\xab\xcf\x5d\x45\x22\x9a\x17\x26\x27\x4f\x9f\x90\x65\x94\x2c\x42\x62\xd7\x01"
+  "\xfb\xf7\xda\x87\x8f\x7a\xe7\xd7\x06\xe9\x7b\xc9\x5e\x74\x33\xdc\x58\xe7\x1b\xa6\x2c\x69\x4d\x92\x56\x9c\x5f\x70\x26\x26\x3c\x59"
+  "\x1d\x51\xa1\x01\x35\xd6\x46\xc6\xb8\x01\x15\x54\xfd\xe1\x81\xb2\xc2\xc5\x9b\x5b\x92\x86\x5b\x86\xb2\xa9\x45\xba\x92\x23\x8a\x0b"
+  "\xaa\x17\xe6\x7f\x2b\xa1\x16\xb6\x09\x60\x4d\x31\x6b\x98\x7b\x57\x5b\x9f\x98\xa3\x72\x9a\xc6\xf6\x45\x3d\x27\x57\x9e\x54\xad\x8a"
+  "\x6c\xd1\x12\xbb\xbe\xc6\x38\xa7\xdb\x61\x65\x01\xac\xf8\x28\xb4\x3a\x30\x1f\x97\xdc\xb5\xa0\xe2\x1d\xd6\x0f\x84\x64\xae\x44\x2e"
+  "\x65\x17\xbf\xd6\xf3\xa6\x91\x99\x29\xef\xa8\xe0\xa1\x6d\xca\xac\x2c\x84\x57\xa6\x10\xef\x1f\xd0\x85\x2d\x43\xb0\x69\x75\x2b\x2d"
+  "\xb2\x7e\x63\x55\x34\xe3\x07\x8d\xe8\xe1\x23\x64\x7b\x48\x0b\xdb\x2c\xdd\xac\x03\x40\xe4\x21\xbf\xc3\x56\xbd\xe6\x63\x0a\x47\xe0"
+  "\x75\xe3\xcc\xf2\x29\x2f\x84\x81\x40\x66\xd4\x00\x83\x15\xa1\xe6\x6a\xee\xf0\x9b\x3b\x02\x87\xaf\xb4\x80\x86\x7f\x7c\xad\x8f\xeb"};
+  unsigned i = (unsigned)(j + 320) / 20, k = (unsigned)(j + 320) - i * 20;
+  unsigned long f = __ftl_p10x[k], h0, h1, w1, w2, a;
+  int z = __builtin_clzll(f);
+  f <<= z;
+  if (i == 16) w2 = __ftl_mul128(c, f >> 1, &w1);
+  else {
+    h1 = __ftl_mul128(tb.w[2 * i], f, &h0);
+    a = __builtin_ftl_mulhi_u64(tb.w[2 * i + 1], f);
+    h0 += a, h1 += h0 < a;
+    w2 = __ftl_mul128(c, h1, &w1);
+    a = __builtin_ftl_mulhi_u64(c, h0);
+    w1 += a, w2 += w1 < a;
   }
+  w1 += 2, w2 += w1 < 2;
+  int s = z - 65 - ec - ((((int)i * 20 - 320) * 217706) >> 16);
+  a = w2 >> (s - 1);
+  *r = (a + 1) >> 1;
+  if (w1 > 2 || (w2 & ((1UL << (s - 1)) - 1)) || !(a & 1)) return 1;
+  *r &= ~1UL;
+  return j >= -22 && j <= 26;
+}
+__attribute__((noinline)) static unsigned long __ftl_fast_digits(double x, int P, int* ex) {
+  unsigned long bits = *(unsigned long*)&x, c = bits << 11;
+  int be = (int)(bits >> 52);
+  if (be >= 2047 || P < 1 || P > 18 || __ftl_fmt_rmode) return 0;
+  if (be) c |= 1UL << 63, be -= 1023;
+  else {
+    if (!c) return 0;
+    int z = __builtin_clzll(c);
+    c <<= z, be = -1022 - z;
+  }
+  long l = ((long)be << 20) + (long)(c << 1 >> 44);
+  int X = (int)((l * (1292913986L + (l < 0))) >> 52);
   unsigned long v;
-  if (!__ftl_scaled_round(mant, e2, P - 1 - X, &v)) return 0;
-  if (v >= __ftl_p10x[P]) {
-    v = __ftl_p10x[P - 1];
-    X++;
+  for (;; X++) {
+    if (!__ftl_mul_pow10(c, be - 63, P - 1 - X, &v)) return 0;
+    if (v < __ftl_p10x[P]) break;
   }
-  *r = v;
   *ex = X;
-  return 1;
+  return v;
 }
 static int __ftl_exp_out(char* buf, int n, int x, int upper) {
   buf[n++] = upper ? 'E' : 'e';
@@ -685,8 +772,75 @@ static int __ftl_exp_out(char* buf, int n, int x, int upper) {
 static __thread char __ftl_ldg[22000];
 static __thread unsigned int __ftl_lbig[2500];
 #define __FTL_LD_PREC 16510
+static int __ftl_mulhi_128(const unsigned long* a, const unsigned long* b, unsigned long* r) {
+  unsigned long l, h = __ftl_mul128(a[0], b[0], &l);
+  unsigned long x = __builtin_ftl_mulhi_u64(a[0], b[1]), y = __builtin_ftl_mulhi_u64(a[1], b[0]);
+  l += x, h += l < x;
+  l += y, h += l < y;
+  int z = !(h >> 63);
+  r[0] = h << z | (l >> 63 & (unsigned long)z), r[1] = l << z;
+  return z;
+}
+static int __ftl_ld_pow10(int q, unsigned long* g) {
+  static const unsigned long coarse[24][2] = {
+    {11470498431835514044UL, 17139446556816932568UL}, {13395185797904429922UL, 13680578861542713059UL},
+    {15642825255298684824UL, 12172666691698088780UL}, {18267606411707362315UL, 5787944831801041715UL},
+    {10666405798403203685UL, 5426243050445487622UL}, {12456170785822824913UL, 17024100792902734033UL},
+    {14546248621894116172UL, 5137266535116401280UL}, {16987030172288948933UL, 1375117128819910938UL},
+    {9918680808189048078UL, 7819283672493662453UL}, {11582981601483942177UL, 7935200802038852296UL},
+    {13526543032773672749UL, 7875289095414864909UL}, {15796223521069679172UL, 9567444198680456828UL},
+    {9223372036854775808UL, 0UL}, {10771003792996955091UL, 12099655457766806583UL},
+    {12578319756070083561UL, 9730745556445007669UL}, {14688893526229184641UL, 13742729710737984311UL},
+    {17153610117183879308UL, 3260730320187665276UL}, {10015946385850402121UL, 2176409716387047111UL},
+    {11696567815043613180UL, 17338427607494047961UL}, {13659188396334284141UL, 6226056361651926556UL},
+    {15951126056533488631UL, 10784451562526769944UL}, {9313819206846331861UL, 17450973772354206882UL},
+    {10876627507095459665UL, 9839409379426382903UL}, {12701666555986589159UL, 6411153208814839495UL},
+  };
+  static const unsigned long mid[16][2] = {
+    {9223372036854775808UL, 0UL}, {9313225746154785156UL, 4611686018427387904UL},
+    {9403954806578300063UL, 13833071299956122020UL}, {9495567745759798747UL, 8729779031470891258UL},
+    {9588073174409622174UL, 280014188641050032UL}, {9681479787123295682UL, 831516194300602802UL},
+    {9775796363198734982UL, 10447019433382447171UL}, {9871031767461413346UL, 4908902581746016003UL},
+    {9967194951097567535UL, 9420804127960246896UL}, {10064294952495520794UL, 1932195658189984910UL},
+    {10162340898095201970UL, 15783789013848285672UL}, {10261342003245940623UL, 6273243709394548296UL},
+    {10361307573072618726UL, 2394313059052595122UL}, {10462247003350260393UL, 3174449349275028492UL},
+    {10564169781387141817UL, 2031245877620465631UL}, {10667085486916504429UL, 2667597439137445775UL},
+  };
+  int n = q + 5376, f = n % 28, i = n / 28 % 16;
+  const unsigned long* c = coarse[n / 448];
+  g[0] = c[0], g[1] = c[1];
+  if (i) __ftl_mulhi_128(c, mid[i], g);
+  if (f) {
+    unsigned long p[2] = {1, 0};
+    for (int k = 0; k < f; k++) p[0] *= 5;
+    p[0] <<= __builtin_clzl(p[0]);
+    __ftl_mulhi_128(g, p, g);
+  }
+  return (int)((q * 3652498566964L) >> 40);
+}
+unsigned long __ftl_div128(unsigned long n1, unsigned long n0, unsigned long d, unsigned long* r);
+static int __ftl_ld_scale(unsigned long m, int e2, unsigned long* hl, unsigned long* half) {
+  unsigned long g[2], l, h;
+  int K = 36 - (int)(((e2 + 63) * 330985980542L) >> 40), s = 63 - e2 - __ftl_ld_pow10(K, g);
+  h = __ftl_mul128(m, g[0], &l);
+  unsigned long x = __builtin_ftl_mulhi_u64(m, g[1]);
+  l += x, h += l < x;
+  if (s) l = l >> s | h << (64 - s), h >>= s;
+  *half = g[0] >> (1 + s);
+  hl[0] = __ftl_div128(h, l, 10000000000000000000UL, &hl[1]);
+  return K;
+}
 __attribute__((noinline)) static int __ftl_gen_exact(unsigned long m, int e2, int fix, int P, int ld, int* X,
                                                      char** ds) {
+  if (!ld && !__ftl_fmt_rmode && fix && P && P <= 19 && e2 < 0 && e2 >= -52) {
+    unsigned long ip = m >> -e2, r, lo, hi = __ftl_mul128(m & ((1UL << -e2) - 1), __ftl_p10x[P], &lo);
+    __ftl_round_shift(hi, lo, -e2, &r);
+    if (r >= __ftl_p10x[P]) r = 0, ip++;
+    int n = __ftl_u64_dec(ip, __ftl_dg);
+    *X = n - 1;
+    for (int i = n + P; i-- > n; r /= 10) __ftl_dg[i] = (char)('0' + r % 10);
+    return n + P;
+  }
   char* dg = __ftl_dg;
   unsigned int* big = __ftl_big;
   if (P > (ld ? __FTL_LD_PREC : 1100)) P = ld ? __FTL_LD_PREC : 1100;
@@ -711,7 +865,7 @@ __attribute__((always_inline)) static int __ftl_gen(double x, unsigned long m, i
   *X = 0;
   *ds = __ftl_dg;
   if (!m) return 0;
-  if (!ld && !__ftl_fmt_rmode && (fix ? P <= 19 && __ftl_scaled_round(m, e2, P, &r) : __ftl_fast_digits(x, P, &r, X))) {
+  if (!ld && !__ftl_fmt_rmode && (fix ? P <= 19 && __ftl_scaled_round(m, e2, P, &r) : (r = __ftl_fast_digits(x, P, X)) != 0)) {
     int n = r ? __ftl_u64_dec(r, __ftl_dg) : 0;
     if (fix) *X = n - 1 - P;
     return n;
@@ -791,19 +945,23 @@ __attribute__((always_inline)) static void __ftl_put_fmt_real(double v, const st
   __ftl_emit_padded(pre, plen, b, n, width, flags, 1);
   if (need > 4096) __builtin_syscall(__FTL_NR_munmap, (long)b, need);
 }
-__attribute__((always_inline)) int __ftl_fmt_g_short(char* out, double v, int prec, int upper) {
-  int neg = (int)(*(unsigned long*)&v >> 63), P = prec ? prec : 1, X;
+__attribute__((always_inline)) int __ftl_od_g_short(char* out, double v, int prec, int upper) {
+  int neg = (int)(*(unsigned long*)&v >> 63), e = upper & 1, P = (int)((unsigned)prec + (unsigned)e), X;
   unsigned long r;
+  if (!P) P = 1;
   if (neg) v = -v, *out++ = '-';
-  if (v == 0) return *out = '0', neg + 1;
-  if (P > 17 || fegetround() || !__ftl_fast_digits(v, P, &r, &X)) return -1;
-  int sci = X >= P || X < -4;
-  while (P > 1 && r % 10 == 0) r /= 10, P--;
+  if (v == 0 && !e) return *out = '0', neg + 1;
+  if (P > 18 || fegetround() || !(r = __ftl_fast_digits(v, P, &X))) return -1;
+  int sci = e || X >= P || X < -4;
+  if (!e) {
+    if (P > 8 && r % 100000000UL == 0) r /= 100000000UL, P -= 8;
+    while (P > 1 && r % 10 == 0) r /= 10, P--;
+  }
   if (sci) {
     __ftl_u64_dec(r, out + 1);
     out[0] = out[1];
     if (P > 1) out[1] = '.';
-    return neg + __ftl_exp_out(out, P > 1 ? P + 1 : 1, X, upper);
+    return neg + __ftl_exp_out(out, P > 1 ? P + 1 : 1, X, upper & ~1);
   }
   if (X >= 0) {
     __ftl_u64_dec(r, out);
@@ -894,8 +1052,8 @@ __attribute__((noinline)) void __ftl_put_fmt_f64(double v, int width, int flags,
   char b[48];
   int n = -1;
   if (!width && !(flags & ~(64 | 512)))
-    n = mode == 'g' ? __ftl_fmt_g_short(b, v, prec < 0 ? 6 : prec, flags & 64)
-                    : mode == 'f' ? __ftl_fmt_f_short(b, v, prec < 0 ? 6 : prec) : -1;
+    n = mode == 'f' ? __ftl_fmt_f_short(b, v, prec < 0 ? 6 : prec)
+                    : __ftl_od_g_short(b, v, prec < 0 ? 6 : prec, (flags & 64) | (mode == 'e'));
   if (n >= 0) __ftl_put_str(b, n);
   else __ftl_put_fmt_real(v, 0, 0, width, flags, prec, mode);
 }

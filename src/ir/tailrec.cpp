@@ -151,6 +151,7 @@ void rotate_loop(Function& f, Block* h) {
         p->succs = {s[0], s[1]};
     }
     for (Block* p : latches) remove_pred(h, p);
+    h->count = h->preds[0]->count;
     Vec<Inst*> phi[2] = {Vec<Inst*>(n, nullptr), Vec<Inst*>(n, nullptr)};
     for (int side = 0; side < 2; ++side) {
         for (Block* p : latches) s[side]->preds.push_back(p);
@@ -264,6 +265,11 @@ bool eliminate_tail_recursion(Function& f, bool summaries) {
     for (auto& s : sites) need_acc |= s.combine != nullptr;
 
     Block* e = f.new_block();
+    if (h->count) {
+        e->count = h->count;
+        for (auto& s : sites) e->count -= min(e->count, s.pred->count);
+        e->count = max<u64>(e->count, 1);
+    }
     Vec<Inst*> args(f.params.size(), nullptr);
     for (usize k = 0; k < h->insts.size();) {
         Inst* i = h->insts[k];

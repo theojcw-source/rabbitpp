@@ -40,7 +40,6 @@ inline constexpr UnsupportedFeature decimal{"C23 decimal floating point (_Decima
     unwind{"GCC's unwinder interface (<unwind.h>: `_Unwind_Backtrace`, `_Unwind_Context`, ...)", false},
     ia32_builtins{"GCC's internal x86 builtins `__builtin_ia32_*`", true, "the <immintrin.h> intrinsics"},
     float80{"`__float80`", false, "long double"},
-    cxx_bessel{"the C++17 Bessel functions (std::cyl_bessel_i, cyl_bessel_j, cyl_bessel_k, cyl_neumann, sph_bessel, sph_neumann)", true},
     gnu_math{"GCC-only math builtins (`__builtin_dremf`, `__builtin_significandf`, `__builtin_pow10`, "
              "`__builtin_gamma`, `__builtin_j0`, `__builtin_lceil` and others)",
              true},

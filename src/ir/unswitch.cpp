@@ -56,6 +56,7 @@ struct Unswitcher {
 
     bool invariant(const Inst* v, int depth) const {
         if (!inside(v->block) || v->op == Op::Const) return true;
+        if (rounding_math && raises_fp_flag(v)) return false;
         if (depth == 0 || !pure_op(v->op) || is_vec_ty(v->ty)) return false;
         return std::all_of(v->ops.begin(), v->ops.end(), [&](const Inst* o) { return invariant(o, depth - 1); });
     }
@@ -169,7 +170,9 @@ struct Unswitcher {
             size += b->insts.size();
             if (size > max_loop_insts) return false;
             for (const Inst* i : b->insts)
-                if (i->op == Op::Alloca || i->op == Op::Syscall || i->op == Op::Call) return false;
+                if (i->op == Op::Alloca || i->op == Op::Syscall
+                    || (i->op == Op::Call && !(i->callee->attrs & FnAttr::Cold)))
+                    return false;
             return true;
         };
         body.clear();
@@ -213,7 +216,7 @@ struct Unswitcher {
                         continue;
                     if (deepest < 0) {
                         compute_loop_depth(f);
-                        for (const Block* x : body) deepest = max(deepest, x->loop_depth);
+                        for (const Block* x : body) deepest = max<i32>(deepest, x->loop_depth);
                     }
                     if (b->loop_depth != deepest) continue;
                     usize copies = 0;
@@ -242,6 +245,9 @@ struct Unswitcher {
         Vec<Vec<Block*>> bmaps(n);
         Vec<ValueMap> vmaps(n);
         UnorderedMap<const Block*, usize> copy_of;
+        Vec<f64> part(n, 1.0 / f64(n));
+        if (f32 s = measured_share(f, term->block, term->block->succs[0]); n == 2 && s >= 0)
+            part[0] = std::clamp(f64(s), 0.01, 0.99), part[1] = 1 - part[0];
         for (usize j = 1; j < n; ++j) {
             bmaps[j].assign(nb, nullptr);
             vmaps[j] = ValueMap(usize(f.next_id));
@@ -250,6 +256,7 @@ struct Unswitcher {
                 Block* c = bmaps[j][b->id];
                 copy_of[c] = j;
                 c->cold = b->cold, c->hint_cold = b->hint_cold, c->in_handler = b->in_handler;
+                if (b->count) c->count = max<u64>(to_count(f64(b->count) * part[j]), 1);
                 for (Block* s : b->succs) {
                     if (inside(s)) continue;
                     usize k = pred_index(s, b);
@@ -258,6 +265,8 @@ struct Unswitcher {
                 }
             }
         }
+        for (Block* b : body)
+            if (b->count) b->count = max<u64>(to_count(f64(b->count) * part[0]), 1);
         Vec<Pair<Pair<Inst*, Block*>, Inst*>> phis;
         for (const LiveOut& u : uses) {
             Inst* v = u.user->ops[u.slot];
@@ -289,6 +298,7 @@ struct Unswitcher {
                 if (decided(t, term, cond, j) >= 0) set_operand(j ? bmaps[j][b->id]->terminator() : t, 0, k);
             }
         }
+        for (Block* c : BlockList(pre->succs)) dedicated_preheader(f, c, pre);
         f.cfg_changed();
     }
 };

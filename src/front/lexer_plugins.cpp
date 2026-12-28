@@ -178,7 +178,11 @@ static void prepend_support(LexResult& out, Vec<Token>& raw) {
             const LexedSupport* lx = support_of(pl);
             u32 base = u32(out.strings.size());
             out.strings.insert(out.strings.end(), lx->strs.begin(), lx->strs.end());
-            for (const Token& x : lx->toks) sup.push_back(support_token(x, at, base));
+            for (const Token& x : lx->toks) {
+                if (x.kind == Tok::Hash && x.line_start)
+                    fatal(at, "the support text of plugin '{}' has a preprocessor directive (name headers in support_headers)", pl->name);
+                sup.push_back(support_token(x, at, base));
+            }
             if (tables)
                 for (const Token& x : lx->tables) sup.push_back(support_token(x, at, 0));
         }
@@ -187,7 +191,7 @@ static void prepend_support(LexResult& out, Vec<Token>& raw) {
             for (const Token& x : sup)
                 if (x.kind == Tok::Ident) out.unit_syms.push_back(x.sym);
         out.exc_coro_words = 0;
-        static const u32 mark = interner().intern("__ftl_support");
+        static const u32 mark = static_name("__ftl_support");
         Token m{};
         m.kind = Tok::Ident, m.sym = mark, m.line = at.line, m.col = at.col;
         m.line_start = true;

@@ -320,7 +320,7 @@ bool Parser::explain_candidates(const Vec<Func*>& cands, Vec<Expr*>& args, const
                     String b;
                     for (usize i = 0; i < td->params.size() && i < bound.size(); ++i)
                         if (bound[i].ty) b += (b.empty() ? " with " : ", ") + pname(i) + " = '" + Types::display(bound[i].ty) + "'";
-                    Vec<Pair<u32, TArg>> bs;
+                    ThinVec<PlainPair<u32, TArg>> bs;
                     pair_params(td->params, bound, bs);
                     usize atom_at = why.pos;
                     String atom = first_false_atom(why.pos, bs, &atom_at);
@@ -467,7 +467,7 @@ void Parser::const_drop_error(Func* f, const Vec<Expr*>& args, usize skip, usize
         Types::display(f->ty->params[sret_count(f) + n - 1]), Types::display(xt));
 }
 
-String Parser::first_false_atom(usize pos, const Vec<Pair<u32, TArg>>& bindings, usize* at) {
+String Parser::first_false_atom(usize pos, const ThinVec<PlainPair<u32, TArg>>& bindings, usize* at) {
     if (pos < user_start_ || pos >= toks_.size()) return "";
     Vec<Pair<usize, usize>> atoms;
     usize from = pos;

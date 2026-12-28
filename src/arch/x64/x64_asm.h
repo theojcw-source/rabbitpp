@@ -122,6 +122,7 @@ class Asm {
         for (int i = 0; i < 8; ++i) w[i] = u8(v >> (i * 8));
         code.commit(8);
     }
+    void patch64(usize at, u64 v) { patch32(at, u32(v)), patch32(at + 4, u32(v >> 32)); }
     void patch32(usize at, u32 v) {
         for (int i = 0; i < 4; ++i) code[at + i] = u8(v >> (i * 8));
     }

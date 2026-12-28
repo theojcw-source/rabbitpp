@@ -628,6 +628,12 @@ int __ftl_rx_compile(const char* pat, long len, int flags, void** out, int* ngro
 }
 
 static int __ftl_rx_isword(int c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+struct __ftl_rxbt {
+  long* rep;
+  int run_pc;
+  const char* run_begin;
+  const char* run_end;
+};
 struct __ftl_rxm {
   struct __ftl_rx* rx;
   const char* base;
@@ -635,7 +641,7 @@ struct __ftl_rxm {
   const char* end;
   int mode, ncap;
   long steps, limit;
-  long* rep;
+  struct __ftl_rxbt* bt;
   long* best;
   int (*keep)(struct __ftl_rxm* M, const char* sp, long* caps);
 };
@@ -983,7 +989,7 @@ static int __ftl_rx_bt(struct __ftl_rxm* M, int pc, const char* sp, long* caps, 
         return M->keep ? M->keep(M, sp, caps) : 1;
       case RX_LOOKEND: *endp = sp; return 1;
       case RX_REP: {
-        long* r = M->rep + 2 * rx->x[pc];
+        long* r = M->bt->rep + 2 * rx->x[pc];
         int greedy = rx->y[pc], body = greedy ? rx->x[pc + 1] : rx->y[pc + 1], out = greedy ? rx->y[pc + 1] : rx->x[pc + 1];
         int res;
         if (!greedy && (res = __ftl_rx_bt(M, out, sp, caps, endp))) return res;
@@ -999,6 +1005,30 @@ static int __ftl_rx_bt(struct __ftl_rxm* M, int pc, const char* sp, long* caps, 
       }
       case RX_JMP: pc = rx->x[pc]; continue;
       case RX_SPLIT: {
+        int first = rx->x[pc], exit = rx->y[pc];
+        if (rx->op[first] <= RX_CLASS && rx->op[first + 1] == RX_JMP && rx->x[first + 1] == pc) {
+          int next = exit;
+          while (rx->op[next] == RX_SAVE) next++;
+          if (rx->op[next] == RX_CHAR && !__ftl_rx_char(rx, first, rx->x[next])) {
+            struct __ftl_rxbt* bt = M->bt;
+            if (bt->run_pc != pc || sp < bt->run_begin || sp > bt->run_end) {
+              const char* p = sp;
+              while (p < M->end && __ftl_rx_char(rx, first, (unsigned char)*p)) {
+                if (++p - sp > M->limit) return -1;
+              }
+              bt->run_pc = pc;
+              bt->run_begin = sp;
+              bt->run_end = p;
+            }
+            long len = bt->run_end - sp;
+            M->steps += len * 3 + 1;
+            if (M->steps > M->limit) return -1;
+            int r = __ftl_rx_bt(M, exit, bt->run_end, caps, endp);
+            if (r) return r;
+            M->steps += len * (next - exit + 1);
+            return M->steps > M->limit ? -1 : 0;
+          }
+        }
         int r = __ftl_rx_bt(M, rx->x[pc], sp, caps, endp);
         if (r) return r;
         pc = rx->y[pc];
@@ -1068,11 +1098,14 @@ static int __ftl_rx_bt(struct __ftl_rxm* M, int pc, const char* sp, long* caps, 
 }
 static int __ftl_rx_btrun(struct __ftl_rxm* M, long* caps, long limit, int per_start, long* best) {
   struct __ftl_rx* rx = M->rx;
+  struct __ftl_rxbt state;
+  M->bt = &state;
   long rbuf[16];
-  M->rep = rx->nrep <= 8 ? rbuf : (long*)__ftl_alloc(rx->nrep * 16);
-  for (int i = 0; i < rx->nrep * 2; i++) M->rep[i] = 0;
+  state.rep = rx->nrep <= 8 ? rbuf : (long*)__ftl_alloc(rx->nrep * 16);
+  for (int i = 0; i < rx->nrep * 2; i++) state.rep[i] = 0;
   M->steps = 0;
   M->limit = limit;
+  state.run_pc = -1;
   int r = 0;
   for (const char* sp = M->start; sp <= M->end; sp++) {
     if (!(M->mode & 1) && rx->hasfirst) {
@@ -1092,7 +1125,7 @@ static int __ftl_rx_btrun(struct __ftl_rxm* M, long* caps, long limit, int per_s
     if (best && best[1] >= 0) r = 1, memcpy(caps, best, M->ncap * 8);
     if (r || (M->mode & 1)) break;
   }
-  if (M->rep != rbuf) free(M->rep);
+  if (state.rep != rbuf) free(state.rep);
   return r;
 }
 int __ftl_rx_exec(void* prog, const char* base, const char* start, const char* end, int mode, long* caps) {

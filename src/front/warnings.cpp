@@ -251,7 +251,7 @@ void Parser::finish_function_warnings(Func* f, Stmt* body, usize body_start, int
         usize lo = SIZE_MAX, end = min(pos_, toks_.size());
         auto named_later = [&](const UnusedCand& c) {
             usize k = c.v->dflt_pos;
-            return c.v->cleanup
+            return c.v->cleanup()
                 || (k >= c.pos && k < end && toks_[k].kind == Tok::Ident && toks_[k].sym == c.v->name);
         };
         Vec<u32> names;
@@ -769,9 +769,9 @@ void Parser::check_sizeof_pointer(Var* v, usize sizeof_at) {
                 int(n.size()), n.data(), v->ty->size);
 }
 
-void Parser::check_reorder(Type* cls, const Vec<Var*>& params, const Vec<MemInitAt>& inits) {
+void Parser::check_reorder(Type* cls, ListRef<Var*> params, const Vec<MemInitAt>& inits) {
     if (in_runtime() || soft_depth > 0 || in_template_code() || !cls->sd) return;
-    const Vec<Field>& fs = cls->sd->fields;
+    const ThinVec<Field>& fs = cls->sd->fields;
     auto index = [&](u32 sym) -> i64 {
         for (usize i = 0; i < fs.size(); ++i)
             if (fs[i].name == sym && !fs[i].anon_of) return i64(i);
@@ -1019,7 +1019,7 @@ int first_use(const Expr* e, const Var* v, const Expr** read) {
             return expr_mentions(e->b, v) || expr_mentions(e->third(), v) ? UseUnsure : UseNone;
         case ExprKind::StmtExpr: return UseUnsure;
         case ExprKind::Call: {
-            const Vec<Type*>* ps = e->fn && e->fn->ty ? &e->fn->ty->params : nullptr;
+            const ThinVec<Type*>* ps = e->fn && e->fn->ty ? &e->fn->ty->params : nullptr;
             const Vec<Expr*>& as = e->cargs();
             for (usize i = 0; i < as.size(); ++i) {
                 bool ref = !ps || (i < ps->size() && (*ps)[i]->kind == TypeKind::Ref);
@@ -1082,7 +1082,7 @@ void Parser::check_uninitialized(Func* f, Stmt* body) {
     uninit_block(body, vs);
 }
 
-void Parser::uninit_block(Stmt* b, const Vec<Var*>& vs) {
+void Parser::uninit_block(Stmt* b, ListRef<Var*> vs) {
     if (!b) return;
     if (b->kind == StmtKind::Block) {
         const Vec<Stmt*>& L = b->clist();
@@ -1618,7 +1618,7 @@ static bool copy_observable(const Type* t, int depth) {
     if (sd->dtor && !sd->dtor->implicit && !sd->dtor->defaulted && !sd->dtor->runtime) return true;
     for (Func* m : sd->methods) {
         if (!m->is_ctor || m->implicit || m->defaulted || m->runtime || !m->ty || m->ty->params.empty()) continue;
-        const Vec<Type*>& ps = m->ty->params;
+        const auto& ps = m->ty->params;
         Type* last = ps.back();
         usize n = ps.size() - (ps.size() == 2 && ps[0]->is_ptr() && ps[0]->base && Types::unqual(ps[0]->base)->sd == sd);
         if (n == 1 && last->kind == TypeKind::Ref && Types::unqual(last->base)->sd == sd) return true;
@@ -2060,7 +2060,7 @@ void report_unused_functions(const Program& prog, const UnorderedSet<const Func*
     Vec<const Func*> dead;
     for (const Func* f : prog.funcs) {
         if (!f || f->runtime || f->constexpr_kind != 1 || (!f->body && !f->lazy) || f == prog.main || !f->loc.line) continue;
-        if (f->is_virtual || f->is_ctor || f->defaulted || f->dispatch_of || f->inst_depth || reached.contains(f))
+        if (f->is_virtual || f->is_ctor || f->defaulted || f->dispatch_of() || f->inst_depth || reached.contains(f))
             continue;
         if (f->referenced && (!f->sole_user || f->sole_user == sole_user_many)) continue;
         bool tmpl_member = false;
@@ -2592,7 +2592,7 @@ static bool format_type_known(const Expr* e, bool cxx) {
     switch (e->kind) {
         case ExprKind::Var: {
             const Var* v = e->var;
-            if (!v || v->is_temp || v->sb_decl_ty) return false;
+            if (!v || v->is_temp || v->sb_decl_ty()) return false;
             if (v->loc.line == 0) return true;
             return diag_source_find_word(v->loc.line, "auto") == 0 && diag_source_find_word(v->loc.line, "decltype") == 0;
         }

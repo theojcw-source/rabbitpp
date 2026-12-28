@@ -17,7 +17,7 @@ static const char* digraph_spelling(Tok k) {
     return k == Tok::LBrack ? "<:" : k == Tok::RBrack ? ":>" : k == Tok::LBrace ? "<%" : k == Tok::RBrace ? "%>" : "%:";
 }
 
-enum : u8 { CcIdStart = 1, CcIdChar = 2, CcBlankCommentOrSplice = 4, CcLiteralPrefix = 8, CcPunct = 16 };
+enum : u8 { CcIdStart = 1, CcIdChar = 2, CcBlankCommentOrSplice = 4, CcLiteralPrefix = 8, CcPunct = 16, CcNameGoesOn = 32 };
 struct CharClassTable {
     u8 c[256] = {};
     constexpr CharClassTable() {
@@ -32,13 +32,16 @@ struct CharClassTable {
             c[k] = u8(
                 (start ? CcIdStart : 0) | (start || digit ? CcIdChar : 0) | (space ? CcBlankCommentOrSplice : 0)
                 | (prefix ? CcLiteralPrefix : 0) | (punct ? CcPunct : 0)
+                | (k >= 0x80 || k == '\\' || k == '$' ? CcNameGoesOn : 0)
             );
         }
     }
 };
 constexpr CharClassTable char_class;
-#if defined(__x86_64__)
-enum : u8 { FastSlow, FastIdent, FastPrefix, FastSingle, FastMulti, FastBlank, FastNewline, FastDigit, FastSlash, FastDot };
+enum : u8 {
+    FastSlow, FastIdent, FastPrefix, FastSingle, FastMulti, FastBlank, FastNewline, FastDigit, FastSlash, FastDot,
+    FastQuote, FastTick, FastHash, FastPercent
+};
 struct FastTable {
     u8 cls[256] = {};
     Tok one[256] = {}, eq[256] = {}, twice[256] = {};
@@ -48,7 +51,8 @@ struct FastTable {
             else if (c >= '0' && c <= '9') cls[c] = FastDigit;
         for (char c : {' ', '\t', '\r', '\f', '\v'}) cls[u8(c)] = FastBlank;
         cls[u8('\n')] = FastNewline, cls[u8('/')] = FastSlash;
-        cls[u8('.')] = FastDot;
+        cls[u8('.')] = FastDot, cls[u8('"')] = FastQuote, cls[u8('\'')] = FastTick;
+        cls[u8('#')] = FastHash, cls[u8('%')] = FastPercent;
         auto put = [&](char c, u8 k, Tok a, Tok b = Tok::Eof, Tok d = Tok::Eof) {
             u8 i = u8(c);
             cls[i] = k, one[i] = a, eq[i] = b, twice[i] = d;
@@ -68,7 +72,42 @@ struct FastTable {
     }
 };
 constexpr FastTable fast;
-#endif
+struct PunctTable {
+    u8 row[256] = {}, col[256] = {};
+    u16 e[32][16] = {};
+    constexpr PunctTable() {
+        u8 rows = 0;
+        const char* seconds = "=+-&|<>:./*%0";
+        for (u8 k = 0; seconds[k]; ++k) col[u8(seconds[k])] = u8(k + 1);
+        for (int d = '0'; d <= '9'; ++d) col[d] = col[u8('0')];
+        for (int c = 0; c < 256; ++c) {
+            u8 k = fast.cls[c];
+            if (k != FastSingle && k != FastMulti && k != FastDot && k != FastSlash) continue;
+            row[c] = ++rows;
+            for (int j = 0; j < 14; ++j) {
+                char d = j ? seconds[j - 1] : ' ';
+                auto put = [&](Tok t, u32 n) { e[rows][j] = u16(u32(t) | n << 8 | 0x8000); };
+                if (k == FastDot) {
+                    if (d != '.' && d != '0') put(Tok::Dot, 1);
+                } else if (k == FastSlash) {
+                    if (d != '/' && d != '*') put(d == '=' ? Tok::SlashEq : Tok::Slash, d == '=' ? 2 : 1);
+                } else if (k == FastSingle) {
+                    put(fast.one[c], 1);
+                } else if (d == '=' && c != ':') {
+                    put(fast.eq[c], 2);
+                } else if (d == c && fast.twice[c] != Tok::Eof) {
+                    if (c != ':' && c != '<' && c != '>') put(fast.twice[c], 2);
+                } else if (c == '-' && d == '>') {
+                    put(Tok::Arrow, 2);
+                } else if (!(c == '<' && (d == ':' || d == '%')) && !(c == ':' && d == '>')) {
+                    put(fast.one[c], 1);
+                }
+            }
+        }
+    }
+    u32 at(u8 c, u8 d) const { return e[row[c]][col[d]]; }
+};
+constexpr PunctTable puncts;
 inline bool is_id_start(char c) { return char_class.c[u8(c)] & CcIdStart; }
 inline bool is_digit(char c) { return c >= '0' && c <= '9'; }
 inline u32 hex_digit(char c) { return u32(is_digit(c) ? c - '0' : (c | 32) - 'a' + 10); }
@@ -131,6 +170,62 @@ inline bool splice_joins(char a, const char* at, const char* end) {
     return std::strchr(puncts, a) && std::strchr(puncts, b);
 }
 
+struct ShortWord {
+    u64 lo, hi;
+    u32 n;
+};
+#if defined(__x86_64__) && !defined(FTL_LEX_SWAR)
+[[gnu::always_inline]] inline __m128i load_bytes(const char* s) {
+    return _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+}
+[[gnu::always_inline]] inline u32 id_run(__m128i w) {
+    __m128i lower = _mm_or_si128(w, _mm_set1_epi8(0x20));
+    __m128i alpha = _mm_cmpgt_epi8(_mm_add_epi8(lower, _mm_set1_epi8(127 - 'z')), _mm_set1_epi8(127 - 26));
+    __m128i digit = _mm_cmpgt_epi8(_mm_add_epi8(w, _mm_set1_epi8(127 - '9')), _mm_set1_epi8(127 - 10));
+    __m128i other = _mm_or_si128(_mm_cmpeq_epi8(w, _mm_set1_epi8('_')), _mm_cmpeq_epi8(w, _mm_set1_epi8('$')));
+    return u32(__builtin_ctz(~u32(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(alpha, digit), other)))));
+}
+[[gnu::always_inline]] inline u32 id_run(const char* s) { return id_run(load_bytes(s)); }
+[[gnu::always_inline]] inline u32 space_run(const char* s) {
+    return u32(__builtin_ctz(~u32(_mm_movemask_epi8(_mm_cmpeq_epi8(load_bytes(s), _mm_set1_epi8(' '))))));
+}
+constexpr signed char keep_bytes[32] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+[[gnu::always_inline]] inline ShortWord short_word(const char* s) {
+    __m128i w = load_bytes(s);
+    u32 n = id_run(w);
+    w = _mm_and_si128(w, _mm_loadu_si128(reinterpret_cast<const __m128i*>(keep_bytes + 16 - n)));
+    return {u64(_mm_cvtsi128_si64(w)), u64(_mm_cvtsi128_si64(_mm_unpackhi_epi64(w, w))), n};
+}
+#else
+static_assert(std::endian::native == std::endian::little);
+constexpr u64 byte_ones = 0x0101010101010101, byte_tops = 0x8080808080808080;
+[[gnu::always_inline]] inline u64 load_word(const char* s) {
+    u64 w;
+    std::memcpy(&w, s, 8);
+    return w;
+}
+[[gnu::always_inline]] inline u64 name_ends(u64 w) {
+    u64 x = w & ~byte_tops, lower = x | byte_ones * 0x20, next = lower + byte_ones;
+    u64 alpha = (lower + byte_ones * (0x7f - '`')) ^ (next + byte_ones * (0x7f - '{')), underscore = next & ~(x << 2);
+    u64 not_digit = (x ^ byte_ones * '0') + byte_ones * (0x80 - 10);
+    return ((not_digit & ~(alpha | underscore)) | w) & byte_tops;
+}
+[[gnu::always_inline]] inline ShortWord short_word(const char* s) {
+    u64 lo = load_word(s), z = name_ends(lo);
+    if (z) return {lo & (z ^ (z - 1)) >> 8, 0, u32(std::countr_zero(z)) / 8};
+    u64 hi = load_word(s + 8);
+    z = name_ends(hi);
+    if (!z) return {lo, hi, 16};
+    return {lo, hi & (z ^ (z - 1)) >> 8, 8 + u32(std::countr_zero(z)) / 8};
+}
+[[gnu::always_inline]] inline u32 id_run(const char* s) { return short_word(s).n; }
+[[gnu::always_inline]] inline u32 space_run(const char* s) {
+    if (u64 z = load_word(s) ^ byte_ones * ' ') return u32(std::countr_zero(z)) / 8;
+    u64 z = load_word(s + 8) ^ byte_ones * ' ';
+    return z ? 8 + u32(std::countr_zero(z)) / 8 : 16;
+}
+#endif
+
 constexpr u32 local_sym = 0x80000000u;
 struct ChunkLex {
     const Vec<const char*>* stops = nullptr;
@@ -148,6 +243,11 @@ struct ChunkLex {
     };
     Vec<Name> names;
     Vec<u32> slots = Vec<u32>(1024, 0);
+    void reset() {
+        next = 0, stopped = ~usize{0}, end_line = 1, line0 = 0, failed = false;
+        names.clear();
+        std::memset(slots.data(), 0, slots.size() * sizeof(u32));
+    }
     u32 local(const char* s, u32 len, u64 h) {
         usize mask = slots.size() - 1;
         usize i = h & mask;
@@ -265,7 +365,8 @@ const char* raw_string_close(const char* q, const char* o, const char* e) {
     return at == StringView::npos ? nullptr : o + at + close.size();
 }
 
-bool digit_separator(const char* lo, const char* q) {
+bool digit_separator(const char* lo, const char* q, const char* e) {
+    if (q + 1 >= e || !is_id_char(q[1])) return false;
     const char* b = q;
     while (b > lo && (is_id_char(b[-1]) || b[-1] == '\'' || b[-1] == '.')) --b;
     return b < q && is_digit(*b);
@@ -273,7 +374,7 @@ bool digit_separator(const char* lo, const char* q) {
 
 const char* skip_token(const char* lo, const char* q, const char* e) {
     char c = *q;
-    if (c == '"' || (c == '\'' && !digit_separator(lo, q))) {
+    if (c == '"' || (c == '\'' && !digit_separator(lo, q, e))) {
         if (const char* d = c == '"' ? raw_string_open(lo, q, e) : nullptr) return raw_string_close(q, d, e);
         ++q;
         while (q < e && *q != c && *q != '\n') q += *q == '\\' ? 2 : 1;
@@ -382,6 +483,44 @@ String kinds_list() {
 
 }
 
+class TokenOut {
+    Vec<Token>& v_;
+    Token *b_, *w_, *e_;
+    usize room_ = 16;
+
+public:
+    explicit TokenOut(Vec<Token>& v) : v_(v), b_(v.data()), w_(b_ + v.size()), e_(w_) {}
+    TokenOut(const TokenOut&) = delete;
+    TokenOut& operator=(const TokenOut&) = delete;
+
+    [[gnu::noinline]] Token* grow(Token* w) {
+        usize n = usize(w - b_), spare = v_.capacity() - n, want = room_;
+        room_ = min<usize>(room_ * 2, 256);
+        if (spare < want) {
+            if (spare >= 4) want = spare;
+            else v_.reserve(max(v_.capacity() * 2, n + want));
+        }
+        v_.resize(n + want);
+        b_ = v_.data(), w_ = b_ + n, e_ = b_ + v_.size();
+        return w_;
+    }
+    Token* cursor() const { return w_; }
+    Token* limit() const { return e_; }
+    void advance_to(Token* w) { w_ = w; }
+    void trim() { v_.resize(size()), e_ = w_; }
+
+    usize size() const { return usize(w_ - b_); }
+    bool empty() const { return w_ == b_; }
+    Token& back() { return w_[-1]; }
+    Token& operator[](usize i) { return b_[i]; }
+    Token& emplace_back() {
+        if (w_ == e_) [[unlikely]] grow(w_);
+        return *w_++;
+    }
+    void push_back(const Token& t) { emplace_back() = t; }
+    void pop_back() { *--w_ = Token{}; }
+};
+
 struct RawLexer {
     bool cxx_here() const {
         if (!cxx || lex_options.c_ranges.empty()) return cxx;
@@ -393,7 +532,7 @@ struct RawLexer {
     const char* end;
     const char* line_begin;
     LexResult& out;
-    Vec<Token>& toks;
+    TokenOut toks;
     const char* stop;
     ChunkLex* chunk = nullptr;
     ChunkLex* resume = nullptr;
@@ -413,6 +552,7 @@ struct RawLexer {
     bool cxx = lex_options.cxx;
     char bad_digit = 0;
     bool needs_splice = false;
+    bool quit_at_splice = false;
     usize outer_use = ~usize{0};
 
     RawLexer(const StringView& src, LexResult& o, Vec<Token>& t)
@@ -437,7 +577,11 @@ struct RawLexer {
     }
     void fail_chunk() const { chunk->failed = true; }
     u32 intern_name(StringView n) const {
-        if (!chunk) return interner().intern(n);
+        if (!chunk) {
+            u32 sym = interner().intern(n);
+            first_use(sym);
+            return sym;
+        }
         char* copy = static_cast<char*>(arena().alloc(n.size() + 1, 1));
         std::memcpy(copy, n.data(), n.size());
         copy[n.size()] = 0;
@@ -449,7 +593,7 @@ struct RawLexer {
     bool in_number(const char* s) const {
         const char* q = p;
         while (q > s && (is_id_char(q[-1]) || q[-1] == '\'' || q[-1] == '.')) --q;
-        return q < p && is_digit(*q);
+        return q < p && is_digit(*q) && p + 1 < end && is_id_char(p[1]);
     }
     bool raw_string_end(const char* lo) {
         const char* o = Lit::raw_string_open(lo, p, end);
@@ -524,13 +668,7 @@ struct RawLexer {
             char c = *q;
             if (c == ' ' || c == '\t') {
                 ++q;
-#if defined(__x86_64__)
-                if (e - q >= 16 && *q == ' ') {
-                    __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
-                    u32 m = u32(_mm_movemask_epi8(_mm_cmpeq_epi8(w, _mm_set1_epi8(' '))));
-                    q += __builtin_ctz(~m);
-                }
-#endif
+                if (e - q >= 16 && *q == ' ') q += space_run(q);
             } else if (c == '\n') {
                 ++q;
                 ++line;
@@ -611,17 +749,22 @@ struct RawLexer {
             if (at > line_begin && splice_joins(at[-1], p, end)) needs_splice = true;
             ++line;
             line_begin = p;
+            if (needs_splice && quit_at_splice) p = end;
             return true;
         }
-        if (p + 1 < end && (p[1] == ' ' || p[1] == '\t') && blank_splice()) return needs_splice = true;
+        if (p + 1 < end && (p[1] == ' ' || p[1] == '\t') && blank_splice()) return odd_splice(), true;
         return false;
     }
     [[gnu::noinline]] void line_comment_rest() {
         while (p < end && *p != '\n')
             if (!splice_line()) {
-                if (*p == '\\' && p + 1 < end && (p[1] == ' ' || p[1] == '\t') && blank_splice()) needs_splice = true;
+                if (*p == '\\' && p + 1 < end && (p[1] == ' ' || p[1] == '\t') && blank_splice()) odd_splice();
                 else ++p;
             }
+    }
+    void odd_splice() {
+        needs_splice = true;
+        if (quit_at_splice) p = end;
     }
     bool blank_splice() {
         const char* q = p + 1;
@@ -763,14 +906,7 @@ struct RawLexer {
             case 'n': return '\n';
             case 't': return '\t';
             case 'r': return '\r';
-            case '0':
-            case '1':
-            case '2':
-            case '3':
-            case '4':
-            case '5':
-            case '6':
-            case '7': {
+            case '0': case '1': case '2': case '3': case '4': case '5': case '6': case '7': {
                 int v = c - '0';
                 for (int i = 0; i < 2 && spliced() && *p >= '0' && *p <= '7'; ++i) v = v * 8 + (*p++ - '0');
                 return v;
@@ -844,6 +980,38 @@ struct RawLexer {
         }
     }
 
+    static bool exact_decimal(const char* b, const char* e, f64& v) {
+        static constexpr f64 tens[23] = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,  1e8,  1e9,  1e10, 1e11,
+                                         1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+        u64 m = 0;
+        int scale = 0, digits = 0;
+        bool dot = false;
+        for (; b < e; ++b) {
+            u32 d = u32(u8(*b)) - '0';
+            if (d < 10) {
+                m = m * 10 + d;
+                if ((digits += m != 0) > 18) return false;
+                scale -= dot;
+            } else if (*b == '.') {
+                dot = true;
+            } else if (*b != '\'') {
+                break;
+            }
+        }
+        if (b < e) {
+            ++b;
+            bool minus = b < e && *b == '-';
+            b += b < e && (*b == '-' || *b == '+');
+            int x = 0;
+            const char* first = b;
+            for (; b < e && is_digit(*b) && x < 1000; ++b) x = x * 10 + (*b - '0');
+            if (b < e || b == first) return false;
+            scale += minus ? -x : x;
+        }
+        if (m > u64{1} << 53 || scale < -22 || scale > 22) return false;
+        v = scale < 0 ? f64(m) / tens[-scale] : f64(m) * tens[scale];
+        return true;
+    }
     static String without_separators(const char* b, const char* e) {
         String digits;
         for (; b < e; ++b)
@@ -853,13 +1021,14 @@ struct RawLexer {
     void number(Token& t) {
         const char* s = p;
         bool is_float = false;
-        bool respell = false;
+        bool respell = false, exact = false;
         no_digits = 0;
+        auto sep = [&](auto digit) { return *p == '\'' && p + 1 < end && digit(u8(p[1])); };
         if (p[0] == '0' && p + 1 < end && (p[1] == 'x' || p[1] == 'X')) {
             p += 2;
             if (p >= end || !(isxdigit(u8(*p)) || *p == '.')) no_digits = 'x';
             u64 v = 0;
-            while (p < end && (isxdigit(u8(*p)) || *p == '\'')) {
+            while (p < end && (isxdigit(u8(*p)) || sep(isxdigit))) {
                 if (*p != '\'') v = v * 16 + hex_digit(*p);
                 ++p;
             }
@@ -867,13 +1036,13 @@ struct RawLexer {
             if (p < end && (*p == '.' || *p == 'p' || *p == 'P')) {
                 if (*p == '.') {
                     ++p;
-                    while (p < end && (isxdigit(u8(*p)) || *p == '\'')) ++p;
+                    while (p < end && (isxdigit(u8(*p)) || sep(isxdigit))) ++p;
                 }
                 if (p < end && (*p == 'p' || *p == 'P')) {
                     ++p;
                     if (p < end && (*p == '+' || *p == '-')) ++p;
                     if (p >= end || !is_digit(*p)) no_digits = 'e';
-                    while (p < end && (is_digit(*p) || (*p == '\'' && p + 1 < end && is_digit(p[1])))) ++p;
+                    while (p < end && (is_digit(*p) || sep(is_digit))) ++p;
                 }
                 String digits = without_separators(s, p);
                 t.kind = Tok::FloatLit;
@@ -883,7 +1052,7 @@ struct RawLexer {
             p += 2;
             if (p >= end || (*p != '0' && *p != '1')) no_digits = 'x';
             u64 v = 0;
-            while (p < end && (*p == '0' || *p == '1' || *p == '\'')) {
+            while (p < end && (*p == '0' || *p == '1' || sep(is_digit))) {
                 if (*p != '\'') v = v * 2 + (*p - '0');
                 ++p;
             }
@@ -892,25 +1061,27 @@ struct RawLexer {
         } else {
             while (p < end && is_digit(*p)) ++p;
             bool seps = p < end && *p == '\'';
-            while (p < end && (is_digit(*p) || *p == '\'')) ++p;
-            auto sep = [&] { return *p == '\'' && p + 1 < end && is_digit(p[1]); };
+            while (p < end && (is_digit(*p) || sep(is_digit))) ++p;
             if (p < end && *p == '.') {
                 is_float = true;
                 ++p;
-                while (p < end && (is_digit(*p) || sep())) ++p;
+                while (p < end && (is_digit(*p) || sep(is_digit))) ++p;
             }
             if (p < end && (*p == 'e' || *p == 'E')) {
                 is_float = true;
                 ++p;
                 if (p < end && (*p == '+' || *p == '-')) ++p;
                 if (p >= end || !is_digit(*p)) no_digits = 'e';
-                while (p < end && (is_digit(*p) || sep())) ++p;
+                while (p < end && (is_digit(*p) || sep(is_digit))) ++p;
             }
             usize len = usize(p - s);
             if (!is_float && len <= 19 && (len == 1 || s[0] != '0') && !seps) {
                 u64 v = 0;
                 for (const char* q = s; q < p; ++q) v = v * 10 + u64(*q - '0');
                 t.ival = i64(v);
+            } else if (is_float && exact_decimal(s, p, t.fval)) {
+                t.kind = Tok::FloatLit;
+                exact = true;
             } else {
                 String digits = without_separators(s, p);
                 if (is_float) {
@@ -947,7 +1118,8 @@ struct RawLexer {
         bool float_rounded = false;
         if (t.kind == Tok::FloatLit && (p - sfx == 1 || (p - sfx == 3 && sfx[1] == '3' && sfx[2] == '2'))
             && (*sfx | 32) == 'f') {
-            f64 v = f64(std::strtof(without_separators(s, sfx).c_str(), nullptr));
+            bool tie = (std::bit_cast<u64>(t.fval) & 0x1fffffff) == 0x10000000;
+            f64 v = exact && !tie ? f64(f32(t.fval)) : f64(std::strtof(without_separators(s, sfx).c_str(), nullptr));
             float_rounded = v != t.fval;
             t.fval = v;
         }
@@ -1254,15 +1426,31 @@ struct RawLexer {
         return name_cache.at;
     }
     NameCacheEntry* const ncache = thread_name_cache();
+    static inline thread_local Vec<u32>* first_uses = nullptr;
+    void run_noting(Vec<u32>& to) {
+        std::memset(static_cast<void*>(ncache), 0, name_cache_size * sizeof(NameCacheEntry));
+        std::memset(static_cast<void*>(shorts), 0, short_cache_size * sizeof(ShortName));
+        first_uses = &to;
+        run();
+        first_uses = nullptr;
+    }
+    static void forget_names() {
+        if (name_cache.at) std::memset(static_cast<void*>(name_cache.at), 0, name_cache_size * sizeof(NameCacheEntry));
+        for (ShortCache& c : short_caches)
+            if (c.at) std::memset(static_cast<void*>(c.at), 0, short_cache_size * sizeof(ShortName));
+    }
+    static void first_use(u32 sym) {
+        if (first_uses && sym >= first_ident_id) [[unlikely]] first_uses->push_back(sym);
+    }
     u32 serial_sym(StringView n, u64 h) const {
         NameCacheEntry& e = ncache[(h ^ h >> 29) & (name_cache_size - 1)];
         if (e.h == h && e.len == n.size() && e.name && Interner::same_name(StringView(e.name, e.len), n)) return e.sym;
         u32 sym = interner().intern_hashed(n, h);
         StringView kept = interner().name(sym);
         e = {h, kept.data(), u32(kept.size()), sym};
+        first_use(sym);
         return sym;
     }
-#if defined(__x86_64__)
     struct ShortName {
         u64 lo, hi;
         u32 sym;
@@ -1287,29 +1475,16 @@ struct RawLexer {
         shorts = thread_short_cache(true);
         std::memset(static_cast<void*>(shorts), 0, short_cache_size * sizeof(ShortName));
     }
-    static u32 id_char_mask(__m128i w) {
-        __m128i lower = _mm_or_si128(w, _mm_set1_epi8(0x20));
-        __m128i alpha = _mm_cmpgt_epi8(_mm_add_epi8(lower, _mm_set1_epi8(127 - 'z')), _mm_set1_epi8(127 - 26));
-        __m128i digit = _mm_cmpgt_epi8(_mm_add_epi8(w, _mm_set1_epi8(127 - '9')), _mm_set1_epi8(127 - 10));
-        __m128i other = _mm_or_si128(_mm_cmpeq_epi8(w, _mm_set1_epi8('_')), _mm_cmpeq_epi8(w, _mm_set1_epi8('$')));
-        return u32(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(alpha, digit), other)));
-    }
-    static constexpr signed char keep_bytes[32] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     static usize short_slot(u64 lo, u64 hi) {
         static_assert(short_cache_size == usize{1} << 11);
-        return (lo ^ (hi * 0x9e3779b97f4a7c15ULL)) * 0xa0761d6478bd642fULL >> 53;
+        return (lo ^ std::rotl(hi, 21)) * 0xa0761d6478bd642fULL >> 53;
     }
     [[gnu::always_inline]] bool short_ident(u32& sym) {
         const char* s = p;
         if (end - s < 17) [[unlikely]] return false;
-        __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
-        u32 n = u32(__builtin_ctz(~id_char_mask(w)));
+        auto [lo, hi, n] = short_word(s);
         if (n >= 16) return false;
-        char after = s[n];
-        if (u8(after) >= 0x80 || after == '\\') [[unlikely]] return false;
-        w = _mm_and_si128(w, _mm_loadu_si128(reinterpret_cast<const __m128i*>(keep_bytes + 16 - n)));
-        u64 lo = u64(_mm_cvtsi128_si64(w)),
-            hi = u64(_mm_cvtsi128_si64(_mm_unpackhi_epi64(w, w)));
+        if (char_class.c[u8(s[n])] & CcNameGoesOn) [[unlikely]] return false;
         ShortName& e = shorts[short_slot(lo, hi)];
         p = s + n;
         if (e.lo == lo && e.hi == hi) [[likely]] {
@@ -1322,11 +1497,7 @@ struct RawLexer {
         e = {lo, hi, sym};
         return true;
     }
-#else
-    void use_chunk(ChunkLex* c) { chunk = c; }
-#endif
     void ident(Token& t, int first = 1) {
-#if defined(__x86_64__)
         if (u32 sym; first && short_ident(sym)) {
             if (sym < first_ident_id) {
                 t.kind = static_cast<Tok>(kw_base + sym);
@@ -1336,15 +1507,22 @@ struct RawLexer {
             }
             return;
         }
-#endif
+        rest_of_ident(t, p + first);
+    }
+    void rest_of_ident(Token& t, const char* q) {
         const char* s = p;
-        const char* q = p + first;
         const char* e = end;
+        while (e - q >= 16) {
+            u32 n = id_run(q);
+            q += n;
+            if (n < 16) break;
+        }
         while (q < e && is_id_char(*q)) ++q;
         p = q;
         u32 sym;
         if (q < e && (u8(*q) >= 0x80 || *q == '\\')) [[unlikely]] {
             sym = ident_ext(s);
+            first_use(sym);
             if (spellings && std::memchr(s, '\\', usize(p - s))) keep_spelling(t);
         } else if (u64 h = Interner::hash(StringView(s, q - s)); chunk) {
             sym = chunk->local(s, u32(q - s), h);
@@ -1430,7 +1608,9 @@ struct RawLexer {
     bool global_std(bool line_start) {
         const char* q = p;
         while (q < end && (*q == ' ' || *q == '\t')) ++q;
-        if (end - q < 4 || q[0] != 's' || q[1] != 't' || q[2] != 'd' || is_id_char(q[3]) || !cxx_here()) return false;
+        if (end - q < 4 || q[0] != 's' || q[1] != 't' || q[2] != 'd' || is_id_char(q[3]) || u8(q[3]) >= 0x80 || q[3] == '\\'
+            || !cxx_here())
+            return false;
         if (!toks.empty()) {
             Tok k = toks.back().kind;
             if (k == Tok::Gt || k == Tok::Shr) return false;
@@ -1634,7 +1814,6 @@ struct RawLexer {
             warning(Warn::InvalidNumberLiteral, loc, "numeric literal '{}' has no digits after its prefix", sp);
     }
 
-#if defined(__x86_64__)
     [[gnu::noinline]] u32 short_miss(const char* s, u32 n, ShortName& e, u64 lo, u64 hi) const {
         StringView name(s, n);
         u64 h = Interner::hash(name);
@@ -1642,148 +1821,293 @@ struct RawLexer {
         e = {lo, hi, sym};
         return sym;
     }
+    [[gnu::always_inline]] static Token* put_words(Token* w, u64 a, u64 b, u64 c) {
+        const u64 words[3] = {a, b, c};
+        std::memcpy(static_cast<void*>(w), words, sizeof words);
+        return w + 1;
+    }
+    [[gnu::noinline]] Token* long_ident(const char* q, u32 n, u64 tag, const char* lb1, Token* w) {
+        Token t{};
+        p = q, line = u32(tag >> 32), line_begin = lb1 + 1;
+        t.line_start = tag >> 16 & 1, t.line = line, t.col = u32(q - lb1);
+        rest_of_ident(t, q + n);
+        std::memcpy(static_cast<void*>(w), &t, sizeof t);
+        return w + 1;
+    }
+    [[gnu::noinline]] const char* comment(const char* q, u64 tag, const char* lb1) {
+        if (q[1] == '/') {
+            const char* z = find_byte(q + 2, end, '\n', '\\');
+            return z == end || *z != '\n' ? nullptr : z;
+        }
+        p = q, line = u32(tag >> 32), line_begin = lb1 + 1;
+        skip_other();
+        return p;
+    }
+    [[gnu::noinline]] bool common_int(Token& t, const char* s, const char*& z) {
+        if (!keep_pp_numbers) return false;
+        u32 n = id_run(s);
+        char after = s[n];
+        if (after == '.' || after == '\'' || char_class.c[u8(after)] & CcNameGoesOn || n >= 16) return false;
+        const char *q = s, *e = s + n;
+        u64 v = 0;
+        if (in_directive || s[0] == '0') return false;
+        for (; q < e && is_digit(*q); ++q) v = v * 10 + u64(*q - '0');
+        const char* sfx = q;
+        for (; q < e; ++q)
+            if ((*q | 32) != 'u' && (*q | 32) != 'l') return false;
+        {
+            StringView u(sfx, usize(e - sfx));
+            u8 f = u == "U" || u == "u" ? SufUnsigned : u == "L" || u == "l" ? SufLong
+                : u == "UL" || u == "ul" ? SufUnsigned | SufLong : u == "LL" || u == "ll" ? SufLong | SufLongLong
+                : u == "ULL" || u == "ull" ? SufUnsigned | SufLong | SufLongLong : 0;
+            if (!f) return false;
+            t.kind = Tok::IntLit;
+            t.suffix = f;
+            t.ival = i64(v);
+            if (spellings && *sfx >= 'a') keep_text(t, s, e);
+        }
+        z = e;
+        return true;
+    }
+    bool common_string(Token& t) {
+        const char* b = ++p;
+        const char* z = find_byte(b, end, '"', '\\', '\n');
+        if (z < end && *z == '"') {
+            p = z + 1;
+            literal_udl(true);
+            t.str = u32(out.strings.size());
+            out.strings.emplace_back(b, z);
+        } else {
+            String s;
+            if (!decode_quoted('"', false, s)) return false;
+            ++p;
+            if (spellings) quoted_spelling(t);
+            else if (wide_escape) keep_spelling(t);
+            literal_udl(true);
+            t.str = u32(out.strings.size());
+            out.strings.push_back(std::move(s));
+        }
+        t.kind = Tok::StrLit;
+        return true;
+    }
+    static int simple_char(const char* q, u32& n) {
+        char c = q[1];
+        if (c != '\\') return n = 3, q[2] == '\'' && c != '\'' && c != '\n' ? u8(c) : -1;
+        n = 4;
+        if (q[3] != '\'') return -1;
+        switch (q[2]) {
+            case 'n': return '\n';
+            case 't': return '\t';
+            case 'r': return '\r';
+            case 'a': return 7;
+            case 'b': return 8;
+            case 'f': return 12;
+            case 'v': return 11;
+            case '\\': return '\\';
+            case '\'': return '\'';
+            default: return -1;
+        }
+    }
+    [[gnu::noinline]] bool common_hash(const char* q) {
+        in_directive = true;
+        for (p = q + 1; p < end && (*p == ' ' || *p == '\t'); ++p) {}
+        in_define = end - p >= 6 && std::memcmp(p, "define", 6) == 0 && (end - p == 6 || !is_id_char(p[6]));
+        in_if = (end - p >= 2 && p[0] == 'i' && p[1] == 'f') || (end - p >= 4 && std::memcmp(p, "elif", 4) == 0);
+        usize kw = include_keyword();
+        return !(kw && include_name_follows(kw));
+    }
+    enum class Odd : u8 { Number, String };
+    [[gnu::noinline]] Token* odd_token(Odd what, const char* q, const char* z, u64 tag, const char* lb1, Token* w) {
+        Token t{};
+        p = q, line = u32(tag >> 32), line_begin = lb1 + 1;
+        t.line_start = tag >> 16 & 1, t.line = line, t.col = u32(q - lb1);
+        if (what == Odd::String) {
+            if (!common_string(t)) return nullptr;
+        } else if (z && common_int(t, q, z)) {
+            p = z;
+        } else {
+            t.kind = Tok::IntLit;
+            number(t);
+        }
+        std::memcpy(static_cast<void*>(w++), &t, sizeof t);
+        if (!udl.empty()) [[unlikely]] {
+            t = udl_token(t);
+            std::memcpy(static_cast<void*>(w++), &t, sizeof t);
+        }
+        return w;
+    }
     [[gnu::noinline]] void run_common() {
-        constexpr usize room = 128;
-        struct Words {
-            u64 w[3];
-        };
-        static_assert(sizeof(Words) == sizeof(Token) && offsetof(Token, line_start) == 2 && offsetof(Token, line) == 4
+        static_assert(sizeof(Token) == 3 * sizeof(u64) && offsetof(Token, line_start) == 2 && offsetof(Token, line) == 4
                       && offsetof(Token, col) == 8 && offsetof(Token, spelling) == 12 && offsetof(Token, sym) == 16);
-        alignas(16) Words buf[room];
-        Words* w = buf;
-        const char *q = p, *lb = line_begin;
+        const char *q = p, *lb1 = line_begin - 1;
         const char* const lim = min(stop, end - 32);
         ShortName* const names = shorts;
-        u32 ln = line;
-        u64 first = at_line_start;
-        const __m128i blanks = _mm_set1_epi8(' ');
-        auto flush = [&] {
-            const Token* b = reinterpret_cast<const Token*>(buf);
-            toks.insert(toks.end(), b, b + (w - buf));
-            w = buf;
-        };
-        auto put = [&](Tok k, const char* at, u64 v) {
-            w->w[0] = u64(k) | first << 16 | u64(ln) << 32;
-            w->w[1] = u64(at - lb + 1);
-            w->w[2] = v;
-            first = 0;
-            if (++w == buf + room) [[unlikely]] flush();
-        };
+        u64 tag = u64(line) << 32 | u64(at_line_start) << 16;
+        Token* w = toks.cursor();
+        Token* full = toks.limit();
         while (q < lim) {
-            u8 c = u8(*q);
-            u8 k = fast.cls[c];
-            if (k == FastBlank) {
-                c = u8(*++q);
-                k = fast.cls[c];
-                if (k == FastBlank) {
-                    u32 m = u32(_mm_movemask_epi8(
-                        _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q)), blanks)));
-                    q += __builtin_ctz(~m | 0x10000);
-                    q += !(m & 1);
-                    continue;
-                }
-                if (q >= lim) break;
+            if (w + 1 >= full) [[unlikely]] {
+                w = toks.grow(w);
+                full = toks.limit();
             }
-            if (k == FastIdent || (k == FastPrefix && q[1] != '"' && q[1] != '\'' && q[1] != 'R' && q[1] != '8')) {
-                __m128i x = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
-                u32 n = u32(__builtin_ctz(~id_char_mask(x)));
-                char after = q[n];
-                if (n >= 16 || u8(after) >= 0x80 || after == '\\') [[unlikely]] {
-                    Token t{};
-                    p = q, line = ln, line_begin = lb;
-                    t.line_start = first, t.line = ln, t.col = u32(q - lb + 1);
-                    ident(t);
-                    std::memcpy(static_cast<void*>(w), &t, sizeof t);
-                    q = p, ln = line, lb = line_begin, first = 0;
-                    if (++w == buf + room) flush();
+            if (*q == ' ' && ++q >= lim) [[unlikely]] break;
+            u8 c = u8(*q);
+            switch (fast.cls[c]) {
+                case FastPrefix:
+                    if (q[1] == '"' || q[1] == '\'' || (q[1] == 'R' && q[2] == '"')
+                        || (q[1] == '8' && (q[2] == '"' || q[2] == '\'' || q[2] == 'R')))
+                        goto out;
+                    [[fallthrough]];
+                case FastIdent: {
+                    auto [lo, hi, n] = short_word(q);
+                    if (n >= 16 || char_class.c[u8(q[n])] & CcNameGoesOn) [[unlikely]] {
+                        w = long_ident(q, n, tag, lb1, w);
+                        q = p, tag = u64(line) << 32, lb1 = line_begin - 1;
+                        continue;
+                    }
+                    ShortName& e = names[short_slot(lo, hi)];
+                    u32 sym = e.sym;
+                    if ((e.lo ^ lo) | (e.hi ^ hi)) [[unlikely]] sym = short_miss(q, n, e, lo, hi);
+                    bool kw = sym < first_ident_id;
+                    u32 name = u32(kw) - 1;
+                    w = put_words(w, tag | ((kw_base + sym) & ~name) | (u32(Tok::Ident) & name), u64(q - lb1), sym & name);
+                    tag &= ~u64{0x10000};
+                    q += n;
                     continue;
                 }
-                x = _mm_and_si128(x, _mm_loadu_si128(reinterpret_cast<const __m128i*>(keep_bytes + 16 - n)));
-                u64 lo = u64(_mm_cvtsi128_si64(x)),
-                    hi = u64(_mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)));
-                ShortName& e = names[short_slot(lo, hi)];
-                u32 sym = e.lo == lo && e.hi == hi ? e.sym : short_miss(q, n, e, lo, hi);
-                bool kw = sym < first_ident_id;
-                put(kw ? static_cast<Tok>(kw_base + sym) : Tok::Ident, q, kw ? 0 : sym);
-                q += n;
-            } else if (k == FastSingle) {
-                put(fast.one[c], q, 0);
-                ++q;
-            } else if (k == FastNewline) {
-                ++q, ++ln;
-                lb = q;
-                first = 1;
-                in_directive = in_define = in_if = false;
-                u32 m = u32(
-                    _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q)), blanks)));
-                q += __builtin_ctz(~m | 0x10000);
-            } else if (k == FastMulti) {
-                u8 d = u8(q[1]);
-                Tok t = fast.one[c];
-                u32 n = 1;
-                if (fast.cls[d] == FastMulti) {
-                    if (d == '=' && c != ':') {
-                        t = fast.eq[c], n = 2;
-                    } else if (d == c && fast.twice[c] != Tok::Eof) {
-                        t = fast.twice[c], n = 2;
-                        if (c == ':') {
-                            const char* z = q + 2;
-                            while (*z == ' ' || *z == '\t') ++z;
-                            if (*z == 's') break;
-                        } else if ((c == '<' || c == '>') && q[2] == '=') {
-                            t = c == '<' ? Tok::ShlEq : Tok::ShrEq, n = 3;
-                        }
-                    } else if (c == '-' && d == '>') {
-                        t = Tok::Arrow, n = 2;
-                    } else if (d == ':' ? c == '<' : d == '>' && c == ':') {
-                        break;
+                case FastNewline: {
+                    lb1 = q++;
+                    tag = (tag & ~u64{0x10000}) + (u64{1} << 32 | 0x10000);
+                    q += space_run(q);
+                    in_directive = in_define = in_if = false;
+                    continue;
+                }
+                case FastBlank: {
+                    ++q;
+                    q += space_run(q);
+                    continue;
+                }
+                case FastSingle:
+                    w = put_words(w, tag | u64(fast.one[c]), u64(q - lb1), 0);
+                    ++q;
+                    tag &= ~u64{0x10000};
+                    continue;
+                case FastMulti: {
+                    if (u32 a = puncts.at(c, u8(q[1]))) {
+                        w = put_words(w, tag | (a & 0xff), u64(q - lb1), 0);
+                        q += a >> 8 & 3;
+                        tag &= ~u64{0x10000};
+                        continue;
                     }
-                } else if (c == '<' && d == '%') {
-                    break;
+                    u8 d = u8(q[1]);
+                    Tok t;
+                    u32 n = 2;
+                    if (d != c) goto out;
+                    if (c == ':') {
+                        const char* z = q + 2;
+                        while (*z == ' ' || *z == '\t') ++z;
+                        if (end - z >= 4 && std::memcmp(z, "std", 3) == 0 && !is_id_char(z[3])) goto out;
+                        t = Tok::ColonColon;
+                    } else if (q[2] == '=') {
+                        t = c == '<' ? Tok::ShlEq : Tok::ShrEq, n = 3;
+                    } else {
+                        t = c == '<' ? Tok::Shl : Tok::Shr;
+                    }
+                    w = put_words(w, tag | u64(t), u64(q - lb1), 0);
+                    q += n;
+                    tag &= ~u64{0x10000};
+                    continue;
                 }
-                put(t, q, 0);
-                q += n;
-            } else if (k == FastDigit) {
-                const char* z = q + 1;
-                u64 v = c - '0';
-                while (is_digit(*z)) v = v * 10 + u64(*z++ - '0');
-                if (z - q > 18 || z >= end || (c == '0' && z != q + 1) || is_id_char(*z) || *z == '.' || *z == '\'')
-                    break;
-                put(Tok::IntLit, q, v);
-                q = z;
-            } else if (k == FastDot) {
-                if (is_digit(q[1])) break;
-                bool dots = q[1] == '.' && q[2] == '.';
-                put(dots ? Tok::Ellipsis : Tok::Dot, q, 0);
-                q += dots ? 3 : 1;
-            } else if (k == FastSlash) {
-                char d = q[1];
-                if (d == '/') {
-                    const char* z = find_byte(q + 2, end, '\n', '\\');
-                    if (z == end || *z != '\n') break;
+                case FastDigit: {
+                    const char* z = q + 1;
+                    u64 v = c - '0';
+                    while (is_digit(*z)) v = v * 10 + u64(*z++ - '0');
+                    if (z - q > 18 || z >= end || (c == '0' && z != q + 1) || is_id_char(*z) || *z == '.' || *z == '\'') {
+                        w = odd_token(Odd::Number, q, z, tag, lb1, w);
+                        q = p, tag = u64(line) << 32, lb1 = line_begin - 1;
+                        continue;
+                    }
+                    w = put_words(w, tag | u64(Tok::IntLit), u64(q - lb1), v);
                     q = z;
-                } else if (d == '*') {
-                    p = q, line = ln, line_begin = lb;
-                    skip_other();
-                    q = p, ln = line, lb = line_begin;
-                } else {
-                    put(d == '=' ? Tok::SlashEq : Tok::Slash, q, 0);
-                    q += d == '=' ? 2 : 1;
+                    tag &= ~u64{0x10000};
+                    continue;
                 }
-            } else {
-                break;
+                case FastDot: {
+                    if (u32 a = puncts.at(c, u8(q[1]))) {
+                        w = put_words(w, tag | (a & 0xff), u64(q - lb1), 0);
+                        q += a >> 8 & 3;
+                        tag &= ~u64{0x10000};
+                        continue;
+                    }
+                    if (is_digit(q[1])) {
+                        w = odd_token(Odd::Number, q, nullptr, tag, lb1, w);
+                        q = p, tag = u64(line) << 32, lb1 = line_begin - 1;
+                        continue;
+                    }
+                    bool dots = q[2] == '.';
+                    w = put_words(w, tag | u64(dots ? Tok::Ellipsis : Tok::Dot), u64(q - lb1), 0);
+                    q += dots ? 3 : 1;
+                    tag &= ~u64{0x10000};
+                    continue;
+                }
+                case FastSlash: {
+                    if (u32 a = puncts.at(c, u8(q[1]))) {
+                        w = put_words(w, tag | (a & 0xff), u64(q - lb1), 0);
+                        q += a >> 8 & 3;
+                        tag &= ~u64{0x10000};
+                        continue;
+                    }
+                    bool block = q[1] == '*';
+                    const char* z = comment(q, tag, lb1);
+                    if (!z) goto out;
+                    q = z;
+                    if (block) tag = u64(line) << 32 | (tag & 0x10000), lb1 = line_begin - 1;
+                    continue;
+                }
+                case FastQuote: {
+                    Token* z = odd_token(Odd::String, q, nullptr, tag, lb1, w);
+                    if (!z) goto out;
+                    w = z;
+                    q = p, tag = u64(line) << 32, lb1 = line_begin - 1;
+                    continue;
+                }
+                case FastTick: {
+                    u32 n;
+                    int v = simple_char(q, n);
+                    if (v < 0 || is_id_start(q[n])) goto out;
+                    w = put_words(w, tag | u64(Tok::CharLit), u64(q - lb1), u64(plain_char_signed ? i64(i8(v)) : i64(v)));
+                    q += n;
+                    tag &= ~u64{0x10000};
+                    continue;
+                }
+                case FastHash:
+                    if ((tag & 0x10000) && !common_hash(q)) goto out;
+                    w = put_words(w, tag | u64(Tok::Hash), u64(q - lb1), 0);
+                    ++q;
+                    tag &= ~u64{0x10000};
+                    continue;
+                case FastPercent: {
+                    if ((tag & 0x10000) || q[1] == ':' || q[1] == '>') goto out;
+                    bool eq = q[1] == '=';
+                    w = put_words(w, tag | u64(eq ? Tok::PercentEq : Tok::Percent), u64(q - lb1), 0);
+                    q += eq ? 2 : 1;
+                    continue;
+                }
+                default: goto out;
             }
         }
-        flush();
-        p = q, line = ln, line_begin = lb, at_line_start = first;
+    out:
+        toks.advance_to(w);
+        p = q, line = u32(tag >> 32), line_begin = lb1 + 1, at_line_start = tag >> 16 & 1;
     }
-#endif
 
     void run() {
+        lex_all();
+        toks.trim();
+    }
+    void lex_all() {
         for (;;) {
-#if defined(__x86_64__)
             if (!lazy_bodies && end - p > 32) run_common();
-#endif
             if (p < end && (char_class.c[u8(*p)] & CcBlankCommentOrSplice)) skip_space();
             if (p >= stop) [[unlikely]] {
                 if (p >= end) {
@@ -1826,7 +2150,18 @@ struct RawLexer {
                 if (multi) kind = punct();
                 else ++p;
                 note_punct(kind);
-                if (kind == Tok::ColonColon && global_std(line_start)) continue;
+                if (kind == Tok::ColonColon && global_std(line_start)) {
+                    if (spellings) {
+                        bool space = *p != 's';
+                        while (*p != 's') ++p;
+                        Token& t = toks.emplace_back();
+                        t.line_start = line_start, at_line_start = false;
+                        t.line = line, t.col = here().col;
+                        ident(t);
+                        t.suffix = space ? SufGlobalStd | SufGlobalGap : SufGlobalStd;
+                    }
+                    continue;
+                }
                 Token& t = toks.emplace_back();
                 t.kind = kind;
                 t.line_start = line_start;
@@ -2064,14 +2399,15 @@ struct RawLexer {
     void push_udl(const Token& t) {
         if (!udl.empty()) push_udl_token(t);
     }
-    [[gnu::noinline]] void push_udl_token(const Token& t) {
+    [[gnu::noinline]] void push_udl_token(const Token& t) { toks.push_back(udl_token(t)); }
+    Token udl_token(const Token& t) {
         Token u = t;
         u.kind = Tok::Ident;
         u.suffix = 0;
         u.spelling = 0;
         u.sym = intern_name("operator\"\"" + udl);
-        toks.push_back(u);
         udl.clear();
+        return u;
     }
 
     static void mark_digraph(Token& t, char c) {

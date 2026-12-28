@@ -114,7 +114,8 @@ class mersenne_twister_engine {
     return z;
   }
   void discard(unsigned long long j) {
-    for (; j; --j) (*this)();
+    for (; j > n - __p; __gen()) j -= n - __p;
+    __p += j;
   }
   friend bool operator==(const mersenne_twister_engine& x, const mersenne_twister_engine& y) {
     for (unsigned long i = 0; i < n; i++)
@@ -226,7 +227,17 @@ class linear_congruential_engine {
     return (U)__x;
   }
   void discard(unsigned long long n) {
-    for (; n; --n) (*this)();
+    auto step = [](unsigned long scale, unsigned long input, unsigned long offset) {
+      if constexpr (M <= 0x100000000UL) return __mod(scale * input + offset);
+      else return static_cast<unsigned long>((static_cast<unsigned __int128>(scale) * input + offset) % M);
+    };
+    unsigned long scale = __mod(A), offset = __mod(C);
+    while (n) {
+      if (n & 1) __x = step(scale, __x, offset);
+      if (!(n >>= 1)) break;
+      offset = step(scale, offset, offset);
+      scale = step(scale, scale, 0);
+    }
   }
   bool operator==(const linear_congruential_engine& o) const { return __x == o.__x; }
 };
@@ -265,6 +276,14 @@ template <class R, class G> R __ftl_canonical_lib(G& g, unsigned long bits) {
   unsigned long lo = g.min(), range = g.max() - g.min();
   unsigned d = bits < (unsigned long)__ftl_numeric_limits<R>::digits ? (unsigned)bits : __ftl_numeric_limits<R>::digits;
   auto width = [](unsigned s) { return s <= 32 ? 32u : s <= 64 ? 64u : 128u; };
+  if constexpr (is_same_v<R, double> && (G::max() - G::min() == 0xffffffffUL || G::max() - G::min() == ~0UL))
+    if (d > 32)
+      for (;;) {
+        unsigned long v = g() - G::min();
+        if constexpr (G::max() - G::min() == 0xffffffffUL) v |= (unsigned long)(g() - G::min()) << 32;
+        R ret = ((double)(long)(v >> 32) * 0x1p32 + (double)(long)(v & 0xffffffff)) * 0x1p-64;
+        if (ret < 1) return ret;
+      }
   if (((range + 1) & range) == 0) {
     unsigned log2r = (unsigned)__builtin_popcountl(range), w = width(d), k = (d + log2r - 1) / log2r;
     unsigned log2rk = k * log2r < w ? k * log2r : w;
@@ -684,9 +703,9 @@ class poisson_distribution {
     const double hat_scale = 1.1239 + 1.1328 / (spread - 3.4), box = 0.9277 - 3.6224 / (spread - 2);
     const double log_mean = log(__mean), top = (double)numeric_limits<T>::max();
     for (;;) {
-      double centred = __ftl_canonical(g) - 0.5, height = __ftl_canonical(g);
-      double edge = 0.5 - (centred < 0 ? -centred : centred);
-      double k = floor((2 * skew / edge + spread) * centred + __mean + 0.43);
+      double centered = __ftl_canonical(g) - 0.5, height = __ftl_canonical(g);
+      double edge = 0.5 - (centered < 0 ? -centered : centered);
+      double k = floor((2 * skew / edge + spread) * centered + __mean + 0.43);
       if (edge >= 0.07 && height <= box) return (T)k;
       if (k < 0 || k > top || (edge < 0.013 && height > edge)) continue;
       double lhs = log(height * hat_scale / (skew / (edge * edge) + spread));
@@ -1015,7 +1034,10 @@ template <class U, unsigned long W, unsigned long S, unsigned long R> class subt
     long ps = (long)__p - (long)S;
     if (ps < 0) ps += (long)R;
     U xi, xs = U(__x[ps]), xp = U(__x[__p]), c = U(__carry);
-    if (xs >= xp + c) {
+    if constexpr (W < 63) {
+      const unsigned long diff = __x[ps] - __x[__p] - __carry;
+      xi = U(diff & __mask), __carry = diff >> 63;
+    } else if (xs >= xp + c) {
       xi = xs - xp - c;
       __carry = 0;
     } else {

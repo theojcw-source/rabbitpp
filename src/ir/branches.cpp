@@ -103,6 +103,7 @@ bool thread_constant_branches(Function& f) {
             usize it_b = pred_index(target, b);
             for (Inst* i : target->insts)
                 if (i->op == Op::Phi) add_operand(i, mapped(i->ops[it_b])), extra_uses.push_back({i->ops.back(), i});
+            leave_count(f, p, b, int(target == b->succs[1]));
             target->preds.push_back(p);
             remove_pred(b, p);
             p->succs.replace(b, target);
@@ -283,6 +284,7 @@ bool duplicate_small_joins(Function& f) {
             if (c) {
                 Block* cc = f.new_block();
                 cc->cold = c->cold, cc->hint_cold = c->hint_cold, cc->in_handler = c->in_handler;
+                if (j->count) cc->count = to_count(f64(c->count) * min(f64(p->count) / f64(j->count), 1.0));
                 clone_into(cc, c);
                 p->succs.replace(c, cc);
                 cc->preds.push_back(p);
@@ -421,8 +423,14 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs) {
         }
         return meet.decide(cop, kv, w);
     };
+    auto refers = [&](const Inst* x) {
+        return x->op == Op::Arg && usize(x->imm) < f.deref_params.size() && f.deref_params[x->imm];
+    };
     auto compare_value = [&](const Inst* c) -> int {
         if (known.has(c) && known[c] >= 0) return known[c];
+        if (null_facts && !f.deref_params.empty() && (c->op == Op::Eq || c->op == Op::Ne) && c->ops.size() == 2
+            && c->ops[1]->is_const(0) && refers(c->ops[0]))
+            return c->op == Op::Ne;
         if (!nonnull_list.empty() && (c->op == Op::Eq || c->op == Op::Ne) && c->ops.size() == 2) {
             const Inst* x = c->ops[1]->is_const() ? c->ops[0] : c->ops[1];
             const Inst* z = c->ops[1]->is_const() ? c->ops[1] : c->ops[0];
@@ -649,8 +657,7 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs) {
                 changed = true;
             }
         }
-        if (fr.child < fr.b->dom_children.size()) {
-            Block* c = fr.b->dom_children[fr.child++];
+        if (Block* c = fr.b->next_dom_child(fr.child)) {
             st.push_back({c, 0, nullptr});
             continue;
         }
@@ -702,7 +709,9 @@ bool thread_phi_branches(Function& f) {
             if (!qt || qt->op != Op::Br || q->rpo >= b->rpo || q == t || q == e) continue;
             Inst* v = p->ops[k];
             if (v == p) continue;
+            leave_count(f, q, b, -1);
             set_form(qt, Op::CondBr, {v});
+            if (f.profiled) set_taken_share(qt, taken_share(br));
             q->succs = {t, e};
             for (Block* s : {t, e}) {
                 usize ks = s == t ? kt : ke;
@@ -788,6 +797,11 @@ void split_branch_conjunctions(Function& f, const Vec<u32>& uses) {
         b->set_insts(std::move(keep));
         Inst* br2 = f.new_inst(Op::CondBr, Ty::None);
         br2->ops = {c2};
+        if (f32 e = taken_share(br); e >= 0) {
+            f32 x = is_and ? std::sqrt(e) : 1 - std::sqrt(1 - e);
+            set_taken_share(br, x), set_taken_share(br2, x);
+            b2->count = to_count(f64(b->count) * (is_and ? x : 1 - x) + 0.5);
+        }
         b2->append(c2);
         b2->append(br2);
         set_operand(br, 0, c1);
@@ -1148,7 +1162,8 @@ void sink_single_uses(Function& f) {
     auto n = usize(f.next_id);
     Vec<u32> uses(n, 0);
     Vec<Inst*> user(n, nullptr);
-    Vec<u8> outside(n, 0);
+    Vec<u8> outside(n, 0), pinned(n, 0);
+    Vec<u64> key(n, 0);
     for (Block* b : f.blocks)
         for (Inst* i : b->insts)
             for (Inst* o : i->ops) {
@@ -1156,8 +1171,6 @@ void sink_single_uses(Function& f) {
                 user[o->id] = i;
                 if (o->block != b || i->op == Op::Phi) outside[o->id] = 1;
             }
-    Vec<u64> key(n, 0);
-    Vec<u8> pinned(n, 0);
     for (Block* b : f.blocks) {
         const Vec<Inst*>& v = b->insts;
         bool moved = false;

@@ -262,8 +262,14 @@ long __ftl_find_linear(const char* h, const char* p, long n, long from, long las
 __attribute__((noinline)) long __ftl_find32_rest(const char* h, const char* p, long n, long from, long last) {
   struct __ftl_v32 F, L, a, b, c, d;
   long work = 0, from0 = from;
+  long probe = n - 1;
+  if (n >= 8 && p[probe] == p[0]) {
+    const unsigned long diff = *(const unsigned long*)(p + n - 8) ^ ((unsigned char)p[0] * 0x0101010101010101UL);
+    if (diff) probe -= __builtin_clzll(diff) >> 3;
+  }
+  const long check = n - 1 - (probe == n - 1);
   __builtin_ftl_vsplat(4 | 256, &F, (long)((unsigned char)p[0] * 0x1010101u));
-  __builtin_ftl_vsplat(4 | 256, &L, (long)((unsigned char)p[n - 1] * 0x1010101u));
+  __builtin_ftl_vsplat(4 | 256, &L, (long)((unsigned char)p[probe] * 0x1010101u));
   long end = last + 1, i = from;
   unsigned m;
   for (;;) {
@@ -291,19 +297,19 @@ __attribute__((noinline)) long __ftl_find32_rest(const char* h, const char* p, l
       break;
     }
     for (; i < stop; i += 32) {
-      for (m = __ftl_ends32(h + i, n, &F, &L); m; m &= m - 1) {
+      for (m = __ftl_ends32(h + i, probe + 1, &F, &L); m; m &= m - 1) {
         long j = i + __builtin_ctz(m);
         __FTL_FIND_BUDGET(j);
-        if (__ftl_memeq_mid(h + j + 1, p + 1, n - 2)) return j;
+        if (__ftl_memeq_mid(h + j + 1, p + 1, check)) return j;
       }
     }
   }
   if (i >= end) return -1;
   unsigned long q = (unsigned long)(h + i);
   if (((q ^ (q + (unsigned long)n + 30)) >> 12) == 0) {
-    for (m = __ftl_ends32(h + i, n, &F, &L) & ((1u << (end - i)) - 1); m; m &= m - 1) {
+    for (m = __ftl_ends32(h + i, probe + 1, &F, &L) & ((1u << (end - i)) - 1); m; m &= m - 1) {
       long j = i + __builtin_ctz(m);
-      if (__ftl_memeq_mid(h + j + 1, p + 1, n - 2)) return j;
+      if (__ftl_memeq_mid(h + j + 1, p + 1, check)) return j;
     }
     return -1;
   }

@@ -230,11 +230,12 @@ static void checked_dominance(Function& f, [[maybe_unused]] const char* after) {
     struct Saved {
         i32 id, rpo, depth;
         Block* idom;
-        BlockList kids;
+        u32 last_kid;
     };
     Vec<Block*> order = f.blocks;
     Vec<Saved> saved;
-    for (Block* b : order) saved.push_back({b->id, b->rpo, b->loop_depth, b->idom, b->dom_children});
+    for (Block* b : order) saved.push_back({b->id, b->rpo, b->loop_depth, b->idom, b->last_kid});
+    Vec<DomKid> kids = f.dom_kids;
     u32 epochs[5] = {f.cfg_epoch, f.rpo_epoch, f.dom_epoch, f.loop_epoch, f.reach_epoch};
     number_blocks(f);
     Vec<u8> seen(order.size(), 0);
@@ -255,8 +256,9 @@ static void checked_dominance(Function& f, [[maybe_unused]] const char* after) {
     for (usize k = 0; k < order.size(); ++k) {
         Block* b = order[k];
         b->id = saved[k].id, b->rpo = saved[k].rpo, b->loop_depth = saved[k].depth, b->idom = saved[k].idom;
-        b->dom_children = saved[k].kids;
+        b->last_kid = saved[k].last_kid;
     }
+    f.dom_kids = std::move(kids);
     f.cfg_epoch = epochs[0], f.rpo_epoch = epochs[1], f.dom_epoch = epochs[2], f.loop_epoch = epochs[3];
     f.reach_epoch = epochs[4];
 #else
@@ -297,7 +299,10 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             sroa(f, {.vectors = false, .fields = true, .promote = true});
         }
-        if (!f.switches.empty()) switches_to_branches(f);
+        if (!f.switches.empty()) {
+            switches_to_branches(f);
+            if (switch_table_candidates(f) && form_switch_tables(m, f)) clean(), drop_single_phis(f);
+        }
         thread_constant_branches(f);
         bool lanes = vector_lane_accesses(m, f);
         if (lanes) eliminate_dead_code(f);
@@ -338,6 +343,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (phi_join_reloads(f, loops)) local_value_numbering(m, f);
         if (forward_stores_through_joins(f) && widen_sign_extensions(f)) eliminate_dead_code(f);
         simplify_rounds(f, 4, false);
+        if (GATED(loops, fold_loop_bound_compares(f))) clean();
         if (GATED(loops, unswitch_loops(f))) {
             checked_dominance(f, "unswitch");
             simplify(f);
@@ -347,7 +353,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             local_value_numbering(m, f);
         }
-        if (GATED(loops, recognize_bit_loops(f))) checked_dominance(f, "bitloop"), clean();
+        if (GATED(loops, recognize_bit_loops(f, (isa_of(m.isa, f) & Popcnt) && !f.no_popcnt && !f.is_runtime)))
+            checked_dominance(f, "bitloop"), clean();
         if (GATED(has_equality_chain(f), merge_equality_chains(f))) {
             simplify_cfg(f);
             eliminate_dead_code(f);
@@ -368,6 +375,12 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (!back_edge) local_value_numbering(m, f), eliminate_dead_code(f);
         }
         if (exc_folded) forward_stores_through_joins(f);
+        if (level >= 3 && GATED(loops, thread_state_machines(f))) {
+            checked_dominance(f, "state threads");
+            simplify(f);
+            simplify_cfg(f);
+            eliminate_dead_code(f);
+        }
         if_convert_rounds(3);
         if (GATED(has_choice_loads(f), load_through_alloca_phis(f))) {
             eliminate_dead_code(f);
@@ -376,7 +389,6 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if_convert_rounds(2);
         }
         if (GATED(loops, evaluate_constant_loops(f))) clean();
-        if (GATED(loops, fold_loop_bound_compares(f))) clean();
         if (fold_ranged_checks(f)) clean();
         if (bool signs = false; fold_dominated_branches(f, !m.null_checks, &signs)) {
             if (signs) simplify(f);
@@ -410,7 +422,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             if (if_convert(f, vectors_free(m, f), false, true)) simplify_cfg(f), simplify(f);
         }
-        if (target_has_x86_vector_ops) GATED(loops, reassociate_loop_chains(f, true));
+        if (target_has_vec128_int) GATED(loops, reassociate_loop_chains(f, true));
         if (GATED(loops, count_up_loops(f))) {
             simplify(f);
             eliminate_dead_code(f);
@@ -418,11 +430,12 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (GATED(loops, fill_loops_as_memset(f, memset_fn, memmove_fn)))
             simplify_cfg(f), simplify(f), eliminate_dead_code(f);
         if (GATED(loops, remove_empty_counted_loops(f))) clean();
-        if (target_has_x86_vector_ops) canonicalize_constants(f);
-        if (target_has_x86_vector_ops && Facts::on) [[unlikely]] Facts::loops_seen(f);
+        if (target_has_vec128_int) canonicalize_constants(f);
+        if (target_has_vec128_int && Facts::on) [[unlikely]] Facts::loops_seen(f);
+        const bool small = m.optimize_size || (f.attrs & FnAttr::Cold);
         u64 isa = isa_of(m.isa, f);
         if (target_vector_bits
-            && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size))) {
+            && GATED(loops, vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), small, &m))) {
             simplify(f);
             fold_constant_branches(f);
             eliminate_dead_code(f);
@@ -436,7 +449,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             simplify(g);
             fold_constant_branches(g);
         };
-        if (int unrolled = loops && level >= 3 ? unroll_loops(f, fold_copies) : GATED(false, unroll_loops(f, fold_copies))) {
+        if (int unrolled = level < 3 || (loops && (f.attrs & FnAttr::Cold)) ? 0
+                : loops ? unroll_loops(f, fold_copies) : GATED(false, unroll_loops(f, fold_copies))) {
             checked_dominance(f, "unroll");
             bool full = unrolled == 2;
             simplify(f);
@@ -455,8 +469,14 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             if (full && simplify_cfg(f) && combine_byte_loads(f)) simplify(f);
             if (full && combine_byte_stores(f)) simplify(f);
             if (full && lower_builtin_calls(m, f)) simplify(f);
-            if (full && target_has_x86_vector_ops) vector_shift_immediates(m, f);
+            if (full && target_has_vec128_int) vector_shift_immediates(m, f);
             eliminate_dead_code(f);
+            if (full && target_has_x86_vector_ops && (isa & Avx2) && !m.optimize_size
+                && GATED(loops, vectorize_permutations(f) | ((lane_candidates(f) & 1) && vectorize_lanes(f, &m, true)))) {
+                simplify(f);
+                eliminate_dead_code(f);
+                checked_dominance(f, "groups");
+            }
             if (full && GATED(has_equality_chain(f), merge_equality_chains(f)))
                 simplify_cfg(f), eliminate_dead_code(f);
         }
@@ -470,14 +490,25 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             if (combine_byte_loads(f)) simplify(f), eliminate_dead_code(f);
         }
+        if (loops && drop_stores_of_loaded_values(f)) {
+            drop_dead(f);
+            eliminate_dead_code(f);
+            simplify_cfg(f);
+            if (drop_implied_tests(f)) simplify_cfg(f), eliminate_dead_code(f);
+        }
         GATED(loops, reassociate_loop_chains(f));
         reassociate_by_height(f);
         if (GATED(has_floats(f), float_phi_webs(f))) simplify(f), eliminate_dead_code(f);
-        if ((target_has_x86_vector_ops || target_has_neon_ops) && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
+        if (target_has_vec128_int && slp_vectorize(m, f)) {
+            if (target_has_neon) local_value_numbering(m, f);
+            eliminate_dead_code(f), checked_dominance(f, "slp");
+        }
         bool floats = has_floats(f);
-        if ((target_has_x86_vector_ops || target_has_neon_ops) && GATED(floats, slp_vectorize_f32x4(m, f)))
+        if (target_has_vec128_int && GATED(floats, slp_vectorize_f32x4(m, f)))
             eliminate_dead_code(f), checked_dominance(f, "slp f32x4");
-        if (target_has_x86_vector_ops && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
+        if (target_has_vec128_int && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
+        if constexpr (target_has_neon)
+            if (neon_shift_immediates(m, f)) eliminate_dead_code(f);
         if (split_combined_stores(f)) eliminate_dead_code(f);
         if (split_reloaded_copies(f)) eliminate_dead_code(f);
         if (GATED(loops, reduce_counter_products(f))) eliminate_dead_code(f);
@@ -542,6 +573,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
         }
         if (tables && fold_unwritten_loads(m, f)) simplify(f), eliminate_dead_code(f);
+        if constexpr (target_carries_loop_values)
+            if (carry_loop_values(f)) simplify(f), eliminate_dead_code(f);
         if constexpr (lowers_target_ops)
             if (lower_target_ops(f)) simplify(f), eliminate_dead_code(f);
         canonicalize_constants(f);
@@ -878,27 +911,35 @@ static bool same_body(const Function& a, const Function& b) {
 }
 
 static Vec<i32> identical_functions(const Module& m) {
-    Vec<i32> rep_of(m.funcs.size(), -1);
-    Vec<u64> keys(m.funcs.size());
+    usize n = m.funcs.size();
+    Vec<i32> rep_of(n, -1);
+    Vec<u64> keys(n), facts(n);
     UnorderedMap<u64, u32> shapes;
-    for (usize k = 0; k < m.funcs.size(); ++k) {
-        const Function& f = *m.funcs[k];
-        if (!shareable(m, f)) continue;
-        keys[k] = Hasher().add_u64(function_size(f)).add_u64(f.blocks.size()).add_u64(u64(f.next_id)).finish().lo;
-        ++shapes[keys[k]];
-    }
     Vec<u32> at;
-    for (usize k = 0; k < m.funcs.size(); ++k)
-        if (keys[k] && shapes[keys[k]] > 1) at.push_back(u32(k));
-    for (u32 k : at) ++shapes[keys[k] = ~body_prefix_key(*m.funcs[k], 32)];
+    auto keep_shared = [&](auto key_of, u64 cost) {
+        parallel_runs(at.size(), 64, at.size() * cost * work_ns, [&](usize, usize begin, usize end) {
+            for (usize j = begin; j < end; ++j) keys[at[j]] = key_of(at[j]);
+        });
+        shapes.clear();
+        for (u32 k : at) ++shapes[keys[k]];
+        erase_if(at, [&](u32 k) { return shapes[keys[k]] < 2; });
+    };
+    for (usize k = 0; k < n; ++k)
+        if (shareable(m, *m.funcs[k])) at.push_back(u32(k));
+    keep_shared([&](u32 k) {
+        const Function& f = *m.funcs[k];
+        return Hasher().add_u64(function_size(f)).add_u64(f.blocks.size()).add_u64(u64(f.next_id)).finish().lo;
+    }, 4);
+    keep_shared([&](u32 k) { return body_prefix_key(*m.funcs[k], 32); }, 32);
+    keep_shared([&](u32 k) {
+        facts[k] = facts_key(*m.funcs[k]);
+        return (shapes.find(keys[k])->second > 8 ? body_prefix_key(*m.funcs[k], ~0u) : keys[k]) ^ facts[k];
+    }, 16);
     UnorderedMap<u64, Vec<i32>> reps;
-    Vec<u64> facts(m.funcs.size(), 0);
-    auto facts_of = [&](usize k) { return facts[k] ? facts[k] : (facts[k] = facts_key(*m.funcs[k]) | 1); };
     for (u32 k : at) {
-        if (shapes[keys[k]] < 2) continue;
-        Vec<i32>& rs = reps[shapes[keys[k]] > 8 ? body_prefix_key(*m.funcs[k], ~0u) ^ facts_of(k) : keys[k]];
+        Vec<i32>& rs = reps[keys[k]];
         for (i32 r : rs)
-            if (usize q = usize(r); facts_of(k) == facts_of(q) && same_body(*m.funcs[k], *m.funcs[q])) {
+            if (facts[k] == facts[r] && same_body(*m.funcs[k], *m.funcs[r])) {
                 rep_of[k] = r;
                 break;
             }
@@ -980,7 +1021,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         bool inlined = inline_calls(m, true, &scan);
         if (any_of(m.funcs, [](Function* f) { return f->reg_ret && f->naked_asm; })) {
             for (Function* f : m.funcs) f->reg_ret &= f->naked_asm;
-            return_in_registers(m);
+            return_in_registers(m, false);
         }
         if (sink) sink->begin(m);
         memo_lookup(m, sink, inlined ? -1 : 0);
@@ -993,7 +1034,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
                 compute_rpo(f);
             }
             realign_locals(f);
-            if constexpr (lowers_target_ops) lower_target_ops(f);
+            if constexpr (lowers_target_ops) lower_target_ops(f, false);
             bool rems = false, floats = false, undefined = false, fsel = false;
             Vec<Pair<Block*, u32>> zeros;
             Vec<Inst*> nots, exts;
@@ -1064,6 +1105,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
         cleanup_function(m, f);
         if (level >= 2 && eliminate_tail_recursion(f)) cleanup_function(m, f);
         if (combine_sincos(f, sincos)) eliminate_dead_code(f);
+        list_calls(f);
     });
     if (level >= 2) {
         Vec<Function*> candidates;
@@ -1072,6 +1114,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             FunctionSizes sizes = std::move(m.function_sizes);
             for_each_function(m, candidates, [&](Function& f) {
                 if (hoist_loop_invariants(m, f, true)) simplify_cfg(f);
+                list_calls(f);
             });
             m.function_sizes = std::move(sizes);
         }
@@ -1093,6 +1136,7 @@ void optimize(Module& m, int level, FunctionSink* sink) {
     else
         for (Function* f : m.funcs) f->reg_ret = false;
     if (level >= 2) compute_no_capture(m);
+    for (Function* f : m.funcs) f->calls.clear();
     for (Function*& s : sincos)
         if (!contains(m.funcs, s)) s = nullptr;
     Function *memset_fn = nullptr, *memmove_fn = nullptr;

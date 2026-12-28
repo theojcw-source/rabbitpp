@@ -60,11 +60,16 @@
 #include "ir/simplify.cpp"
 #include "ir/lvn.cpp"
 #include "ir/licm.cpp"
+#if defined(FTL_ARCH_A64)
+#include "arch/a64/loopcarry.cpp"
+#endif
 #include "ir/memory.cpp"
 #include "ir/builtins.cpp"
 #include "ir/branches.cpp"
 #include "ir/ranges.cpp"
 #include "ir/constants.cpp"
+#include "ir/state_threads.cpp"
+#include "ir/value_tables.cpp"
 #include "ir/register_args.cpp"
 #include "ir/prepare_codegen.cpp"
 #include "ir/pipeline.cpp"
@@ -79,8 +84,10 @@
 #include "ir/bitloop.cpp"
 #include "ir/unroll_jam.cpp"
 #include "ir/widen.cpp"
+#include "ir/vectorize_lanes.cpp"
 #include "ir/vectorize.cpp"
 #include "ir/neon_loops.cpp"
+#include "ir/vectorize_permute.cpp"
 #include "ir/promote.cpp"
 #include "ir/loadpromote.cpp"
 #include "ir/vector_buffers.cpp"
@@ -132,4 +139,5 @@
 #include "driver/main.cpp"
 #include "runtime_embed.cpp"
 #include "libimage_embed.cpp"
+static_assert(Ftl::lib_image_layout == Ftl::layout_hash);
 #include "front/unsupported.cpp"

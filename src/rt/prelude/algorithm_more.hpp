@@ -222,6 +222,7 @@ constexpr chars_format& operator&=(chars_format& a, chars_format b) { return a =
 constexpr chars_format& operator^=(chars_format& a, chars_format b) { return a = a ^ b; }
 int __ftl_u64_base(unsigned long v, int base, char* p);
 int __ftl_u64_dec_fast(unsigned long v, char* p);
+int __ftl_u128_dec(unsigned long lo, unsigned long hi, char* p);
 long __ftl_parse_u64(const char* f, const char* l, int base, unsigned long* out, int* ovf);
 int __ftl_shortest_f64(double d, int fmt, char* p);
 int __ftl_shortest_f32(double d, int fmt, char* p);
@@ -306,16 +307,16 @@ template <class T> requires(!is_same_v<T, bool> && !is_floating_point_v<T>) from
   r.ec = errc();
   return r;
 }
-inline from_chars_result __ftl_fc_double(const char* f, const char* l, double& value, int to_float = 0) {
+inline from_chars_result __ftl_od_fc_double(const char* f, const char* l, double& value, int to_float = 0) {
   double v;
   long n = __ftl_parse_double(f, l, to_float, &v);
   if (n > 0) value = v;
   return {f + (n < 0 ? -n : n), n > 0 ? errc() : n ? errc::result_out_of_range : errc::invalid_argument};
 }
-inline from_chars_result from_chars(const char* f, const char* l, double& value) { return __ftl_fc_double(f, l, value); }
+inline from_chars_result from_chars(const char* f, const char* l, double& value) { return __ftl_od_fc_double(f, l, value); }
 inline from_chars_result from_chars(const char* f, const char* l, float& value) {
   double d;
-  from_chars_result r = __ftl_fc_double(f, l, d, 1);
+  from_chars_result r = __ftl_od_fc_double(f, l, d, 1);
   if (r.ec == errc()) value = (float)d;
   return r;
 }
@@ -335,6 +336,11 @@ template <class T> to_chars_result __ftl_to_chars_any(char* f, char* l, T value,
   if constexpr (sizeof(T) > 8) {
     char b[129], *p = b + 129;
     unsigned __int128 w = (T)-1 < (T)0 && value < 0 ? 0 - (unsigned __int128)value : (unsigned __int128)value;
+    if (base == 10) {
+      int n = __ftl_u128_dec((unsigned long)w, (unsigned long)(w >> 64), b + 1);
+      if ((T)-1 < (T)0 && value < 0) return b[0] = '-', __ftl_tc_put(f, l, b, n + 1);
+      return __ftl_tc_put(f, l, b + 1, n);
+    }
     do *--p = "0123456789abcdefghijklmnopqrstuvwxyz"[(int)(w % (unsigned)base)];
     while (w /= (unsigned)base);
     if ((T)-1 < (T)0 && value < 0) *--p = '-';
@@ -388,31 +394,23 @@ template <class T> requires(!is_same_v<T, bool> && !is_floating_point_v<T>) inli
   }
   return __ftl_to_chars_any(f, l, value, base);
 }
-inline to_chars_result to_chars(char* f, char* l, double v) {
+inline to_chars_result __ftl_od_tc_short(char* f, char* l, double v, bool isf) {
   char buf[40];
   if (l - f >= 40) {
     to_chars_result r;
-    r.ptr = f + __ftl_shortest_f64(v, 0, f);
+    r.ptr = f + (isf ? __ftl_shortest_f32(v, 0, f) : __ftl_shortest_f64(v, 0, f));
     r.ec = errc();
     return r;
   }
-  return __ftl_tc_put(f, l, buf, __ftl_shortest_f64(v, 0, buf));
+  return __ftl_tc_put(f, l, buf, isf ? __ftl_shortest_f32(v, 0, buf) : __ftl_shortest_f64(v, 0, buf));
 }
-inline to_chars_result to_chars(char* f, char* l, float v) {
-  char buf[40];
-  if (l - f >= 40) {
-    to_chars_result r;
-    r.ptr = f + __ftl_shortest_f32(v, 0, f);
-    r.ec = errc();
-    return r;
-  }
-  return __ftl_tc_put(f, l, buf, __ftl_shortest_f32(v, 0, buf));
-}
+inline to_chars_result to_chars(char* f, char* l, double v) { return __ftl_od_tc_short(f, l, v, false); }
+inline to_chars_result to_chars(char* f, char* l, float v) { return __ftl_od_tc_short(f, l, v, true); }
 //@section charconv
 int __ftl_shortest_ld(const void* lv, int fmt, char* p);
 void __ftl_sink_open_n(void* save, char* buf, long n);
 long __ftl_sink_end(void* save);
-inline to_chars_result __ftl_tc_fmt(char* f, char* l, double v, const long double* ld, chars_format fmt, int prec,
+inline to_chars_result __ftl_od_tc_fmt(char* f, char* l, double v, const long double* ld, chars_format fmt, int prec,
                                     bool isf, char* buf = nullptr) {
   if (prec < 0 && fmt != chars_format::hex)
     return __ftl_tc_put(f, l, buf, ld ? __ftl_shortest_ld(ld, (int)fmt, buf)
@@ -430,47 +428,47 @@ inline to_chars_result __ftl_tc_fmt(char* f, char* l, double v, const long doubl
 }
 inline to_chars_result to_chars(char* f, char* l, double v, chars_format fmt) {
   char buf[400];
-  return __ftl_tc_fmt(f, l, v, nullptr, fmt, -1, false, buf);
+  return __ftl_od_tc_fmt(f, l, v, nullptr, fmt, -1, false, buf);
 }
 inline to_chars_result to_chars(char* f, char* l, float v, chars_format fmt) {
   char buf[400];
-  return __ftl_tc_fmt(f, l, v, nullptr, fmt, -1, true, buf);
+  return __ftl_od_tc_fmt(f, l, v, nullptr, fmt, -1, true, buf);
 }
 inline to_chars_result to_chars(char* f, char* l, double v, chars_format fmt, int prec) {
-  return __ftl_tc_fmt(f, l, v, nullptr, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, false);
+  return __ftl_od_tc_fmt(f, l, v, nullptr, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, false);
 }
 inline to_chars_result to_chars(char* f, char* l, float v, chars_format fmt, int prec) {
-  return __ftl_tc_fmt(f, l, v, nullptr, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, true);
+  return __ftl_od_tc_fmt(f, l, v, nullptr, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, true);
 }
 inline to_chars_result to_chars(char* f, char* l, long double v) { return to_chars(f, l, v, chars_format{}); }
 inline to_chars_result to_chars(char* f, char* l, long double v, chars_format fmt) {
   char buf[5000];
-  return __ftl_tc_fmt(f, l, 0, &v, fmt, -1, false, buf);
+  return __ftl_od_tc_fmt(f, l, 0, &v, fmt, -1, false, buf);
 }
 inline to_chars_result to_chars(char* f, char* l, long double v, chars_format fmt, int prec) {
-  return __ftl_tc_fmt(f, l, 0, &v, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, false);
+  return __ftl_od_tc_fmt(f, l, 0, &v, fmt, prec < 0 ? (fmt == chars_format::hex ? -1 : 6) : prec, false);
 }
-int __ftl_sf_2s(_Float128 x, int p, int emin, int fmt, char* out);
-unsigned long __ftl_f128_chars(char* out, unsigned long cap, _Float128 x, int type, int prec, int flags);
-long __ftl_sf_parse(const char* f, const char* l, int fmt, int p, _Float128* out);
+int __ftl_od_sf_2s(_Float128 x, int p, int emin, int fmt, char* out);
+unsigned long __ftl_od_f128_chars(char* out, unsigned long cap, _Float128 x, int type, int prec, int flags);
+long __ftl_od_sf_parse(const char* f, const char* l, int fmt, int p, _Float128* out);
 template <class T> requires(is_same_v<T, _Float16> || is_same_v<T, __bf16> || is_same_v<T, _Float128>)
 inline constexpr int __ftl_sf_prec = is_same_v<T, _Float16> ? 11 : is_same_v<T, __bf16> ? 8 : 113;
 template <class T, int P = __ftl_sf_prec<T>> to_chars_result to_chars(char* f, char* l, T v, chars_format fmt = {}) {
   char b[5000];
-  return __ftl_tc_put(f, l, b, __ftl_sf_2s(v, P, P == 11 ? -14 : P == 8 ? -126 : -16382, (int)fmt, b));
+  return __ftl_tc_put(f, l, b, __ftl_od_sf_2s(v, P, P == 11 ? -14 : P == 8 ? -126 : -16382, (int)fmt, b));
 }
 template <class T, int P = __ftl_sf_prec<T>> to_chars_result to_chars(char* f, char* l, T v, chars_format fmt, int prec) {
   if constexpr (P < 113) return to_chars(f, l, (float)v, fmt, prec);
   int t = fmt == chars_format::hex ? 'a' : fmt == chars_format::fixed ? 'f' : fmt == chars_format::scientific ? 'e' : 'g';
   if (prec < 0 && t == 'a') return to_chars(f, l, v, fmt);
-  unsigned long n = __ftl_f128_chars(f, l - f, v, t, prec < 0 ? 6 : prec, 0);
+  unsigned long n = __ftl_od_f128_chars(f, l - f, v, t, prec < 0 ? 6 : prec, 0);
   if (n > (unsigned long)(l - f)) return {l, errc::value_too_large};
   return {f + n, errc()};
 }
 template <class T, int P = __ftl_sf_prec<T>>
 from_chars_result from_chars(const char* f, const char* l, T& value, chars_format fmt = chars_format::general) {
   _Float128 r;
-  long n = __ftl_sf_parse(f, l, (int)fmt, P, &r);
+  long n = __ftl_od_sf_parse(f, l, (int)fmt, P, &r);
   if (n > 0) value = (T)r;
   return {f + (n < 0 ? -n : n), n > 0 ? errc() : n ? errc::result_out_of_range : errc::invalid_argument};
 }
@@ -527,26 +525,26 @@ inline from_chars_result __ftl_fc_hex(const char* f, const char* l, double& valu
   value = neg ? -v : v;
   return r;
 }
-inline from_chars_result __ftl_fc_fmt(const char* f, const char* l, double& value, chars_format fmt, int bits) {
-  if (fmt == chars_format::general) return __ftl_fc_double(f, l, value, bits == 24);
+inline from_chars_result __ftl_od_fc_fmt(const char* f, const char* l, double& value, chars_format fmt, int bits) {
+  if (fmt == chars_format::general) return __ftl_od_fc_double(f, l, value, bits == 24);
   const char* p = f;
   if (p != l && *p == '-') ++p;
-  if (p != l && ((*p | 32) == 'i' || (*p | 32) == 'n')) return __ftl_fc_double(f, l, value, bits == 24);
+  if (p != l && ((*p | 32) == 'i' || (*p | 32) == 'n')) return __ftl_od_fc_double(f, l, value, bits == 24);
   if (fmt == chars_format::hex) return __ftl_fc_hex(f, l, value, bits, bits == 24 ? -126 : -1022, bits == 24 ? 127 : 1023);
   while (p != l && *p >= '0' && *p <= '9') ++p;
   if (p != l && *p == '.')
     for (++p; p != l && *p >= '0' && *p <= '9';) ++p;
-  if (fmt == chars_format::fixed) return __ftl_fc_double(f, p, value, bits == 24);
+  if (fmt == chars_format::fixed) return __ftl_od_fc_double(f, p, value, bits == 24);
   if (p == l || (*p | 32) != 'e') return from_chars_result{f, errc::invalid_argument};
   const char* q = p + 1;
   if (q != l && (*q == '-' || *q == '+')) ++q;
   if (q == l || *q < '0' || *q > '9') return from_chars_result{f, errc::invalid_argument};
-  return __ftl_fc_double(f, l, value, bits == 24);
+  return __ftl_od_fc_double(f, l, value, bits == 24);
 }
-inline from_chars_result from_chars(const char* f, const char* l, double& value, chars_format fmt) { return __ftl_fc_fmt(f, l, value, fmt, 53); }
-inline from_chars_result __ftl_fc_ld(const char* f, const char* l, long double& value, chars_format fmt) {
+inline from_chars_result from_chars(const char* f, const char* l, double& value, chars_format fmt) { return __ftl_od_fc_fmt(f, l, value, fmt, 53); }
+inline from_chars_result __ftl_od_fc_ld(const char* f, const char* l, long double& value, chars_format fmt) {
   double d;
-  from_chars_result r = fmt == chars_format::general ? __ftl_fc_double(f, l, d) : __ftl_fc_fmt(f, l, d, fmt, 53);
+  from_chars_result r = fmt == chars_format::general ? __ftl_od_fc_double(f, l, d) : __ftl_od_fc_fmt(f, l, d, fmt, 53);
   if (r.ec == errc::invalid_argument) return r;
   long n = r.ptr - f;
   char b[256], *t = n > 200 ? (char*)malloc((unsigned long)n + 4) : b, *p = t;
@@ -572,11 +570,11 @@ inline from_chars_result __ftl_fc_ld(const char* f, const char* l, long double& 
   return r;
 }
 inline from_chars_result from_chars(const char* f, const char* l, long double& value, chars_format fmt = chars_format::general) {
-  return __ftl_fc_ld(f, l, value, fmt);
+  return __ftl_od_fc_ld(f, l, value, fmt);
 }
 inline from_chars_result from_chars(const char* f, const char* l, float& value, chars_format fmt) {
   double d;
-  from_chars_result r = __ftl_fc_fmt(f, l, d, fmt, 24);
+  from_chars_result r = __ftl_od_fc_fmt(f, l, d, fmt, 24);
   if (r.ec == errc()) value = (float)d;
   return r;
 }
@@ -926,7 +924,15 @@ template <class It, class C> bool is_sorted(It first, It last, C c) {
   return true;
 }
 template <class It> bool is_sorted(It first, It last) { return is_sorted(first, last, less<>()); }
-template <class It, class C> void stable_sort(It first, It last, C c) { __ftl_stable_sort_cmp(first, last, c); }
+template <class It, class C> void stable_sort(It first, It last, C c) {
+  using T = remove_pointer_t<It>;
+  if constexpr (is_pointer_v<It> && __ftl_cheap_cmp<T, C>
+                && (is_same_v<T, int> || is_same_v<T, unsigned> || is_same_v<T, long> || is_same_v<T, unsigned long>)) {
+    constexpr long radix_start = 256;
+    if (last - first >= radix_start) return std::sort(first, last, c);
+  }
+  __ftl_stable_sort_cmp(first, last, c);
+}
 template <class It> void stable_sort(It first, It last) { __ftl_stable_sort_lt(first, last); }
 template <class T, class C> void __ftl_heap_select(T* first, T* mid, T* last, C& cmp) {
   long k = mid - first;

@@ -20,14 +20,14 @@ void* __ftl_self_tp(void) { return (void*)__builtin_ftl_asm(19); }
 int sched_yield(void);
 void __ftl_mutex_lock_slow(int* m) {
   for (int spin = 0; spin < 100; spin++) {
-    if (__FTL_LOAD4(m) == 0 && __FTL_CAS4(m, 0, 1) == 0) return;
+    if (__FTL_LOAD4(m) == 0 && __FTL_LOCK4(m) == 0) return;
     __builtin_ftl_asm(5);
   }
   while (__FTL_XCHG4(m, 2)) __ftl_futex_wait(m, 2);
 }
-void __ftl_mutex_lock(int* m) { if (__FTL_CAS4(m, 0, 1) != 0) __ftl_mutex_lock_slow(m); }
-int __ftl_mutex_trylock(int* m) { return __FTL_CAS4(m, 0, 1) == 0; }
-void __ftl_mutex_unlock(int* m) { if (__FTL_XCHG4(m, 0) == 2) __ftl_futex_wake(m, 1); }
+void __ftl_mutex_lock(int* m) { if (__FTL_LOCK4(m) != 0) __ftl_mutex_lock_slow(m); }
+int __ftl_mutex_trylock(int* m) { return __FTL_LOCK4(m) == 0; }
+void __ftl_mutex_unlock(int* m) { if (__FTL_UNLOCK4(m) == 2) __ftl_futex_wake(m, 1); }
 typedef struct __ftl_cw { struct __ftl_cw* next; struct __ftl_cw* prev; int state, pad; } __ftl_cw;
 void __ftl_cond_enter(long* c, long* node) {
   __ftl_cw* n = (__ftl_cw*)node;

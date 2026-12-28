@@ -1149,18 +1149,12 @@ unsigned long __ftl_stdc(int op, unsigned long x, int bits) {
   int tz = x ? __builtin_ctzll(x) : bits, to = nx ? __builtin_ctzll(nx) : bits;
   int pc = __builtin_popcountll(x);
   switch (op) {
-    case 0: return lz;
-    case 1: return lo;
-    case 2: return tz;
-    case 3: return to;
-    case 4: return lo == bits ? 0 : lo + 1;
-    case 5: return lz == bits ? 0 : lz + 1;
-    case 6: return to == bits ? 0 : to + 1;
-    case 7: return tz == bits ? 0 : tz + 1;
-    case 8: return bits - pc;
-    case 9: return pc;
-    case 10: return pc == 1;
-    case 11: return bits - lz;
+    case 0: return lz;                       case 1: return lo;
+    case 2: return tz;                       case 3: return to;
+    case 4: return lo == bits ? 0 : lo + 1;  case 5: return lz == bits ? 0 : lz + 1;
+    case 6: return to == bits ? 0 : to + 1;  case 7: return tz == bits ? 0 : tz + 1;
+    case 8: return bits - pc;                case 9: return pc;
+    case 10: return pc == 1;                 case 11: return bits - lz;
     case 12: return x ? 1UL << (bits - lz - 1) : 0;
   }
   if (x <= 1) return 1;
@@ -1388,19 +1382,14 @@ int __ftl_ovf128(int op, const void* pa, int as, const void* pb, int bs, void* r
   return ovf;
 }
 int __ftl_bi_bitg(int op, const unsigned long* a, int bits, int fb) {
-  int i;
-#define __FTL_BIT(i) ((int)(a[(i) >> 6] >> ((i) & 63)) & 1)
-  if (op == 0 || op == 5) {
-    int lead = op == 5 ? __FTL_BIT(bits - 1) : 0;
-    for (i = bits - 1; i >= 0 && __FTL_BIT(i) == lead; i--) {}
-    return op == 5 ? bits - 2 - i : i < 0 ? fb : bits - 1 - i;
+  unsigned long lo = a[0], hi = a[1];
+  if (op == 2) return __builtin_popcountll(lo) + __builtin_popcountll(hi);
+  if (op == 3) return __builtin_popcountll(lo ^ hi) & 1;
+  if (op == 5) {
+    unsigned long sign = (unsigned long)((long)hi >> 63);
+    lo ^= sign, hi ^= sign;
   }
-  if (op == 1 || op == 4) {
-    for (i = 0; i < bits && !__FTL_BIT(i); i++) {}
-    return op == 4 ? (i < bits ? i + 1 : 0) : i < bits ? i : fb;
-  }
-  int c = 0;
-  for (i = 0; i < bits; i++) c += __FTL_BIT(i);
-#undef __FTL_BIT
-  return op == 3 ? c & 1 : c;
+  if (!(lo | hi)) return op == 5 ? bits - 1 : op == 4 ? 0 : fb;
+  if (op == 1 || op == 4) return (lo ? __builtin_ctzll(lo) : 64 + __builtin_ctzll(hi)) + (op == 4);
+  return (hi ? __builtin_clzll(hi) : 64 + __builtin_clzll(lo)) - (128 - bits) - (op == 5);
 }

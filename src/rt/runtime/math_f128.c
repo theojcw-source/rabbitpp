@@ -16,6 +16,7 @@ struct __ftl_wide {
 #define __FTL_W_ZERO_EXP (-(1L << 40))
 #define __FTL_W_HUGE_EXP (1L << 20)
 #define __FTL_W_TINY_EXP (-120)
+#define __FTL_W_TINY_TRIG_EXP (-57)
 static const struct __ftl_wide __ftl_w_one = {0, 0, {0, 0, 0, 1UL << 63}};
 static const struct __ftl_wide __ftl_w_two = {0, 1, {0, 0, 0, 1UL << 63}};
 static const struct __ftl_wide __ftl_w_half = {0, -1, {0, 0, 0, 1UL << 63}};
@@ -329,6 +330,11 @@ static void __ftl_w_trig(struct __ftl_f128 x, struct __ftl_wide* s, struct __ftl
   unsigned long f[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0}, carry = 0;
   long exp2 = w.e - 127, first = (exp2 - 2) >> 6;
   int i, j, quadrant, up, shift = (int)((exp2 - 2) & 63);
+  if (w.e < __FTL_W_TINY_TRIG_EXP) {
+    *s = __ftl_w_sub(w, __ftl_w_scale(w, -256));
+    *c = __ftl_w_sub(__ftl_w_one, __ftl_w_scale(__ftl_w_one, -256));
+    return;
+  }
   if (w.e < -1) {
     __ftl_w_sincos(w, s, c);
     return;
@@ -531,7 +537,7 @@ void __ftl_f128_sincos(struct __ftl_f128 x, struct __ftl_f128* s, struct __ftl_f
 struct __ftl_f128 __ftl_f128_tan(struct __ftl_f128 x) {
   struct __ftl_wide w = __ftl_w_from(x), s, c;
   if (__ftl_w_kind(x)) return __ftl_w_special(x, "xvv");
-  if (w.e < __FTL_W_TINY_EXP) return __ftl_w_round_near(w, 1);
+  if (w.e < __FTL_W_TINY_TRIG_EXP) return __ftl_w_round_near(w, 1);
   __ftl_w_trig(x, &s, &c);
   return __ftl_w_round(__ftl_w_div(s, c));
 }

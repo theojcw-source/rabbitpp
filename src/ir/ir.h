@@ -47,6 +47,7 @@ constexpr Op ovf_arith(i64 imm) { return (imm & 3) == ovf_add ? Op::Add : (imm &
 
 enum class VToIntKind : u8 {MoveMaskB, MoveMaskPs, MoveMaskPd, Low64, Low32, LowF32, LowF64, CvtSs32, CvtSs64,
     CvtSd32, CvtSd64, Extract, PTestZ, PTestC, PTestNzc};
+constexpr i64 vtest_ps = 32, vtest_pd = 64, vtest_lane_mask = vtest_ps | vtest_pd;
 enum class GOpKind : u8 { Crc32, Pdep, Pext, Bzhi, Bextr, Lzcnt };
 constexpr i64 splat_low_zero = 1, splat_low_any = 2;
 // On arm64 a VOp's imm is the instruction itself with registers 0, and these bits. An operand is a V register, or a
@@ -55,6 +56,7 @@ constexpr i64 nv_acc = i64{1} << 32;       // the first operand is also the dest
 constexpr i64 nv_half_arg = i64{1} << 33;  // << k: operand k is 8 bytes
 constexpr i64 nv_half = i64{1} << 37;      // the result is 8 bytes
 constexpr i64 nv_f32 = i64{1} << 38;       // __builtin_ftl_nf gives a float
+constexpr i64 nv_raw = i64{1} << 62;       // imm is the Arm instruction itself, not one of x86_vops.h or neon_form.h
 [[nodiscard]] inline bool is_vec_ty(Ty t) { return t == Ty::V2F64 || t == Ty::V128 || t == Ty::V256 || t == Ty::V512; }
 [[nodiscard]] inline bool is_ivec_ty(Ty t) { return t >= Ty::V128; }
 
@@ -104,70 +106,86 @@ template <bool Succs> class EdgeListT {
    public:
     EdgeListT() = default;
     EdgeListT(const EdgeListT&) = delete;
+    ~EdgeListT() {
+        if (p_ != in_) std::free(p_);
+    }
     EdgeList& operator=(const EdgeListT& o) {
-        if (this != &o) v_ = o.v_, cut();
+        if (this != &o) assign(o.p_, o.n_);
         return *this;
     }
-    EdgeList& operator=(const EdgeListT<!Succs>& o) {
-        v_ = o.list(), cut();
-        return *this;
-    }
-    EdgeList& operator=(const BlockList& l) {
-        v_ = l;
-        cut();
-        return *this;
-    }
-    EdgeList& operator=(InitList<Block*> l) {
-        v_ = l;
-        cut();
-        return *this;
-    }
+    EdgeList& operator=(const EdgeListT<!Succs>& o) { return assign(o.begin(), o.size()); }
+    EdgeList& operator=(const BlockList& l) { return assign(l.begin(), l.size()); }
+    EdgeList& operator=(InitList<Block*> l) { return assign(l.begin(), l.size()); }
 
-    [[nodiscard]] const BlockList& list() const { return v_; }
-    operator const BlockList&() const { return v_; }
-    [[nodiscard]] Block* const* begin() const { return v_.begin(); }
-    [[nodiscard]] Block* const* end() const { return v_.end(); }
-    [[nodiscard]] Block* const* data() const { return v_.data(); }
-    [[nodiscard]] usize size() const { return v_.size(); }
-    [[nodiscard]] bool empty() const { return v_.empty(); }
-    [[nodiscard]] Block* operator[](usize k) const { return v_[k]; }
-    [[nodiscard]] Block* back() const { return v_.back(); }
+    [[nodiscard]] BlockList list() const {
+        BlockList l;
+        l.assign(begin(), end());
+        return l;
+    }
+    operator BlockList() const { return list(); }
+    [[nodiscard]] Block* const* begin() const { return p_; }
+    [[nodiscard]] Block* const* end() const { return p_ + n_; }
+    [[nodiscard]] Block* const* data() const { return p_; }
+    [[nodiscard]] usize size() const { return n_; }
+    [[nodiscard]] bool empty() const { return n_ == 0; }
+    [[nodiscard]] Block* operator[](usize k) const { return p_[k]; }
+    [[nodiscard]] Block* back() const { return p_[n_ - 1]; }
 
     void set(usize k, Block* b) {
-        v_[k] = b;
+        p_[k] = b;
         cut();
     }
     void push_back(Block* b) {
-        v_.push_back(b);
+        if (n_ == room()) [[unlikely]]
+            grow(n_ + 1);
+        p_[n_++] = b;
         bump();
     }
     void pop_back() {
-        v_.pop_back();
+        --n_;
         cut();
     }
     void clear() {
-        v_.clear();
+        n_ = 0;
         cut();
     }
     void replace(const Block* from, Block* to) {
-        std::ranges::replace(v_, from, to);
+        std::replace(p_, p_ + n_, const_cast<Block*>(from), to);
         cut();
     }
     void replace_first(const Block* from, Block* to) {
-        if (auto* p = find(v_, from); p != v_.end()) *p = to;
+        if (Block** p = std::find(p_, p_ + n_, from); p != p_ + n_) *p = to;
         cut();
     }
-    void reserve(usize k) { v_.reserve(k); }
     void erase(Block* const* pos) {
-        v_.erase(pos);
+        std::copy(pos + 1, end(), p_ + (pos - p_));
+        --n_;
         cut();
     }
 
    private:
+    [[nodiscard]] u32 room() const { return n_ <= 2 ? 2 : std::bit_ceil(n_); }
+    [[gnu::noinline]] void grow(u32 k) {
+        Block** p = static_cast<Block**>(std::malloc(std::bit_ceil(k) * sizeof(Block*)));
+        if (!p) std::abort();
+        std::copy(p_, p_ + n_, p);
+        if (p_ != in_) std::free(p_);
+        p_ = p;
+    }
+    EdgeList& assign(Block* const* v, usize k) {
+        if (k > room()) [[unlikely]]
+            grow(u32(k));
+        std::copy(v, v + k, p_);
+        n_ = u32(k);
+        cut();
+        return *this;
+    }
     inline Function* fn() const;
     inline void bump();
     inline void cut();
-    BlockList v_;
+    Block** p_ = in_;
+    Block* in_[2];
+    u32 n_ = 0;
 };
 
 inline void touch(Inst* i);
@@ -230,25 +248,30 @@ inline constexpr u32 asm_plain_access = 16;
 
 struct alignas(64) Block {
     Vec<Inst*> insts;
+    [[no_unique_address]] EdgeListT<true> succs;
     i32 id = 0;
     bool cold = false;
-    bool dispatch = false;
-    bool hint_cold = false;
-    bool vector_loop = false;
-    EdgeListT<true> succs;
+    bool dispatch : 1 = false;
+    bool hint_cold : 1 = false;
+    bool vector_loop : 1 = false;
+    bool in_handler : 1 = false;
+    bool lane_rest : 1 = false;
+    bool likely_case : 1 = false;
+    i16 loop_depth = 0;
+    i32 rpo = -1;
+    [[no_unique_address]] EdgeListT<false> preds;
+    u32 last_kid = 0;
     Function* fn = nullptr;
-    EdgeListT<false> preds;
+    Block* idom = nullptr;
+    u64 count = 0;
+    i32 dom_pre = -1, dom_post = -1;
 #ifdef FTL_CHECKED
     u64 insts_hash = 0;
 #endif
-    u64 count = 0;
-    i32 rpo = -1;
-    i32 loop_depth = 0;
-    f32 freq = 0, loop_freq = 0, branch_w = 0;
-    Block* idom = nullptr;
-    BlockList dom_children;
-    i32 dom_pre = -1, dom_post = -1;
-    bool in_handler = false;
+    struct DomChildren;
+    [[nodiscard]] inline DomChildren dom_children() const;
+    [[nodiscard]] inline Block* next_dom_child(usize& at) const;
+    inline void add_dom_child(Block* c);
     [[nodiscard]] bool dom_holds(const Block* b) const {
         return dom_pre >= 0 && b->dom_pre >= dom_pre && b->dom_post <= dom_post;
     }
@@ -358,7 +381,18 @@ struct alignas(64) Block {
         return k;
     }
 };
-static_assert(offsetof(Block, succs) + sizeof(Block::succs) <= 64, "Block: the walks' fields in line 0");
+static_assert(offsetof(Block, rpo) + sizeof(Block::rpo) <= 64, "Block: the walks' fields in line 0");
+#ifndef FTL_CHECKED
+static_assert(sizeof(void*) != 8 || sizeof(Block) == 128, "Block: two cache lines");
+#endif
+
+struct DomKid {
+    Block* b;
+    u32 next;
+};
+struct BlockFreq {
+    f32 freq, loop_freq, branch_w;
+};
 
 struct BodyFreeLists {
     Inst* insts = nullptr;
@@ -404,9 +438,9 @@ struct SwitchTable {
 };
 
 struct GlobalUses {
-    Vec<u32> escaped;
-    Vec<u32> taken_in;
-    Vec<Pair<Block*, Inst*>> loads;
+    ThinVec<u32> escaped;
+    ThinVec<u32> taken_in;
+    ThinVec<PlainPair<Block*, Inst*>> loads;
     bool operator==(const GlobalUses&) const = default;
 };
 
@@ -414,7 +448,8 @@ struct Function {
     String name;
     GlobalUses global_uses;
     Vec<Function*> lowered_callees;
-    Vec<u8> no_capture;
+    ThinVec<Inst*> calls;
+    ThinVec<u8> no_capture;
     void* code = nullptr;
     void* memo = nullptr;
     i64 text_pos = -1, table_pos = -1;
@@ -426,19 +461,21 @@ struct Function {
     bool reachable = false;
     bool avx512_target = false;
     u32 decl_line = 0;
-    Vec<u8> restrict_params;
-    Vec<u32> deref_params;
+    ThinVec<u8> restrict_params;
+    ThinVec<u32> deref_params;
     u64 asm_impossible_at = 0;
-    Vec<Ty> params;
+    ThinVec<Ty> params;
     Vec<Block*> blocks;
-    Vec<SwitchTable> switches;
-    Vec<SwitchCase> switch_cases;
-    Vec<f32> switch_weights;
+    Vec<DomKid> dom_kids;
+    Vec<BlockFreq> block_freq;
+    ThinVec<SwitchTable> switches;
+    ThinVec<SwitchCase> switch_cases;
+    ThinVec<f32> switch_weights;
     u32 cfg_epoch = 0;
     void cfg_changed() { ++cfg_epoch; }
     u32 ir_epoch = 0;
-    Vec<u32> inst_stamps;
 #ifdef FTL_CHECKED
+    Vec<u32> inst_stamps;
     Vec<u64> inst_hashes, op_hashes;
 #endif
     void stamp(const Inst* i);
@@ -474,7 +511,8 @@ struct Function {
     bool o0_vector = false;
     bool calls_setjmp = false;
     bool never_entered = false;
-    bool weak_inline = false;
+    bool weak_inline : 1 = false;
+    bool no_popcnt : 1 = false;
     bool exc_entry_clear = false;
     bool keeps_exc_flag = false;
     bool exc_always = false;
@@ -483,11 +521,11 @@ struct Function {
     bool constant_p = false;
     bool naked_asm = false;
     u8 lowered_scan = 0;
+    u8 wide_insts = 0;
     bool cross_valid = false;
     bool float_selects = true;
     bool reg_ret = false;
-    bool no_popcnt = false;
-    Vec<Inst*> cross_users;
+    ThinVec<Inst*> cross_users;
     struct RetPiece {
         u8 offset;
         Ty mem;
@@ -509,11 +547,11 @@ struct Function {
         u8 align;
         RetPiece p;
     };
-    Vec<ArgPiece> arg_pieces;
-    Vec<Function*> fnptr_table;
+    ThinVec<ArgPiece> arg_pieces;
+    ThinVec<Function*> fnptr_table;
     Vec<Vec<u8>> local_consts;
-    Vec<i32> local_const_globals;
-    Vec<u32> lines;
+    ThinVec<i32> local_const_globals;
+    ThinVec<u32> lines;
     Vec<DebugVar> debug_vars;
 
     Inst* new_inst(Op op, Ty ty) {
@@ -548,6 +586,9 @@ struct Function {
         return b;
     }
 };
+#ifndef FTL_CHECKED
+static_assert(sizeof(void*) != 8 || sizeof(Function) == 480 + sizeof(String), "Function: 504 bytes (ftlc)");
+#endif
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Inst*) { return usize(f.next_id); }
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Block*) { return f.blocks.size(); }
 template <class N, class T> struct ById : Vec<T> {
@@ -595,16 +636,12 @@ constexpr bool edit_stamps = true;
 #else
 constexpr bool edit_stamps = false;
 #endif
-[[gnu::noinline]] inline void grow_stamps(Function& f, usize id) {
-    f.inst_stamps.resize(max(id + 1, usize(f.next_id)) * 3 / 2 + 16);
-}
-[[gnu::always_inline]] inline void Function::stamp(const Inst* i) {
-    if constexpr (!edit_stamps) return;
-    usize id = usize(i->id);
-    if (id >= inst_stamps.size()) [[unlikely]]
-        grow_stamps(*this, id);
-    inst_stamps[id] = ++ir_epoch;
+[[gnu::always_inline]] inline void Function::stamp([[maybe_unused]] const Inst* i) {
 #ifdef FTL_CHECKED
+    usize id = usize(i->id);
+    if (id >= inst_stamps.size())
+        inst_stamps.resize(max(id + 1, usize(next_id)) * 3 / 2 + 16);
+    inst_stamps[id] = ++ir_epoch;
     if (id >= inst_hashes.size()) inst_hashes.resize(inst_stamps.size()), op_hashes.resize(inst_stamps.size());
     inst_hashes[id] = content_hash(i), op_hashes[id] = operands_hash(i);
 #endif
@@ -612,6 +649,42 @@ constexpr bool edit_stamps = false;
 inline void touch(Inst* i) {
     if constexpr (!edit_stamps) return;
     if (Block* b = i->block) b->fn->stamp(i);
+}
+struct Block::DomChildren {
+    struct It {
+        const DomKid* kids;
+        u32 at, last;
+        Block* operator*() const { return kids[at].b; }
+        void operator++() { at = at == last ? 0 : kids[at].next; }
+        bool operator!=(std::default_sentinel_t) const { return at != 0; }
+    };
+    const DomKid* kids;
+    u32 last;
+    It begin() const { return {kids, last ? kids[last].next : 0, last}; }
+    std::default_sentinel_t end() const { return {}; }
+};
+inline Block::DomChildren Block::dom_children() const { return {fn->dom_kids.data(), last_kid}; }
+inline Block* Block::next_dom_child(usize& at) const {
+    if (at == last_kid) return nullptr;
+    const DomKid* kids = fn->dom_kids.data();
+    at = kids[at ? at : last_kid].next;
+    return kids[at].b;
+}
+inline void Block::add_dom_child(Block* c) {
+    Vec<DomKid>& kids = fn->dom_kids;
+    if (kids.empty()) kids.push_back({nullptr, 0});
+    u32 k = u32(kids.size());
+    kids.push_back({c, last_kid ? kids[last_kid].next : k});
+    if (last_kid) kids[last_kid].next = k;
+    last_kid = k;
+}
+[[nodiscard]] inline const BlockFreq& freq_of(const Function& f, const Block* b) {
+#ifdef FTL_CHECKED
+    if (f.block_freq.size() != f.blocks.size() || usize(b->id) >= f.block_freq.size()) [[unlikely]]
+        fatal("internal: {}: block frequencies of {} blocks read for b{} of {}", f.name, f.block_freq.size(), b->id,
+              f.blocks.size());
+#endif
+    return f.block_freq[b->id];
 }
 template <bool Succs> inline Function* EdgeListT<Succs>::fn() const {
     constexpr usize at = Succs ? offsetof(Block, succs) : offsetof(Block, preds);
@@ -631,6 +704,9 @@ inline void Block::edited() {
 #endif
 }
 inline void Block::stamped(const Inst* i) const { fn->stamp(i); }
+[[nodiscard]] inline bool never_reached(const Block* b) {
+    return b->insts.size() == 1 && b->insts[0]->op == Op::Unreachable;
+}
 inline void Block::placed([[maybe_unused]] Inst* i) {
 #ifdef FTL_CHECKED
     fn->stamp(i);
@@ -792,6 +868,8 @@ struct Module {
     u64 isa = 0;
     bool null_checks = false;
     bool optimize_size = false;
+    bool profiled = false;
+    bool switch_hints = false;
     bool coroutines = false;
     bool gnu_vectors = false;
     bool reactor = false;

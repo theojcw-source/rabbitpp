@@ -118,9 +118,12 @@ inline constexpr bool target_runs_here = target_os_linux;
 
 inline constexpr bool target_has_x86_vector_ops = per_arch(true, false, false);
 inline constexpr bool target_has_neon_ops = per_arch(false, true, false);
+inline constexpr bool target_has_neon = per_arch(false, true, false);
+inline constexpr bool target_has_vec128_int = per_arch(true, true, false);
 inline constexpr int target_vector_bits = per_arch(512, 128, 128);
 inline constexpr bool target_has_mulh = per_arch(true, true, false);
 inline constexpr bool target_has_base_index_disp = per_arch(true, false, false);
+inline bool a64_lse = target_os_macos;
 inline constexpr bool target_has_fma = per_arch(true, true, false);
 inline constexpr bool target_fma_is_baseline = per_arch(false, true, false);
 inline constexpr bool target_popcnt_is_baseline = per_arch(false, true, true);
@@ -129,9 +132,11 @@ inline constexpr bool target_unrolls_nests = per_arch(true, true, true);
 inline constexpr bool target_fills_any_counter_loop = per_arch(false, true, true);
 inline constexpr bool target_min_is_x86 = per_arch(true, true, false);
 inline constexpr bool target_has_fp_to_u64 = per_arch(false, false, true);
+inline constexpr bool target_carries_loop_values = per_arch(false, true, false);
 // A float out of an integer's range gives its nearest end, and a NaN zero, as fcvtz* does; x86 gives the least integer.
 inline constexpr bool target_fp_to_int_saturates = per_arch(false, true, false);
 inline constexpr bool target_has_overflow_flags = per_arch(true, true, false);
+inline constexpr bool target_floats_in_own_registers = per_arch(false, true, false);
 inline constexpr bool target_has_two_word_return = per_arch(true, true, true);
 // Apple's arm64 does not let an unnamed bit-field raise a structure's alignment; AAPCS does.
 inline constexpr bool target_bitfields_aapcs = per_arch(false, true, false) && !target_os_macos;
@@ -140,6 +145,7 @@ inline constexpr bool target_has_stack_protector = per_arch(true, false, false);
 inline constexpr bool target_clear_cache_is_noop = per_arch(true, false, true);
 inline constexpr bool target_fp_to_unsigned_negative_zero = per_arch(false, true, false);
 inline constexpr bool target_default_nan_negative = per_arch(true, false, true);
+inline constexpr bool target_can_pie = target_os_linux;
 inline constexpr bool target_has_threads = target_os_unix;
 inline constexpr bool target_has_signals = target_os_unix;
 inline constexpr bool target_has_processes = target_os_unix;

@@ -420,8 +420,8 @@ void __ftl_sink_open(void* save, char* buf, unsigned long n);
 int __ftl_sink_close(void* save);
 void __ftl_put_fmt_f64(double v, int width, int flags, int prec, int mode);
 void __ftl_put_fmt_hexf(double v, int width, int flags, int prec, int upper);
-int __ftl_fmt_g_short(char* out, double v, int prec, int upper);
-inline int __ftl_fmt_float(char* b, int bn, double v, long double lv, bool ld, int fl, long prec) {
+int __ftl_od_g_short(char* out, double v, int prec, int upper);
+inline int __ftl_od_fmt_float(char* b, int bn, double v, long double lv, bool ld, int fl, long prec) {
   int ff = fl & ios_base::floatfield;
   bool up = fl & ios_base::uppercase;
   int p = prec < 0 ? 6 : (int)prec;
@@ -602,13 +602,13 @@ template <> class basic_ostream<char, char_traits<char>> : virtual public basic_
   }
   basic_ostream& __flt_(double v, long double lv, bool ld) {
     if (streambuf* sb = ld || (unsigned long)__prec > 17 ? nullptr : __plain(32, floatfield | showpoint | showpos))
-      if (int n = __ftl_fmt_g_short(sb->__p, v, (int)__prec, __fl & uppercase); n >= 0)
+      if (int n = __ftl_od_g_short(sb->__p, v, (int)__prec, __fl & uppercase); n >= 0)
         return sb->__p += n, *this;
     char b[512];
-    int n = __ftl_fmt_float(b, sizeof b, v, lv, ld, __fl, __prec);
+    int n = __ftl_od_fmt_float(b, sizeof b, v, lv, ld, __fl, __prec);
     if (n >= (int)sizeof b) {
       string s(n, 0);
-      __ftl_fmt_float(&s[0], n + 1, v, lv, ld, __fl, __prec);
+      __ftl_od_fmt_float(&s[0], n + 1, v, lv, ld, __fl, __prec);
       if (__lc && __ftl_loc_put) return __ftl_loc_put(*this, s.data(), n, true);
       return __ftl_put_slow(*this, s.data(), n, s[0] == '-' || s[0] == '+');
     }
@@ -757,6 +757,14 @@ inline ostream& flush(ostream& os) { return os.flush(); }
 //@section iterator locale ios iomanip sstream iostream fstream istream ostream streambuf filesystem syncstream spanstream
 
 const char* __ftl_dec_parse(const char* p, const char* l, int neg, int fl, double* v);
+inline const char* __ftl_od_dec_parse(const char* p, const char* l, int neg, int fl, double* v) {
+  return __ftl_dec_parse(p, l, neg, fl, v);
+}
+template <class T> T __ftl_od_strto(const char* s, char** e) {
+  if constexpr (is_same_v<T, float>) return strtof(s, e);
+  else if constexpr (is_same_v<T, double>) return strtod(s, e);
+  else return strtold(s, e);
+}
 inline streambuf* __ftl_cin_sb = nullptr;
 extern char __ftl_ibuf[65536];
 extern __thread long __ftl_ipos, __ftl_ilen, __ftl_idrop;
@@ -866,7 +874,7 @@ template <> class basic_istream<char, char_traits<char>> : virtual public basic_
       streambuf* sb = __sb;
       const char *p = sb->__g, *e = sb->__eg, *d = p + (p < e && (*p == '+' || *p == '-'));
       double r;
-      const char* q = d < e && ((unsigned)(*d - '0') < 10 || *d == '.') ? __ftl_dec_parse(d, e, *p == '-', 2, &r) : 0;
+      const char* q = d < e && ((unsigned)(*d - '0') < 10 || *d == '.') ? __ftl_od_dec_parse(d, e, *p == '-', 2, &r) : 0;
       bool n = q && !(q < e && (*q | 32) == 'e');
       if (n && q == e && sb->__stable) {
         sb->__g = (char*)e;
@@ -953,7 +961,7 @@ template <> class basic_istream<char, char_traits<char>> : virtual public basic_
       char* e = nullptr;
       if constexpr (flt) {
         errno = 0;
-        T r = is_same_v<T, float> ? strtof(src, &e) : is_same_v<T, double> ? strtod(src, &e) : strtold(src, &e);
+        T r = __ftl_od_strto<T>(src, &e);
         if (!n || e != src + n) v = 0, err = failbit;
         else if (errno == ERANGE && (r > 1 || r < -1))
           v = r > 0 ? numeric_limits<T>::max() : -numeric_limits<T>::max(), err = failbit;

@@ -36,18 +36,10 @@ wctype_t wctype(const char* name) {
 }
 int iswctype(wint_t c, wctype_t t) {
   switch (t) {
-    case 1: return iswalnum(c);
-    case 2: return iswalpha(c);
-    case 3: return iswblank(c);
-    case 4: return iswcntrl(c);
-    case 5: return iswdigit(c);
-    case 6: return iswgraph(c);
-    case 7: return iswlower(c);
-    case 8: return iswprint(c);
-    case 9: return iswpunct(c);
-    case 10: return iswspace(c);
-    case 11: return iswupper(c);
-    case 12: return iswxdigit(c);
+    case 1: return iswalnum(c);   case 2: return iswalpha(c);   case 3: return iswblank(c);
+    case 4: return iswcntrl(c);   case 5: return iswdigit(c);   case 6: return iswgraph(c);
+    case 7: return iswlower(c);   case 8: return iswprint(c);   case 9: return iswpunct(c);
+    case 10: return iswspace(c);  case 11: return iswupper(c);  case 12: return iswxdigit(c);
     default: return 0;
   }
 }
@@ -406,10 +398,17 @@ int* wcstok(int* s, const int* delim, int** save) {
   return s;
 }
 int* wcsncat(int* d, const int* s, unsigned long n) {
-  int* p = d + wcslen(d);
-  unsigned long i = 0;
-  for (; i < n && s[i]; i++) p[i] = s[i];
-  p[i] = 0;
+  int* p = d;
+  while (p - d < 8 && *p) p++;
+  if (p - d == 8) p += wcslen(p);
+  if (n <= 8) {
+    while (n-- && *s) *p++ = *s++;
+  } else {
+    const unsigned long k = wcsnlen(s, n);
+    wmemcpy(p, s, k);
+    p += k;
+  }
+  *p = 0;
   return d;
 }
 int* wcsdup(const int* s) {

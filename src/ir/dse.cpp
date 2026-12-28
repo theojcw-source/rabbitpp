@@ -362,23 +362,15 @@ bool fold_fresh_local_loads(Function& f) {
                     fold_to(i, v);
                     break;
                 }
-                case Op::And:
-                case Op::Or:
-                case Op::Xor:
-                case Op::Shl:
-                case Op::Shr:
-                case Op::Sar: {
+                case Op::And: case Op::Or: case Op::Xor: case Op::Shl: case Op::Shr: case Op::Sar: {
                     if (i->ops[0]->op != Op::Const || i->ops[1]->op != Op::Const) break;
                     if (i->ty != Ty::I32 && i->ty != Ty::I64) break;
                     i64 v;
                     if (fold_int_binary(i->op, i->ops[0]->imm, i->ops[1]->imm, i->ty == Ty::I64, v)) fold_to(i, v);
                     break;
                 }
-                case Op::Call:
-                case Op::Syscall:
-                case Op::VMem:
-                case Op::VOp:
-                case Op::MemCopy: clobber_escaped(); break;
+                case Op::Call: case Op::Syscall: case Op::VMem:
+                case Op::VOp: case Op::MemCopy: clobber_escaped(); break;
                 default: break;
             }
         }

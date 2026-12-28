@@ -131,6 +131,7 @@ enum : u8 {
 enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 };
 enum : u8 { SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
+enum : u8 { SufGlobalStd = 0x20, SufGlobalGap = 0x10 };
 enum : u8 { SufFallthrough = 1 };
 enum : u8 { SufCounted = 0x10, SufBlock = 0x20 };       // on the `*` read for the `^` of a block type
 
@@ -155,6 +156,11 @@ struct Token {
     SrcLoc loc() const { return {line, col}; }
 };
 static_assert(std::is_trivially_default_constructible_v<Token>);
+inline bool global_std_name(const Token& t) { return t.kind == Tok::Ident && (t.suffix & SufGlobalStd); }
+inline StringView global_std_text(const Token& t) {
+    return !global_std_name(t) ? "" : t.suffix & SufGlobalGap ? ":: " : "::";
+}
+inline constexpr Tok finish_checked[] = {Tok::PPNumber, Tok::StrLit, Tok::CharLit, Tok::KwTemplate, Tok::PluginLit};
 
 inline constexpr StringView exc_unit_text = "throw try co_await co_yield co_return contract_assert pre post "
                                             "exception_ptr current_exception rethrow_exception make_exception_ptr "
@@ -238,10 +244,12 @@ struct LexResult {
         u32 table = 0;
         u32 ntok = 0, nstr = 0;
         const char* strs = nullptr;
+        bool trusted = false;
     };
     Vec<LazySpan> lazy;
     struct LazyImage {
         u32 first = 0, n = 0, table = 0;
+        bool trusted = false;
         const u8* recs = nullptr;
         StringView strs, pool;
         const char* src = nullptr;
@@ -267,7 +275,15 @@ struct LexResult {
     bool may_alias = false;
     bool sections = false;
     u8 exc_coro_words = 0;
+    enum : u8 { WordThrow = 1, WordExcLib = 2, WordContract = 4, WordCoro = 8, WordAllocOp = 16, WordsAll = 31 };
+    struct UnitMarks {
+        usize begin = 0, end = 0;
+        u8 words = WordsAll;
+        Vec<u32> at;
+        bool covers(usize from, usize to) const { return begin == from && end - begin == to - from; }
+    };
     u32 lazy_count = 0;
+    UnitMarks marks;
     usize runtime_end = 0;
     Vec<Pair<usize, usize>> runtime_demanded;
     Vec<Pair<usize, usize>> c_shared_lib;
@@ -293,6 +309,8 @@ struct LexResult {
     };
     Vec<PluginAttr> plugin_attrs;
     bool plugin_attr_lists = false;
+    bool alloc_op = false;
+    bool restrict_forms = false;
     void (*providers)(void*, LexResult&, usize) = nullptr;
     void* providers_arg = nullptr;
     bool (*preprocessed)(void*, LexResult&, usize) = nullptr;

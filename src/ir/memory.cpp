@@ -90,7 +90,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             }
     }
     for (Block* b : f.blocks) {
-        if (!(target_has_x86_vector_ops || target_has_neon_ops) || !any_v128) break;
+        if (!target_has_vec128_int || !any_v128) break;
         const Vec<Inst*>& v = b->insts;
         for (usize k = 0; k < v.size(); ++k) {
             auto zero_at = [&](const Inst* st, i64& off) -> Inst* {
@@ -271,10 +271,7 @@ bool expand_small_mem_copies(Function& f, bool fields_only, bool vectors_only) {
             Vec<Inst*> seq;
             Vec<Pair<i64, Inst*>> vals;
             auto sb = IRBuilder(f).collect(b, seq);
-            // NEON: only the locals that <arm_neon.h> reads or writes whole; other vectors live lane by lane.
-            auto neon_local = [&](const Inst* a) { return a->op == Op::Alloca && vec_local_kind[a] == 1; };
-            bool vec = (target_has_x86_vector_ops || (target_has_neon_ops && m->align() == 16 && (neon_local(dst) || neon_local(src))))
-                && m->align() >= 16 && m->imm % m->align() == 0;
+            bool vec = target_has_vec128_int && m->align() >= 16 && m->imm % m->align() == 0;
             Ty vt = m->align() == 64 ? Ty::V512 : m->align() == 32 ? Ty::V256 : Ty::V128;
             bool fl = !vec && m->imm % 4 == 0 && m->imm <= 16
                 && ((dst->op == Op::Alloca && floats[dst->id] == OnlyFloatAccess)
@@ -1822,7 +1819,7 @@ struct ReloadTree {
             const Inst* a = x->block == b ? x->ops[j] : x;
             return same_value(a, y) || (need && same_value(reload_peel(a, need), reload_peel(y, need)));
         }
-        if (depth > 3) return false;
+        if (depth > 3 || !reload_arith(x->op)) return false;
         if (need) y = reload_peel(y, need);
         int wide = reload_ext_width(x->op);
         if (wide && need && wide >= need) return alike(x->ops[0], y, need, depth + 1);
@@ -2051,7 +2048,7 @@ bool forward_stores_through_joins(Function& f) {
                 if (!apart) continue;
             }
             if (op == Op::Load && l->ty == Ty::V128) {
-                if (header && target_has_x86_vector_ops && l->mem == Ty::V128 && l->ops[0]->block != b)
+                if (header && target_has_vec128_int && l->mem == Ty::V128 && l->ops[0]->block != b)
                     changed |= join_fwd_forward_packet(f, tails, vals, b, k);
             } else if (op == Op::Load && k < 8) {
                 if (((l->ty == l->mem && (l->ty == Ty::I32 || l->ty == Ty::I64 || l->ty == Ty::F64 || l->ty == Ty::F32))
@@ -2123,7 +2120,7 @@ static bool neon_lane_accesses(Function& f) {
         Inst* v = b.load(Ty::V128, Ty::V128, p);
         if (i->op == Op::Load) {
             Inst* e = b.make(Op::VOp, fp ? i->mem : s == 8 ? Ty::I64 : Ty::I32, {v});
-            e->imm = (fp ? 0x5e000400 : s == 8 ? 0x4e003c00 : 0x0e003c00) | lane;  // dup, umov
+            e->imm = (fp ? 0x5e000400 : s == 8 ? 0x4e003c00 : 0x0e003c00) | lane | nv_raw;  // dup, umov
             if (s == 1) e = b.make(i->mem_signed ? Op::SExt8 : Op::ZExt8, Ty::I32, {e});
             if (s == 2) e = b.make(i->mem_signed ? Op::SExt16 : Op::ZExt16, Ty::I32, {e});
             if (!fp && s < 8 && i->ty == Ty::I64) e = b.make(i->mem_signed ? Op::SExt : Op::ZExt, Ty::I64, {e});
@@ -2133,7 +2130,7 @@ static bool neon_lane_accesses(Function& f) {
             Inst* y = i->ops[1];
             if (i->mem == Ty::F32 && y->ty == Ty::F64) y = b.make(Op::FTrunc, Ty::F32, {y});
             Inst* e = b.make(Op::VOp, Ty::V128, {v, y});
-            e->imm = (y->ty == Ty::F32 || y->ty == Ty::F64 ? 0x6e000400 : 0x4e001c00) | lane | nv_acc;  // ins
+            e->imm = (y->ty == Ty::F32 || y->ty == Ty::F64 ? 0x6e000400 : 0x4e001c00) | lane | nv_acc | nv_raw;  // ins
             b.store(Ty::V128, p, e);
         }
         i->dead = true;
@@ -2143,13 +2140,12 @@ static bool neon_lane_accesses(Function& f) {
     return any;
 }
 
-bool vector_lane_accesses(const Module& m, Function& f) {
-    if constexpr (target_has_neon_ops) return m.gnu_vectors && neon_lane_accesses(f);
-    if constexpr (!target_has_x86_vector_ops) return false;
+static bool vector_lane_accesses_in_locals(const Module& m, Function& f) {
+    if constexpr (!target_has_vec128_int) return false;
     if (!m.gnu_vectors || f.is_runtime) return false;
     u64 isa = f.low_isa ? f.low_isa : isa_of(m.isa, f);
     auto cand = [](const Inst* i) { return i->op == Op::Alloca && (i->imm == 16 || i->imm == 32 || i->imm == 64); };
-    if (!(isa & Sse41) || !any_of(f.blocks[0]->insts, cand)) return false;
+    if (!(target_has_neon || (isa & Sse41)) || !any_of(f.blocks[0]->insts, cand)) return false;
     bool vec = false;
     for (const Inst* i : insts_of(f)) {
         if (i->op == Op::Syscall) return false;
@@ -2251,6 +2247,11 @@ bool vector_lane_accesses(const Module& m, Function& f) {
     }
     if (any) rep.apply(f, true);
     return any;
+}
+
+bool vector_lane_accesses(const Module& m, Function& f) {
+    bool neon = target_has_neon_ops && m.gnu_vectors && neon_lane_accesses(f);
+    return vector_lane_accesses_in_locals(m, f) || neon;
 }
 
 bool vector_from_lane_loads(Function& f) {

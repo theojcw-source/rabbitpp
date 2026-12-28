@@ -13,21 +13,11 @@ struct LibraryLoad {
         const u8* filter = nullptr;
         const u8* filter_end = nullptr;
         u32 str_base = 0, lazy_base = 0, nstr = 0, nlazy = 0;
+        u32 body = 0;
         u8 kind = 0;
         bool c_shared = false;
     };
     Vec<Seg> segs;
-    struct Rec {
-        const u8* trig = nullptr;
-        const u8* uses = nullptr;
-        u32 key = 0, next = 0;
-        u32 ntrig = 0, nuse = 0, chunk = 0;
-        bool loaded = false;
-        u16 part = 0;
-        u32 count() const { return nuse & 0x3fffffff; }
-        bool ns() const { return nuse >> 31; }
-        bool rt() const { return nuse >> 30 & 1; }
-    };
     struct Gate {
         u32 nword = 0, nkey = 0;
         const u8* words = nullptr;
@@ -36,6 +26,8 @@ struct LibraryLoad {
     };
     struct Part {
         usize first = 0;
+        u32 word = 0;
+        i32 dup = -1;
         const u8* chunks = nullptr;
         const u8* hooks = nullptr;
         const u8* ent = nullptr;
@@ -44,17 +36,23 @@ struct LibraryLoad {
         u32 nrec = 0, nhook = 0, npay = 0, nalways = 0;
     };
     Vec<u8> need;
-    Vec<u8> is_demand;
     Vec<u32> demand;
+    usize demand_room = 0;
     Vec<u32> in_place;
     Vec<u32> in_place_marked;
-    Vec<u32> work, head, conds;
-    Vec<Rec> recs;
+    Vec<u32> work;
+    Vec<u32> conds;
+    Vec<u64> loaded;
+    Vec<i32> body_part;
     Vec<Gate> gates;
     Vec<Part> parts;
+    const u8* post_at = nullptr;
+    const u8* posts = nullptr;
     usize nloaded = 0, user_start = 0, strings_seen = 0;
     u32 syms_seen = 0;
     u32 nsym = 0;
+    u32 nbody = 0;
+    bool trusted = false;
 };
 bool load_library_image(
     const void* data, usize size, bool cxx, bool strict, const Vec<StringView>& headers, bool all_sections,
@@ -66,6 +64,7 @@ void place_library_tokens(void* load, const Token* unit, usize n, LexResult& lx)
 usize demand_library(void* load, u32 sym, LexResult& lx, Vec<Pair<usize, u32>>& recs);
 bool library_left_out(const void* load, u32 sym);
 void library_demand_keys(void* load, Vec<u32>& out);
+usize library_mark_demand_keys(void* load, Vec<u8>& pend, usize size);
 usize reload_library_for_pasted_names(LibraryLoad& load, LexResult& lx);
 struct PluginSupportText {
     const char* name;

@@ -77,8 +77,8 @@ char* __ftl_spare_lists[106];
 int __ftl_spare_lock;
 void __ftl_mutex_lock_slow(int* m);
 void __ftl_futex_wake(volatile void* a, int n);
-#define __FTL_SPARE_LOCK() do { if (__FTL_CAS4(&__ftl_spare_lock, 0, 1) != 0) __ftl_mutex_lock_slow(&__ftl_spare_lock); } while (0)
-#define __FTL_SPARE_UNLOCK() do { if (__FTL_XCHG4(&__ftl_spare_lock, 0) == 2) __ftl_futex_wake(&__ftl_spare_lock, 1); } while (0)
+#define __FTL_SPARE_LOCK() do { if (__FTL_LOCK4(&__ftl_spare_lock) != 0) __ftl_mutex_lock_slow(&__ftl_spare_lock); } while (0)
+#define __FTL_SPARE_UNLOCK() do { if (__FTL_UNLOCK4(&__ftl_spare_lock) == 2) __ftl_futex_wake(&__ftl_spare_lock, 1); } while (0)
 #define __FTL_PURGE_CLASS 81
 void __ftl_spare_note(long c, char* p);
 void __ftl_spare_put_all_at_exit(void) {
@@ -662,10 +662,11 @@ char* __ftl_alloc(long n) {
   return p;
 }
 char* __ftl_alloc_raw(long n) {
-  char* p = (char*)malloc((unsigned long)n);
-  return p ? p : __ftl_alloc(n);
+  char* p = (char*)malloc((unsigned long)n + !n);
+  if (!p) __ftl_out_of_memory();
+  return p;
 }
-void* __ftl_operator_new(unsigned long n) { return __ftl_alloc((long)n); }
+void* __ftl_operator_new(unsigned long n) { return __ftl_alloc_raw((long)n); }
 void __ftl_operator_delete(void* p) { free(p); }
 __thread long __ftl_node_freed[__FTL_HL_MAX + 1];
 char* __ftl_node_take(long n) {
@@ -796,9 +797,10 @@ void* realloc(void* p, unsigned long n) {
     if ((long)n > old) len += len / 8 & ~4095L;
 #endif
     long r = __builtin_syscall(__FTL_NR_mremap, (long)(c - 16), old + 16, len, 1);
-    if (r < 0 && r > -4096 && len > exact)
+    if (r == -14) __ftl_huge(c - 16, old + 16);
+    if (r < 0 && r > -4096)
       r = __builtin_syscall(__FTL_NR_mremap, (long)(c - 16), old + 16, len = exact, 1);
-    if (r < 0 && r > -4096) { errno = 12; return 0; }
+    if (r < 0 && r > -4096) goto copy;
     char* h = (char*)r;
     if (len >= 2097152 && old + 16 < 2097152) __ftl_huge(h, len);
     *(long*)h = (len - 16) | (255L << 48);
@@ -806,6 +808,7 @@ void* realloc(void* p, unsigned long n) {
     __ftl_mem_live += len - 16 - old;
     return h + 16;
   }
+copy:;
   void* q = malloc(n);
   if (!q) return (long)n <= old ? p : 0;
   memcpy(q, p, (unsigned long)(old < (long)n ? old : (long)n));

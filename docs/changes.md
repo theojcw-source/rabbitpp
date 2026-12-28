@@ -1,5 +1,17 @@
 # Changes
 
+## 0.5.1 (2026-12-28)
+
+- Various bug fixes and performance improvements.
+
+## 0.5.0 (2026-12-28)
+
+- Static position-independent executables with `-pie`.
+- The C++17 Bessel functions (`std::cyl_bessel_j` and the others).
+- `[[likely]]` and `[[unlikely]]` on `case` labels, and `__builtin_expect` on a `switch` value, are honored.
+- arm64 Linux: `ftlc` and the programs it builds run on ARMv8.0 CPUs (Raspberry Pi 3 and 4); inline assembly for hints, barriers and system registers.
+- Various bug fixes and performance improvements.
+
 ## 0.4.28 (2026-12-27)
 
 - Various bug fixes and performance improvements.

@@ -278,6 +278,7 @@ bool diag_json();
 
 [[noreturn]] void bail();
 void diag_report(Diagnostic g);
+extern thread_local Vec<Diagnostic>* trial_reports;
 FTL_DIAG_FORMATTED(error, (SrcLoc loc,), (loc,))
 FTL_DIAG_FORMATTED(warning, (Warn w, SrcLoc loc,), (w, loc,))
 [[nodiscard]] int diag_errors();

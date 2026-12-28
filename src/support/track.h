@@ -82,11 +82,13 @@ inline String dir_value(const char* path) {
 }
 
 inline bool on() { return recorder != nullptr; }
-inline void read(StringView path, StringView bytes) {
-    if (!on()) return;
+inline String read_value(StringView path, StringView bytes) {
     String v = hash128(bytes).hex(), sig = stat_sig(String(path).c_str(), true);
     if (!sig.empty()) v += "@" + sig;
-    add(Read, path, std::move(v));
+    return v;
+}
+inline void read(StringView path, StringView bytes) {
+    if (on()) add(Read, path, read_value(path, bytes));
 }
 inline void probe(const String& path) {
     if (on()) add(Probe, path, probe_value(path.c_str()));

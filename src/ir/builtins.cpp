@@ -195,6 +195,76 @@ static bool const_float(const Inst* v, f64& out) {
     return true;
 }
 
+static bool const_float_tree(const Inst* v, f64& out, int depth = 0) {
+    if (v->op == Op::FConst) return out = v->fimm, true;
+    if (v->op == Op::SIToF && v->ops[0]->is_const()) {
+        i64 k = v->ops[0]->ty == Ty::I32 ? i64(i32(v->ops[0]->imm)) : v->ops[0]->imm;
+        return out = v->ty == Ty::F32 ? f64(f32(k)) : f64(k), true;
+    }
+    auto is_fp = [](Ty t) { return t == Ty::F64 || t == Ty::F32; };
+    f64 x = 0, y = 0;
+    if (depth == 4 || v->ops.empty() || v->ops.size() > 2 || !is_fp(v->ty) || !is_fp(v->ops[0]->ty)
+        || !const_float_tree(v->ops[0], x, depth + 1)
+        || (v->ops.size() == 2 && (!is_fp(v->ops[1]->ty) || !const_float_tree(v->ops[1], y, depth + 1))))
+        return false;
+    switch (v->op) {
+        case Op::FAdd: out = x + y; break;
+        case Op::FSub: out = x - y; break;
+        case Op::FMul: out = x * y; break;
+        case Op::FDiv: out = x / y; break;
+        case Op::FNeg: out = -x; break;
+        case Op::FExt: out = x; break;
+        case Op::FTrunc:
+        case Op::FRound32: out = f64(f32(x)); break;
+        default: return false;
+    }
+    if (v->ty == Ty::F32) out = f64(f32(out));
+    return std::isfinite(out);
+}
+
+static bool fold_float_math_call(Inst* i) {
+    usize n = i->ops.size();
+    f64 x = 0, y = 0;
+    if (n < 1 || n > 2 || rounding_math || i->callee->user_body || i->ops[0]->ty != Ty::F32
+        || !const_float_tree(i->ops[0], x))
+        return false;
+    if (n == 2 && (i->ops[1]->ty != Ty::F32 || !const_float_tree(i->ops[1], y))) return false;
+    const String& name = i->callee->name;
+    if (name.size() < 4 || name.back() != 'f') return false;
+    struct Fn {
+        StringView name;
+        f64 (*eval)(f64, f64);
+        bool binary, may_vanish, arm;
+    };
+#define FTL_FN1(fn, vanish, arm) {#fn "f", [](f64 v, f64) { return std::fn(v); }, false, vanish, arm}
+#define FTL_FN2(fn, arm) {#fn "f", [](f64 v, f64 w) { return std::fn(v, w); }, true, true, arm}
+    static constexpr Fn table[] = {
+        FTL_FN1(sin, true, false),   FTL_FN1(cos, true, false),   FTL_FN1(tan, true, false),
+        FTL_FN1(asin, true, false),  FTL_FN1(acos, true, false),  FTL_FN1(atan, true, false),
+        FTL_FN1(sinh, true, false),  FTL_FN1(cosh, true, false),  FTL_FN1(tanh, true, false),
+        FTL_FN1(exp, false, false),  FTL_FN1(exp2, false, false), FTL_FN1(expm1, true, false),
+        FTL_FN1(log10, true, false), FTL_FN1(log1p, true, false), FTL_FN1(cbrt, true, false),
+        FTL_FN1(log, true, true),    FTL_FN1(log2, true, true),   FTL_FN2(pow, true),
+        FTL_FN2(atan2, false),       FTL_FN2(hypot, false)};
+#undef FTL_FN1
+#undef FTL_FN2
+    const Fn* fn = nullptr;
+    for (const Fn& t : table)
+        if (t.binary == (n == 2) && t.name == name) fn = &t;
+    if (!fn) return false;
+    f64 e = fn->eval(x, y);
+    f32 r = f32(e);
+    if (!std::isfinite(e) || !std::isfinite(r)) return false;
+    if (e == 0 ? !fn->may_vanish : std::fabs(r) < 0x1p-126f) return false;
+    if (e != 0) {
+        f64 below = f64(r) - f64(std::nextafter(r, -INFINITY)), above = f64(std::nextafter(r, INFINITY)) - f64(r);
+        if (std::fabs(e - f64(r)) > (fn->arm ? 0.08 : 0.35) * min(below, above)) return false;
+    }
+    i->callee = nullptr;
+    become_fconst(i, f64(r));
+    return true;
+}
+
 static i64 literal_length_at(const Module& m, const Inst* a) {
     auto bo = base_offset(a, false);
     const Inst* base = bo.base;
@@ -270,6 +340,7 @@ static bool lower_literal_strcmp(const Module& m, Function& f, Inst* c) {
     Block* b = c->block;
     usize k = b->index_of(c);
     Block* tail = f.new_block();
+    tail->count = b->count;
     tail->set_insts(Vec<Inst*>(b->insts.begin() + k, b->insts.end()));
     for (Inst* i : tail->insts) i->block = tail;
     b->truncate(k);
@@ -559,6 +630,10 @@ bool lower_builtin_calls(const Module& m, Function& f) {
             }
             if (int r = lower_bit_builtin(m, f, b, k, i); r) {
                 any |= r > 0;
+                continue;
+            }
+            if (i->ty == Ty::F32 && fold_float_math_call(i)) {
+                any = true;
                 continue;
             }
             if (fma_of(m.isa, f) && target_ops().fma && i->ops.size() == 3

@@ -76,7 +76,7 @@ constexpr bool hook_on_demand(usize id) {
         || id == usize(HookId::lib_map_btree);
 }
 
-inline StringView hook_name(usize i) {
+constexpr StringView hook_name(usize i) {
 #define FTL_HOOK_NAME(x) #x,
     static constexpr StringView names[] = {FTL_HOOKS(FTL_HOOK_NAME) FTL_NAMES(FTL_HOOK_NAME)
                                                FTL_ENTRIES(FTL_HOOK_NAME)};

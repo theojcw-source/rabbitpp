@@ -12,6 +12,7 @@ namespace Ftl::Backend {
 struct CodegenOptions {
     const char* input = nullptr;
     bool optimize = false;
+    bool pie = false;
     u64 isa = 0;
     bool debug = false;
     bool frame_pointer = false;
@@ -66,6 +67,7 @@ class Executable final : public IR::FunctionSink {
    private:
     CodegenOptions opts_;
     IR::Module* m_ = nullptr;
+    std::atomic<bool> ran_ = false;
     ExecutableState* s_;
 };
 
@@ -93,9 +95,12 @@ struct CallConv {
 };
 
 enum class RelocKind : u8 {
-    CallRel32,  CallRel32Off,  Abs32,          Rel32,         Abs32Code,  FuncAbs32,  TableAbs32,  TpOff32,
-    A64Call26,  A64MovAbs32,   A64MovTpOff32,  A64AdrPage21,  A64Lo12,
+    CallRel32,   CallRel32Off,  Abs32,       Rel32,        Abs32Code,      FuncAbs32,
+    TableAbs32,  TpOff32,       A64Call26,   A64MovAbs32,  A64MovTpOff32,  A64AdrPage21,
+    A64Lo12,     FuncTable64,   TableRel32,  ImageMark,    ImageOff32,
+    A64TpSub12,
 };
+enum class ImageMark : u8 { Base, Relr, RelrEnd, Rela, RelaEnd, Relro, RelroEnd };
 struct Reloc {
     u32 at;
     RelocKind kind;
@@ -135,12 +140,13 @@ inline bool windows_gui = false;
 struct LinkImage {
     u8* code = nullptr;
     usize code_size = 0;
-    u32 code_align = 16;
+    u32 code_align = 16, entry = 0;
     Vec<Reloc> relocs;
     i32 tcb = -1;
     bool debug = false;
     bool symbols = false;
     bool cxx = true;
+    bool pie = false;
     const char* input = nullptr;
     Vec<FuncDebug> funcs;
 #if defined(FTL_OS_WINDOWS)
@@ -164,6 +170,13 @@ inline i32 add_tcb_global(IR::Module& m) {
     return i32(m.globals.size() - 1);
 }
 
+constexpr StringView pie_align_message = "this -pie program's data alignment needs Linux 6.10 or newer\n";
+inline u32 image_align(const IR::Module& m) {
+    u32 a = os_info.max_page;
+    for (const auto& g : m.globals) a = max(a, g.align);
+    return a;
+}
+
 inline u32 a64_lo12_scale(u32 w) {
     return (w & 0x3B000000) != 0x39000000 ? 0 : (w & 0x04800000) == 0x04800000 && !(w >> 30) ? 4 : w >> 30;
 }
@@ -179,6 +192,11 @@ inline u64 fp_bits(f64 x, bool single) {
     return bits;
 }
 
+struct StartFixups {
+    bool words = false, odd = false, relro = false;
+    [[nodiscard]] bool relocates() const { return words || odd; }
+};
+StartFixups start_fixups(const LinkImage& img, const IR::Module& m);
 void write_executable(const char* path, LinkImage& img, IR::Module& m);
 
 String object_file(const String& payload);

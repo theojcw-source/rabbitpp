@@ -70,58 +70,34 @@ const IsaArch isa_arches[] = {
 };
 struct IsaExtra { const char* name; const char* own; const char* implies; };
 const IsaExtra isa_extras[] = {
-    {"3dnow", "__3dNOW__", ""},
-    {"3dnowa", "__3dNOW_A__ __3dNOW__", ""},
-    {"amx-bf16", "__AMX_BF16__ __AMX_TILE__", ""},
-    {"amx-complex", "__AMX_COMPLEX__ __AMX_TILE__", ""},
-    {"amx-fp16", "__AMX_FP16__ __AMX_TILE__", ""},
-    {"amx-int8", "__AMX_INT8__ __AMX_TILE__", ""},
-    {"amx-tile", "__AMX_TILE__", "xsave"},
-    {"apxf", "__APX_F__", ""},
+    {"3dnow",    "__3dNOW__",                 ""},      {"3dnowa",      "__3dNOW_A__ __3dNOW__",        ""},
+    {"amx-bf16", "__AMX_BF16__ __AMX_TILE__", ""},      {"amx-complex", "__AMX_COMPLEX__ __AMX_TILE__", ""},
+    {"amx-fp16", "__AMX_FP16__ __AMX_TILE__", ""},      {"amx-int8",    "__AMX_INT8__ __AMX_TILE__",    ""},
+    {"amx-tile", "__AMX_TILE__",              "xsave"}, {"apxf",        "__APX_F__",                    ""},
     {"avx10.1", "__AVX10_1_256__ __AVX10_1__ __AVX512BF16__ __AVX512FP16__ __AVX512VNNI__", "avx512vbmi avx512cd avx512dq avx512vl avx512vbmi2 avx512vpopcntdq avx512bitalg avx512ifma"},
     {"avx10.1-256", "__AVX10_1_256__ __AVX10_1__ __AVX512BF16__ __AVX512FP16__ __AVX512VNNI__", "avx512vbmi avx512cd avx512dq avx512vl avx512vbmi2 avx512vpopcntdq avx512bitalg avx512ifma"},
     {"avx10.1-512", "__AVX10_1_256__ __AVX10_1_512__ __AVX10_1__ __AVX512BF16__ __AVX512FP16__ __AVX512VNNI__", "avx512vbmi avx512cd avx512dq avx512vl avx512vbmi2 avx512vpopcntdq avx512bitalg avx512ifma"},
-    {"avx5124fmaps", "__AVX5124FMAPS__", "avx512f"},
-    {"avx5124vnniw", "__AVX5124VNNIW__", "avx512f"},
-    {"avx512er", "__AVX512ER__", "avx512f"},
-    {"avx512fp16", "__AVX512FP16__", "avx512bw"},
-    {"avx512pf", "__AVX512PF__", "avx512f"},
-    {"avx512vp2intersect", "__AVX512VP2INTERSECT__", "avx512dq"},
-    {"avxifma", "__AVXIFMA__", "avx2"},
-    {"avxneconvert", "__AVXNECONVERT__", "avx2"},
-    {"avxvnniint16", "__AVXVNNIINT16__", "avx2"},
-    {"avxvnniint8", "__AVXVNNIINT8__", "avx2"},
-    {"cldemote", "__CLDEMOTE__", ""},
-    {"clzero", "__CLZERO__", ""},
-    {"cmpccxadd", "__CMPCCXADD__", ""},
-    {"cx16", "", ""},
-    {"enqcmd", "__ENQCMD__", ""},
-    {"evex512", "", ""},
-    {"fma4", "__FMA4__", "avx sse4a"},
-    {"hle", "", ""},
-    {"hreset", "__HRESET__", ""},
-    {"kl", "__KL__", ""},
-    {"lwp", "__LWP__", ""},
-    {"mwait", "", ""},
-    {"mwaitx", "__MWAITX__", ""},
-    {"pconfig", "__PCONFIG__", ""},
-    {"prefetchi", "__PREFETCHI__", ""},
-    {"prefetchwt1", "__PREFETCHWT1__", ""},
-    {"ptwrite", "__PTWRITE__", ""},
-    {"raoint", "__RAOINT__", ""},
-    {"rtm", "__RTM__", ""},
-    {"sgx", "__SGX__", ""},
-    {"sha512", "__SHA512__", "avx"},
-    {"shstk", "__SHSTK__", ""},
-    {"sm3", "__SM3__", "avx"},
-    {"sm4", "__SM4__", "avx"},
-    {"tbm", "__TBM__", ""},
-    {"tsxldtrk", "__TSXLDTRK__", ""},
-    {"uintr", "__UINTR__", ""},
-    {"usermsr", "__USER_MSR__", ""},
-    {"wbnoinvd", "__WBNOINVD__", ""},
-    {"widekl", "__KL__ __WIDEKL__", ""},
-    {"xop", "__FMA4__ __XOP__", "avx sse4a"},
+    {"avx5124fmaps", "__AVX5124FMAPS__", "avx512f"},   {"avx5124vnniw",       "__AVX5124VNNIW__",       "avx512f"},
+    {"avx512er",     "__AVX512ER__",     "avx512f"},   {"avx512fp16",         "__AVX512FP16__",         "avx512bw"},
+    {"avx512pf",     "__AVX512PF__",     "avx512f"},   {"avx512vp2intersect", "__AVX512VP2INTERSECT__", "avx512dq"},
+    {"avxifma",      "__AVXIFMA__",      "avx2"},      {"avxneconvert",       "__AVXNECONVERT__",       "avx2"},
+    {"avxvnniint16", "__AVXVNNIINT16__", "avx2"},      {"avxvnniint8",        "__AVXVNNIINT8__",        "avx2"},
+    {"cldemote",     "__CLDEMOTE__",     ""},          {"clzero",             "__CLZERO__",             ""},
+    {"cmpccxadd",    "__CMPCCXADD__",    ""},          {"cx16",               "",                       ""},
+    {"enqcmd",       "__ENQCMD__",       ""},          {"evex512",            "",                       ""},
+    {"fma4",         "__FMA4__",         "avx sse4a"}, {"hle",                "",                       ""},
+    {"hreset",       "__HRESET__",       ""},          {"kl",                 "__KL__",                 ""},
+    {"lwp",          "__LWP__",          ""},          {"mwait",              "",                       ""},
+    {"mwaitx",       "__MWAITX__",       ""},          {"pconfig",            "__PCONFIG__",            ""},
+    {"prefetchi",    "__PREFETCHI__",    ""},          {"prefetchwt1",        "__PREFETCHWT1__",        ""},
+    {"ptwrite",      "__PTWRITE__",      ""},          {"raoint",             "__RAOINT__",             ""},
+    {"rtm",          "__RTM__",          ""},          {"sgx",                "__SGX__",                ""},
+    {"sha512",       "__SHA512__",       "avx"},       {"shstk",              "__SHSTK__",              ""},
+    {"sm3",          "__SM3__",          "avx"},       {"sm4",                "__SM4__",                "avx"},
+    {"tbm",          "__TBM__",          ""},          {"tsxldtrk",           "__TSXLDTRK__",           ""},
+    {"uintr",        "__UINTR__",        ""},          {"usermsr",            "__USER_MSR__",           ""},
+    {"wbnoinvd",     "__WBNOINVD__",     ""},          {"widekl",             "__KL__ __WIDEKL__",      ""},
+    {"xop",          "__FMA4__ __XOP__", "avx sse4a"},
 };
 static_assert(sizeof isa_extras / sizeof isa_extras[0] <= 64, "IsaState::extra: one bit per extra extension");
 constexpr u64 isa_default = isa_haswell;
@@ -277,10 +253,10 @@ String isa_predefs(u64 isa) {
     return out;
 }
 
-u64 pragma_target_isa(StringView src, u64 isa) {
+u64 pragma_target_isa(StringView src, u64 isa, const Vec<usize>& pragmas) {
     if constexpr (Ftl::arch_info.arch != Ftl::Arch::X64) return isa;
     int pushed = 0;
-    for (usize p = src.find("#pragma GCC "); p != StringView::npos; p = src.find("#pragma GCC ", p + 1)) {
+    for (usize p : pragmas) {
         StringView word = src.substr(p + 12, 12);
         if (word.starts_with("push_options")) ++pushed;
         if (word.starts_with("pop_options") && pushed) --pushed;
@@ -302,8 +278,8 @@ u64 pragma_target_isa(StringView src, u64 isa) {
     return isa;
 }
 
-u64 pragma_program_isa(StringView src, u64 isa) {
-    return isa & pragma_target_isa(src, isa);
+u64 pragma_program_isa(StringView src, u64 isa, const Vec<usize>& pragmas) {
+    return isa & pragma_target_isa(src, isa, pragmas);
 }
 
 }

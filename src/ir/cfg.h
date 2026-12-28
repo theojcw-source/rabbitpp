@@ -141,6 +141,11 @@ struct AddrForm {
     f.base = a;
     return f;
 }
+inline u64 to_count(f64 n) { return n < 0x1p64 ? n > 0 ? u64(n) : 0 : ~u64{0}; }
+inline f32 taken_share(const Inst* t) { return f32(i64(u64(t->imm) >> 32) - 1) / f32(1u << 30); }
+inline void set_taken_share(Inst* t, f32 s) {
+    set_imm(t, i64(u64(u32(t->imm)) | (s < 0 ? 0 : u64(std::clamp(s, 0.0f, 1.0f) * f32(1u << 30)) + 1) << 32));
+}
 inline void number_blocks(Function& f) {
     for (usize i = 0, n = f.blocks.size(); i < n; ++i) f.blocks[i]->id = i32(i);
 }
@@ -209,8 +214,19 @@ inline bool entry_decides(const Block* b, bool jumps_between, Decide decide) {
     return b->preds.size() == 1 && chain_decides(b->preds[0], b, jumps_between, decide);
 }
 Block* dedicated_preheader(Function& f, Block* h, Block* pre);
+[[nodiscard]] u64 edge_count(const Function& f, const Block* p, const Block* s);
+void profile_leave_count(const Function& f, const Block* p, Block* b, int side);
+inline void leave_count(const Function& f, const Block* p, Block* b, int side) {
+    if (f.profiled) profile_leave_count(f, p, b, side);
+}
+void move_count(Block* from, Block* to, u64 part, u64 whole);
+void profile_split_loop_count(const Function& f, Block* guard, Block* wide, Block* after, Block* rest, i64 factor);
+inline void split_loop_count(const Function& f, Block* guard, Block* wide, Block* after, Block* rest, i64 factor) {
+    if (f.profiled) profile_split_loop_count(f, guard, wide, after, rest, factor);
+}
 Block* split_edge(Function& f, Block* b, usize k);
 void split_critical_edges(Function& f);
+void repair_counts(Function& f);
 void compact_ids(Function& f);
 void release_body(Function& f);
 void compute_loop_depth(Function& f);
@@ -218,6 +234,9 @@ void compute_loop_depth(Function& f);
 void compute_block_freq(Function& f);
 [[nodiscard]] inline f32 depth_weight(i32 depth) { return f32(1u << (3 * min(depth, 6))); }
 [[nodiscard]] f32 succ_share(const Function& f, const Block* b, const Block* s);
-[[nodiscard]] f32 measured_share(const Function& f, const Block* b, const Block* s);
+[[nodiscard]] f32 profile_share(const Function& f, const Block* b, const Block* s);
+[[nodiscard]] inline f32 measured_share(const Function& f, const Block* b, const Block* s) {
+    return f.profiled ? profile_share(f, b, s) : -1;
+}
 
 }

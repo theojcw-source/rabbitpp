@@ -2,6 +2,11 @@
 // Copyright (c) 2026 Rysana, Inc.
 
 //@section memory
+#if defined(__aarch64__)
+#define __FTL_ORDER(...) , __VA_ARGS__
+#else
+#define __FTL_ORDER(...)
+#endif
 template <class T> struct default_delete;
 template <class T, class D = default_delete<T>> class unique_ptr;
 template <class T> constexpr bool __ftl_own_dd = !requires { typename default_delete<T>::__ftl_std; };
@@ -244,14 +249,14 @@ struct __ftl_cb {
 };
 extern int __ftl_threaded;
 inline void __ftl_cb_inc(long* n) {
-  if (__builtin_expect(__ftl_threaded, 0)) __builtin_ftl_asm(14 | 8 << 8, 0, n, 1L);
+  if (__builtin_expect(__ftl_threaded, 0)) __builtin_ftl_asm(14 | 8 << 8, 0, n, 1L __FTL_ORDER(0));
   else ++*n;
 }
 inline bool __ftl_cb_inc_nz(long* n) {
   if (__builtin_expect(__ftl_threaded, 0)) {
-    long c = __builtin_ftl_asm(11 | 8 << 8, 0, n);
+    long c = __builtin_ftl_asm(11 | 8 << 8, 0, n __FTL_ORDER(0));
     while (c > 0) {
-      long o = __builtin_ftl_asm(15 | 8 << 8, c, n, c + 1);
+      long o = __builtin_ftl_asm(15 | 8 << 8, c, n, c + 1 __FTL_ORDER(4));
       if (o == c) return true;
       c = o;
     }
@@ -265,7 +270,7 @@ __attribute__((noinline)) inline void __ftl_cb_free(__ftl_cb* b) { b->op(b, 1); 
 inline void __ftl_cb_weak_release(long* n) {
   __ftl_cb* b = (__ftl_cb*)n;
   if (__builtin_expect(__ftl_threaded, 0)) {
-    if (__builtin_ftl_asm(14 | 8 << 8, 0, &b->w, -1L) == 1) __ftl_cb_free(b);
+    if (__builtin_ftl_asm(14 | 8 << 8, 0, &b->w, -1L __FTL_ORDER(4)) == 1) __ftl_cb_free(b);
   } else if (--b->w == 0) __ftl_cb_free(b);
 }
 __attribute__((noinline)) inline void __ftl_cb_destroy_object(__ftl_cb* b) {
@@ -284,7 +289,7 @@ void __ftl_esft_base::__link(long* n, void* obj) {
 }
 inline void __ftl_cb_release(long* n) {
   if (__builtin_expect(__ftl_threaded, 0)) {
-    if (__builtin_ftl_asm(14 | 8 << 8, 0, n, -1L) == 1) __ftl_cb_destroy_object((__ftl_cb*)n);
+    if (__builtin_ftl_asm(14 | 8 << 8, 0, n, -1L __FTL_ORDER(4)) == 1) __ftl_cb_destroy_object((__ftl_cb*)n);
   } else if (--*n == 0) __ftl_cb_destroy_object((__ftl_cb*)n);
 }
 template <class T> struct __ftl_cb_ptr {
@@ -549,7 +554,7 @@ class shared_ptr {
   template <class E = element_type> requires(!is_void_v<E> && !is_array_v<T>) E& operator*() const { return *__p; }
   template <class E = element_type> requires is_array_v<T> E& operator[](long i) const { return __p[i]; }
   element_type* get() const { return __p; }
-  long use_count() const { return __n ? (long)__builtin_ftl_asm(11 | 8 << 8, 0, __n) : 0; }
+  long use_count() const { return __n ? (long)__builtin_ftl_asm(11 | 8 << 8, 0, __n __FTL_ORDER(0)) : 0; }
   bool unique() const { return use_count() == 1; }
   void reset() { __release(); }
   template <class Y> requires __ftl_sp_ptr_ok<Y, T> void reset(Y* q) {

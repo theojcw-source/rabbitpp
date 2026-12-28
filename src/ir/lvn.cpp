@@ -310,7 +310,11 @@ void local_value_numbering(const Module& m, Function& f) {
     AliasInfo ai(m, f, true);
     usize nkeys = 16 + function_size(f);
     i32 next = 1;
-    Vec<i32> ver(usize(ai.num_classes()), 0);
+    struct ClassVersions {
+        i32 ver, any_write, for_k, for_t, epoch, base, scale;
+    };
+    Scratch<Vec<ClassVersions>> versions;
+    versions.assign(usize(ai.num_classes()), {});
     i32 join_epoch = 0;
     i32 named_epoch = 0;
     constexpr u8 untyped = TbaaClasses;
@@ -339,9 +343,8 @@ void local_value_numbering(const Module& m, Function& f) {
         if (have_based && (arr == tv.epoch || arr == tv.v0)) bump_typed_raw(nbv, t);
     };
     auto typed_ver = [](const i32* arr, u8 t) { return max(arr[t], arr[untyped]); };
-    BlockMap<u8> writes_mem(f);
-    BlockMap<u16> write_types(f);
     bool region_named = false;
+    bool region_clean = false;
     bool region_heap = false;
     i8 hdr_loads = -1;
     auto heap_only = [&](Inst* addr) {
@@ -354,8 +357,14 @@ void local_value_numbering(const Module& m, Function& f) {
             fatal("internal: local_value_numbering: a buffer root without a header load");
         return hdr_loads && ai.roots_of(addr) == AliasInfo::vec_buffer_bit;
     };
-    BlockMap<Vec<i32>> local_writes(f);
-    BlockMap<Vec<Inst*>> local_stores(f);
+    struct BlockWrites {
+        Vec<i32> classes;
+        Vec<Inst*> stores;
+        i32 seen_by = 0;
+        u16 types = 0;
+        u8 mem = 0;
+    };
+    BlockMap<BlockWrites> writes_of(f);
     struct BasedWrite {
         Inst* base;
         i64 off, w;
@@ -386,8 +395,8 @@ void local_value_numbering(const Module& m, Function& f) {
     usize max_cells = 0;
     Block* sb = nullptr;
     auto local = [&](i32 c) {
-        writes_mem[sb] |= 2;
-        auto& v = local_writes[sb];
+        writes_of[sb].mem |= 2;
+        auto& v = writes_of[sb].classes;
         if (!contains(v, c)) v.push_back(c);
     };
     bool pack_loads = false;
@@ -408,27 +417,27 @@ void local_value_numbering(const Module& m, Function& f) {
             }
             bool writes = i->op == Op::Call ? !pure_call(i) && !readonly_call(i)
                                             : i->op == Op::Syscall || (i->op == Op::VMem && !is_prefetch(i));
-            if (writes && grows_call(i)) writes_mem[sb] |= 4, write_types[sb] |= 1u << TbaaHdr;
-            else if (writes) writes_mem[sb] |= 5;
+            if (writes && grows_call(i)) writes_of[sb].mem |= 4, writes_of[sb].types |= 1u << TbaaHdr;
+            else if (writes) writes_of[sb].mem |= 5;
             if (writes && i->op == Op::Call) ai.for_each_passed_class(i, local);
             if (i->op == Op::Store || i->op == Op::MemCopy) {
                 if (i->op == Op::Store) nkeys += i->ops[1]->is_const() ? 3 + max_narrowed : 2;
                 max_cells += 9;
                 i32 c = ai.class_of(i->ops[0]);
-                if (!ai.addressable(c) && ai.escapes(c)) writes_mem[sb] |= 4;
+                if (!ai.addressable(c) && ai.escapes(c)) writes_of[sb].mem |= 4;
                 BaseOffset<Inst> bo;
                 if (!ai.escapes(c)) {
                     if (i->op == Op::Store && ty_size(i->mem) <= 32 && ai.offset_of(i->ops[0]) != AliasInfo::unknown_offset)
-                        local_stores[sb].push_back(i);
+                        writes_of[sb].stores.push_back(i);
                     else local(c);
                 } else if (i->op == Op::Store && ty_size(i->mem) <= 32
                            && based_form(rep.resolve(i->ops[0]), i->tbaa, bo))
                     based_writes.push_back({bo.base, bo.off, i64(ty_size(i->mem)), i->tbaa, sb->id});
                 else if (i->op == Op::Store && i->tbaa != TbaaAny)
-                    write_types[sb] |= u16(1u << i->tbaa);
+                    writes_of[sb].types |= u16(1u << i->tbaa);
                 else if (i->op == Op::Store && c == AliasInfo::unknown_class && heap_only(i->ops[0]))
-                    writes_mem[sb] |= 8;
-                else writes_mem[sb] |= 1;
+                    writes_of[sb].mem |= 8;
+                else writes_of[sb].mem |= 1;
             }
         }
         typed |= any_typed;
@@ -458,8 +467,7 @@ void local_value_numbering(const Module& m, Function& f) {
     u16 region_types = 0;
     Vec<u32> region_based;
     usize region_nbased = 0;
-    BlockMap<i32> seen_at(f, -1);
-    Vec<Block*> work;
+    Scratch<Vec<Block*>> work;
     auto join_writes = [&](Block* j) -> u8 {
         region_local.clear();
         region_stores.clear();
@@ -467,6 +475,7 @@ void local_value_numbering(const Module& m, Function& f) {
         region_based.clear();
         region_nbased = 0;
         region_named = true;
+        region_clean = false;
         Block* d = j->idom;
         if (!d || d == j) return 3;
         work.clear();
@@ -475,14 +484,16 @@ void local_value_numbering(const Module& m, Function& f) {
         u8 w = 0;
         while (!work.empty()) {
             Block* x = take_back(work);
-            if (x == d || seen_at[x] == j->id) continue;
+            if (x == d) continue;
+            BlockWrites& bw = writes_of[x];
+            if (bw.seen_by == j->id + 1) continue;
             if (++visited > 32) {
                 region_local.clear();
                 region_stores.clear();
                 return 3;
             }
-            w |= writes_mem[x];
-            region_types |= write_types[x];
+            w |= bw.mem;
+            region_types |= bw.types;
             if (u32 n = have_based ? based_at[x->id + 1] - based_at[x->id] : 0) {
                 if ((region_nbased += n) <= 16) {
                     region_based.push_back(u32(x->id));
@@ -491,13 +502,14 @@ void local_value_numbering(const Module& m, Function& f) {
                         region_types |= u16(1u << based_writes[k].tb);
                 }
             }
-            for (i32 c : local_writes[x])
+            for (i32 c : bw.classes)
                 if (!contains(region_local, c))
                     region_local.push_back(c);
-            region_stores.insert(region_stores.end(), local_stores[x].begin(), local_stores[x].end());
-            seen_at[x] = j->id;
+            region_stores.insert(region_stores.end(), bw.stores.begin(), bw.stores.end());
+            bw.seen_by = j->id + 1;
             for (Block* p : x->preds) work.push_back(p);
         }
+        region_clean = !w && !region_types && !region_nbased && region_stores.empty() && region_local.empty();
         region_named = w & 4;
         region_heap = w & 8;
         if (region_stores.size() > 16) {
@@ -508,19 +520,15 @@ void local_value_numbering(const Module& m, Function& f) {
         }
         return w & 3;
     };
-    Vec<i32> any_write(usize(ai.num_classes()), 0);
     CellVersions cells(max_cells);
     auto cell_key = [](i32 c, i64 cell) {
         return u64(u32(c)) << 32 | u32(cell);
     };
     auto cell_ver = [&](i32 c, i64 cell) { return cells.find(cell_key(c, cell)); };
-    Vec<i32> for_k(usize(ai.num_classes()), 0), for_t(usize(ai.num_classes()), 0);
     auto field_key = [](i32 c, i64 cell) {
         return (u64(u32(c)) << 32 | u32(cell)) ^ (1ull << 63);
     };
     auto field_ver = [&](i32 c, i64 cell) { return cells.find(field_key(c, cell)); };
-    Vec<i32> vepoch(usize(ai.num_classes()), 0), vbase(usize(ai.num_classes()), 0);
-    Vec<i32> vscale(usize(ai.num_classes()), 0);
     auto vcell_key = [](i32 c, IndexPart v, i64 cell) {
         return (1ull << 62) ^ (u64(u32(c)) << 40)
             ^ (u64(u32(v.root->id)) << 14) ^ (u64(v.scale) << 20)
@@ -557,17 +565,17 @@ void local_value_numbering(const Module& m, Function& f) {
         return st;
     };
     auto bump_vepoch = [&](i32 c) {
-        bump(vepoch[c]);
-        if (vbase[c]) {
-            ver_undo.push_back({&vbase[c], vbase[c]});
-            vbase[c] = 0;
+        bump(versions[c].epoch);
+        if (versions[c].base) {
+            ver_undo.push_back({&versions[c].base, versions[c].base});
+            versions[c].base = 0;
         }
     };
     auto bump_class = [&](i32 c) {
-        bump(any_write[c]);
-        bump(ver[c]);
-        bump(for_k[c]);
-        bump(for_t[c]);
+        bump(versions[c].any_write);
+        bump(versions[c].ver);
+        bump(versions[c].for_k);
+        bump(versions[c].for_t);
         bump_vepoch(c);
     };
     enum : u8 { UnknownClassForm, KForm, TForm, UForm };
@@ -625,7 +633,7 @@ void local_value_numbering(const Module& m, Function& f) {
             lo = cell_ver(c, off >> 2);
             i64 last = last_cell(off, w);
             hi = last == off >> 2 ? lo : cell_ver(c, last);
-            vc = for_k[c];
+            vc = versions[c].for_k;
             tag |= 32;
             site.width_failed = false;
             site.form = KForm, site.pos = off, site.last = last_cell(off, w);
@@ -633,20 +641,21 @@ void local_value_numbering(const Module& m, Function& f) {
             i64 m = ((fc % st) + st) % st;
             lo = field_ver(c, m >> 2);
             hi = (m + w - 1) >> 2 == m >> 2 ? lo : field_ver(c, (m + w - 1) >> 2);
-            vc = for_t[c];
+            vc = versions[c].for_t;
             tag |= 64;
             site.form = TForm, site.pos = m, site.last = (m + w - 1) >> 2;
         } else if (IndexPart v; w <= 8 && v_form(addr, c, &v, &fc) && two_cells(fc, w)) {
             lo = vcell_ver(c, v, fc >> 2);
             hi = (fc + w - 1) >> 2 == fc >> 2 ? lo : vcell_ver(c, v, (fc + w - 1) >> 2);
-            vc = vepoch[c];
-            if (vbase[c] != 0 && (vbase[c] != v.root->id + 1 || vscale[c] != v.scale)) lo = hi = ver[c];
+            vc = versions[c].epoch;
+            if (versions[c].base != 0 && (versions[c].base != v.root->id + 1 || versions[c].scale != v.scale))
+                lo = hi = versions[c].ver;
             tag |= 128;
             site.form = UForm;
             site.width_failed = true;
         } else {
-            lo = hi = any_write[c];
-            vc = ver[c];
+            lo = hi = versions[c].any_write;
+            vc = versions[c].ver;
             site.form = UForm;
         }
         return VKey{tag | (shared & 0xFFFFFFF) << 8 | (vc & 0xFFFFFFF) << 36, addr->id, lo, hi, Op::Load, ty};
@@ -710,7 +719,7 @@ void local_value_numbering(const Module& m, Function& f) {
             bump_typed(tv.v0, tb);
             return;
         }
-        bump(any_write[c]);
+        bump(versions[c].any_write);
         i64 off = ai.offset_of(addr), fc = 0, st = 0;
         if (i64 o0, x; off == AliasInfo::unknown_offset && addr->op == Op::Add && addr->ops.size() == 2
             && ai.class_of(addr->ops[0]) == c && (o0 = ai.offset_of(addr->ops[0])) != AliasInfo::unknown_offset
@@ -719,29 +728,29 @@ void local_value_numbering(const Module& m, Function& f) {
         IndexPart v{};
         if (off != AliasInfo::unknown_offset && width > 0 && width <= 32) {
             for (i64 cell = off >> 2; cell <= last_cell(off, width); ++cell) bump(cells[cell_key(c, cell)]);
-            bump(for_t[c]);
+            bump(versions[c].for_t);
             bump_vepoch(c);
         } else if (width > 0 && width <= 8 && (st = strided(addr, &fc)) != 0) {
             i64 m = ((fc % st) + st) % st;
             for (i64 cell = m >> 2; cell <= (m + width - 1) >> 2; ++cell) bump(cells[field_key(c, cell)]);
-            bump(for_k[c]);
+            bump(versions[c].for_k);
             bump_vepoch(c);
         } else if (width > 0 && width <= 8 && v_form(addr, c, &v, &fc)) {
-            if (vbase[c] != v.root->id + 1 || vscale[c] != v.scale) {
-                bump(vepoch[c]);
-                ver_undo.push_back({&vbase[c], vbase[c]});
-                ver_undo.push_back({&vscale[c], vscale[c]});
-                vbase[c] = v.root->id + 1;
-                vscale[c] = i32(v.scale);
+            if (versions[c].base != v.root->id + 1 || versions[c].scale != v.scale) {
+                bump(versions[c].epoch);
+                ver_undo.push_back({&versions[c].base, versions[c].base});
+                ver_undo.push_back({&versions[c].scale, versions[c].scale});
+                versions[c].base = v.root->id + 1;
+                versions[c].scale = i32(v.scale);
             }
             for (i64 cell = fc >> 2; cell <= (fc + width - 1) >> 2; ++cell) bump(cells[vcell_key(c, v, cell)]);
-            bump(ver[c]);
-            bump(for_k[c]);
-            bump(for_t[c]);
+            bump(versions[c].ver);
+            bump(versions[c].for_k);
+            bump(versions[c].for_t);
         } else {
-            bump(ver[c]);
-            bump(for_k[c]);
-            bump(for_t[c]);
+            bump(versions[c].ver);
+            bump(versions[c].for_k);
+            bump(versions[c].for_t);
             bump_vepoch(c);
         }
         if (ai.addressable(c)) bump_typed(tv.v0, tb);
@@ -815,7 +824,7 @@ void local_value_numbering(const Module& m, Function& f) {
             if (!n || cls[n] != TbaaAny) table.find_or_insert(n ? retyped_key(k0, site, cls[n]) : k0, v);
         return k0;
     };
-    pack_loads &= target_has_x86_vector_ops;
+    pack_loads &= target_has_vec128_int;
     UnorderedMap<i64, Inst*> lane_addr;
     auto lane_key = [](i32 c, i64 off, bool f32) { return (i64(c) << 40) + off * 2 + (f32 ? 1 : 0); };
     Vec<Pair<Inst*, Inst*>> new_packs;
@@ -914,7 +923,7 @@ void local_value_numbering(const Module& m, Function& f) {
         usize table_mark, ver_mark, ro_mark;
         i32 end_ver;
     };
-    Vec<Frame> st;
+    Scratch<Vec<Frame>> st;
     st.reserve(f.blocks.size());
     i32 call_ver = 0;
     Vec<Pair<i32, Inst*>> ro_calls;
@@ -927,6 +936,7 @@ void local_value_numbering(const Module& m, Function& f) {
         call_ver = b->preds.size() == 1 && !st.empty() && b->preds[0] == st.back().b ? st.back().end_ver : next++;
         if (b->preds.size() != 1) {
             u8 w = join_writes(b);
+            if (region_clean && !st.empty() && b->idom == st.back().b) call_ver = st.back().end_ver;
             if (region_named) bump(named_epoch);
             if (w & 1) {
                 bump_typed(tv.epoch, TbaaAny);
@@ -1112,8 +1122,8 @@ void local_value_numbering(const Module& m, Function& f) {
     visit(f.blocks[0]);
     while (!st.empty()) {
         Frame& fr = st.back();
-        if (fr.child < fr.b->dom_children.size()) {
-            visit(fr.b->dom_children[fr.child++]);
+        if (Block* c = fr.b->next_dom_child(fr.child)) {
+            visit(c);
             continue;
         }
         table.rollback(fr.table_mark);
@@ -1139,11 +1149,11 @@ void local_value_numbering(const Module& m, Function& f) {
     }
 }
 
-void merge_duplicate_phis(Function& f) {
+bool merge_duplicate_phis(Function& f) {
     Vec<Block*> blocks;
     for (Block* b : f.blocks)
         if (b->insts.size() > 1 && b->insts[1]->op == Op::Phi) blocks.push_back(b);
-    if (blocks.empty()) return;
+    if (blocks.empty()) return false;
     Replacer repl(f);
     bool any = false;
     for (bool again = true; again;) {
@@ -1169,6 +1179,7 @@ void merge_duplicate_phis(Function& f) {
         }
     }
     if (any) repl.apply(f, true);
+    return any;
 }
 
 static bool rootless_value(Inst* x, Vec<Inst*>& seen) {
@@ -1285,7 +1296,7 @@ void propagate_equalities(Function& f) {
                     for (Inst* i : y->phis())
                         for (usize k = 0; k < i->ops.size(); ++k)
                             if (y->preds[k] == x && i->ops[k] == from) set_operand(i, k, to);
-            for (Block* d : x->dom_children) work.push_back(d);
+            for (Block* d : x->dom_children()) work.push_back(d);
         }
     }
 }

@@ -199,6 +199,13 @@ __attribute__((noinline, noreturn)) void __ftl_out_of_memory(void) {
 #define __FTL_XCHG4(p, v) ((int)__builtin_ftl_asm(13 | 4 << 8, 0, (p), (v)))
 #define __FTL_XADD4(p, v) ((int)__builtin_ftl_asm(14 | 4 << 8, 0, (p), (v)))
 #define __FTL_CAS4(p, e, d) ((int)__builtin_ftl_asm(15 | 4 << 8, (e), (p), (d)))
+#if defined(__aarch64__)
+#define __FTL_LOCK4(p) ((int)__builtin_ftl_asm(15 | 4 << 8, 0, (p), 1, 2))
+#define __FTL_UNLOCK4(p) ((int)__builtin_ftl_asm(13 | 4 << 8, 0, (p), 0, 3))
+#else
+#define __FTL_LOCK4(p) __FTL_CAS4(p, 0, 1)
+#define __FTL_UNLOCK4(p) __FTL_XCHG4(p, 0)
+#endif
 #define __FTL_LOAD8(p) __builtin_ftl_asm(11 | 8 << 8, 0, (p))
 #define __FTL_XCHG8(p, v) __builtin_ftl_asm(13 | 8 << 8, 0, (p), (v))
 #define __FTL_XADD8(p, v) __builtin_ftl_asm(14 | 8 << 8, 0, (p), (v))
@@ -216,4 +223,4 @@ static inline void __ftl_spin_lock(int* l) {
   }
 }
 static inline int __ftl_spin_try_lock(int* l) { return !__FTL_LOAD4(l) && !__FTL_XCHG4(l, 1); }
-static inline void __ftl_spin_unlock(int* l) { __FTL_XCHG4(l, 0); }
+static inline void __ftl_spin_unlock(int* l) { __FTL_UNLOCK4(l); }

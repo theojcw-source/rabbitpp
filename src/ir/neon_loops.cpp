@@ -756,7 +756,7 @@ class NeonLoops {
     // An instruction whose registers are all `total_bits` wide; enc has Q clear.
     Inst* raw(IRBuilder ib, u32 total_bits, i64 enc, InitList<Inst*> ops) {
         Inst* n = ib.make(Op::VOp, ty_of(total_bits), ops);
-        n->imm = enc;
+        n->imm = enc | nv_raw;
         return n;
     }
     Inst* op(IRBuilder ib, u8 lane, u32 enc, InitList<Inst*> ops, bool acc = false) {
@@ -1267,7 +1267,7 @@ class NeonLoops {
                     u8 w = bits[l];
                     u32 per = 128 / w, idx = lane % per;
                     e = vb().make(Op::VOp, w == 32 ? Ty::F32 : Ty::F64, {in[l][lane / per]});
-                    e->imm = w == 32 ? 0x5E040400 | idx << 19 : 0x5E080400 | idx << 20;
+                    e->imm = nv_raw | (w == 32 ? 0x5E040400 | idx << 19 : 0x5E080400 | idx << 20);
                 }
                 if (e->ty == Ty::F32) e = vb().make(Op::FExt, Ty::F64, {e});
                 acc = r.left[l] ? vb().make(r.links[l]->op, Ty::F64, {acc, e}) : vb().make(r.links[l]->op, Ty::F64, {e, acc});
@@ -1337,7 +1337,7 @@ class NeonLoops {
             for (usize p = 1; p < cur[k].size(); ++p) sum = op(mb, w, 0x0E208400 | size_field(w), {sum, cur[k][p]});
             Inst* one = raw(mb, w, w == 32 ? 0x4EB1B800 : 0x5EF1B800, {sum});
             Inst* got = mb.make(Op::VOp, phi->ty, {one});
-            got->imm = w == 32 ? 0x1E260000 : 0x9E660000;
+            got->imm = nv_raw | (w == 32 ? 0x1E260000 : 0x9E660000);
             entering.push_back({phi, mb.make(Op::Add, phi->ty, {phi->ops[c_.pre_idx], got})});
         }
         for (const Induction& d : inds_) {

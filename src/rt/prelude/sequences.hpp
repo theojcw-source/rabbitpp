@@ -401,6 +401,15 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
       for (; c > 0; --c) pop_front();
     }
   }
+  void __grow_front(long count) {
+    while (count > 0) {
+      if (__first_cur == __first_blk) __front_slot();
+      const long space = __first_cur - __first_blk;
+      const long chunk = count < space ? count : space;
+      __first_cur -= chunk;
+      count -= chunk;
+    }
+  }
   void __append(const T* p, long c) {
     if (!m) __remap();
     while (c > 0) {
@@ -708,6 +717,11 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
   template <class R> void prepend_range(R&& r) {
     long k = 0;
     auto e = __ftl_re(r);
+    using It = decltype(__ftl_rb(r));
+    if constexpr (__std && __flat_fill && __bulk<It> && is_same_v<It, decltype(e)>) {
+      insert(begin(), __ftl_rb(r), e);
+      return;
+    }
     if constexpr (__safe<decltype(*__ftl_rb(r))>) for (auto i = __ftl_rb(r); i != e; ++i) emplace_front(*i), ++k;
     else this->__pushes(true, k, [&] { for (auto i = __ftl_rb(r); i != e; ++i) emplace_front(*i), ++k; });
     __rev(0, k);
@@ -783,10 +797,11 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
       T v(x);
       if (i < n / 2) {
         long c = 0;
-        if constexpr (__safe<const T&>) for (; c < cnt; c++) push_front(v);
+        if constexpr (__std && __flat_fill) __grow_front(cnt);
+        else if constexpr (__safe<const T&>) for (; c < cnt; c++) push_front(v);
         else this->__pushes(true, c, [&] { for (; c < cnt; c++) push_front(v); });
         if constexpr (__flat) {
-          if (i == 0) return begin();
+          if (i == 0 && !(__std && __flat_fill)) return begin();
           __shift(cnt, 0, i);
           std::fill_n(begin() + i, cnt, v);
         } else {
@@ -816,7 +831,8 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
       if (c <= 0) return begin() + i;
       if (i < n / 2) {
         long p = 0;
-        if constexpr (__safe<decltype(*f)>) for (It g = f; g != l; ++g, (void)++p) push_front(*g);
+        if constexpr (__std && __flat_fill && __bulk<It>) __grow_front(c);
+        else if constexpr (__safe<decltype(*f)>) for (It g = f; g != l; ++g, (void)++p) push_front(*g);
         else this->__pushes(true, p, [&] { for (It g = f; g != l; ++g, (void)++p) push_front(*g); });
         __shift(c, 0, i);
       } else {
@@ -848,15 +864,16 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
   }
   iterator insert(const_iterator pos, initializer_list<T> il) { return insert(pos, il.begin(), il.end()); }
   template <class R> iterator insert_range(const_iterator pos, R&& r) {
+    auto e = __ftl_re(r);
+    using It = decltype(__ftl_rb(r));
+    if constexpr (__std && __flat_fill && __bulk<It> && is_same_v<It, decltype(e)>) return insert(pos, __ftl_rb(r), e);
     long i = pos - begin(), n = size(), k = 0;
     if (i < n / 2) {
-      auto e = __ftl_re(r);
       if constexpr (__safe<decltype(*__ftl_rb(r))>) for (auto i = __ftl_rb(r); i != e; ++i) emplace_front(*i), ++k;
       else this->__pushes(true, k, [&] { for (auto i = __ftl_rb(r); i != e; ++i) emplace_front(*i), ++k; });
       __rev(k, k + i);
       __rev(0, k + i);
     } else {
-      auto e = __ftl_re(r);
       if constexpr (__safe<decltype(*__ftl_rb(r))>) for (auto i = __ftl_rb(r); i != e; ++i) emplace_back(*i), ++k;
       else this->__pushes(false, k, [&] { for (auto i = __ftl_rb(r); i != e; ++i) emplace_back(*i), ++k; });
       if (i < n) {

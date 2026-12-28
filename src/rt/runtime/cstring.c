@@ -1175,7 +1175,7 @@ float strtof(const char* s, char** end) {
 }
 double strtod_l(const char* s, char** end, locale_t l) { return (void)l, __ftl_strtod_p(s, end, 0); }
 float strtof_l(const char* s, char** end, locale_t l) { return (void)l, (float)__ftl_strtod_p(s, end, 1); }
-double __ftl_strtod_p(const char* s, char** end, int fl) {
+__attribute__((noinline)) double __ftl_strtod_p(const char* s, char** end, int fl) {
   const char* p = s;
   while (__ftl_isspace(*p)) p++;
   int neg = 0;

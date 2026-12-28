@@ -28,8 +28,8 @@ namespace {
 Type* Parser::own_fn_type(Func* f) {
     deduce_ret_now(f);
     settle_nx(f);
-    Vec<Type*> vis(f->ty->params.begin() + f->hidden, f->ty->params.end());
-    Type* t = func(f->ty->base, vis, f->ty->variadic);
+    ThinVec<Type*> vis(f->ty->params.begin() + f->hidden, f->ty->params.end());
+    Type* t = func(f->ty->base, std::move(vis), f->ty->variadic);
     t->nx = f->is_noexcept;
     return t;
 }
@@ -52,7 +52,7 @@ Type* Parser::wide_func_type(const Func* f, Type* t) const {
     };
     bool chars =
         from != int_type || has({"put", "chr", "memset", "tomb", "width"});
-    Vec<Type*> ps = t->params;
+    ThinVec<Type*> ps = t->params;
     for (Type*& p : ps)
         if (chars || p->kind == TypeKind::Ptr) p = as(p);
     Type* w = func(t->base->kind == TypeKind::Ptr ? as(t->base) : t->base, std::move(ps), t->variadic);
@@ -64,7 +64,7 @@ Type* Parser::visible_func_type(Func* f) {
     settle_nx(f);
     bool c_library = f->runtime && !f->cls && !f->ns;
     if (f->hidden == 0) return c_library ? wide_func_type(f, f->ty) : f->ty;
-    Vec<Type*> ps(f->ty->params.begin() + f->hidden, f->ty->params.end());
+    ThinVec<Type*> ps(f->ty->params.begin() + f->hidden, f->ty->params.end());
     Type* t = func(f->ty->base, std::move(ps), f->ty->variadic);
     t->nx = f->ty->nx;
     return c_library ? wide_func_type(f, t) : t;
@@ -154,7 +154,7 @@ Expr* Parser::func_address(Func* f, SrcLoc loc) {
                 if (wf == f) g = wg;
             if (!g) {
                 g = new_global("__ftl_weak." + String(interner().name(f->name)) + "." + std::to_string(id), long_type);
-                std::memcpy(g->data.data(), &id, 8);
+                std::memcpy(g->data().data(), &id, 8);
                 g->has_init = true;
                 prog_.weak_addrs.push_back({f, g});
             }
@@ -303,10 +303,7 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
     if (sret) ps.push_back(ptr(fty->base));
     bool id_last = !wrapper && !fty->variadic && fty->params.size() < 120;
     if (!id_last) ps.push_back(long_type);
-    if (wrapper) {
-        ps.push_back(ptr(void_type));
-        ps.push_back(ptr(void_type));
-    }
+    if (wrapper) ps.push_back(ptr(void_type));
     for (Type* p : fty->params) ps.push_back(p);
     if (id_last) ps.push_back(long_type);
     Func* d = internal_func(name, fty->base, ps);
@@ -314,6 +311,7 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
     d->hidden = sret ? 1 : 0;
     d->fp_id = u8(id_last ? ps.size() - 1 : d->hidden);
     d->dispatcher = true;
+    d->wrapper_dispatch = wrapper;
     d->is_noexcept = wrapper && fty->nx;
     if (sret) d->params[0]->name = sym_ret_;
     if (d->ty->variadic) d->params.push_back(d->va = new_var(0, ptr(char_type))), d->locals.push_back(d->va);
@@ -325,9 +323,9 @@ Func* Parser::dispatcher_for(Type* fty, bool wrapper, bool noproto) {
 Type* Parser::member_ptr_type(Type* cls, Type* member, bool const_fn) {
     Type* t = arena().make<Type>();
     if (member->kind == TypeKind::Func) {
-        Vec<Type*> ps{ptr(cls)};
+        ThinVec<Type*> ps{ptr(cls)};
         ps.insert(ps.end(), member->params.begin(), member->params.end());
-        *t = *ptr(func(member->base, ps, member->variadic));
+        *t = *ptr(func(member->base, std::move(ps), member->variadic));
         t->base->nx = member->nx;
         t->base->count = member->count;
     } else {
@@ -386,7 +384,7 @@ Expr* Parser::builtin_member_pointer_of(usize k, const Entry* ent, bool vtpl, bo
         Var*& g = var_tmpl_objects_["string_npos"];
         if (!g) {
             g = new_global("__ftl_string_npos", Types::qual(ulong_type, Type::cv_const));
-            g->data.assign(8, 0xff);
+            g->data().assign(8, 0xff);
             g->has_init = g->is_const = g->ro_image = true;
         }
         return addr_of(var_ref(g, toks_[k + 1].loc()));
@@ -711,7 +709,7 @@ Func* Parser::member_fn_overload_for(Expr* e, Type* to) {
     Type* cls = it->second.cls;
     u32 name = it->second.all.empty() ? it->second.name : it->second.all[0]->method;
     if (!name || !cls || !cls->is_struct()) return nullptr;
-    Type* fty = func(want->base, Vec<Type*>(want->params.begin() + 1, want->params.end()), want->variadic);
+    Type* fty = func(want->base, ThinVec<Type*>(want->params.begin() + 1, want->params.end()), want->variadic);
     fty->nx = want->nx;
     Func* best = nullptr;
     for (TemplateDef* td : member_templates_named(cls->sd, name)) {
@@ -734,8 +732,8 @@ Func* Parser::member_fn_overload_for(Expr* e, Type* to) {
         softly([&] { return (f = instantiate_generic_lambda(cls, none, e->loc, &given)) != nullptr; });
         if (!f) return nullptr;
         deduce_ret_now(f);
-        Vec<Type*> vis(f->ty->params.begin() + f->hidden, f->ty->params.end());
-        Type* ft = func(f->ty->base, vis, f->ty->variadic);
+        ThinVec<Type*> vis(f->ty->params.begin() + f->hidden, f->ty->params.end());
+        Type* ft = func(f->ty->base, std::move(vis), f->ty->variadic);
         bool cq = (to->pcv & Type::cv_const) != 0;
         if (same_type(ft, fty) && same_type(ft->base, fty->base) && cq == !f->mutable_lambda) best = f;
     }
@@ -976,7 +974,7 @@ bool Parser::alias_thunk(Func* af, Func* tf, bool any_type) {
 Expr* Parser::abi_value(Expr* e, Type* to) {
     return cast((to->kind == TypeKind::Ptr) != (e->ty->kind == TypeKind::Ptr) ? cast(e, long_type) : e, to);
 }
-Vec<Expr*> Parser::abi_args(const Vec<Type*>& ps, usize from, const Vec<Expr*>& args, SrcLoc loc) {
+Vec<Expr*> Parser::abi_args(ListRef<Type*> ps, usize from, const Vec<Expr*>& args, SrcLoc loc) {
     Vec<Expr*> out;
     usize next[4] = {};
     for (usize i = from; i < ps.size(); ++i) {
@@ -1148,37 +1146,7 @@ bool Parser::inline_callable_now(Type* cls) {
     if (cls->is_struct() && cls->sd && cls->sd->coro_closure) return false;
     if (cls->size > 2 * target_ptr_size || cls->align > 8 || !trivial_copy_type(cls) || !trivially_destructible(cls))
         return false;
-    if (!trait_value("is_move_constructible", {cls})) return false;
-    Vec<Func*> calls;
-    collect_methods(cls, S_operator_call, calls);
-    for (Func* m : calls)
-        if (m->xobj || !(m->const_method || (m->cls && m->cls->sd && m->cls->sd->is_closure && !m->mutable_lambda)))
-            return false;
-    if (cls->is_struct() && cls->sd) {
-        for (const TemplateDef* td : cls->sd->member_templates)
-            if (td->xobj && td->name == S_operator_call) return false;
-        if (auto g = generic_lambdas_.find(cls->sd); g != generic_lambdas_.end()
-            && (g->second->is_mutable
-                || (toks_[g->second->param_pos + 1].kind == Tok::Ident
-                    && toks_[g->second->param_pos + 1].sym == S_this)))
-            return false;
-    }
-    Function<bool(const Type*, int)> has_mutable = [&](const Type* t, int depth) {
-        if (depth > 8 || !t->is_struct() || !t->sd) return false;
-        for (const Field& f : t->sd->fields)
-            if (f.is_mutable || (f.ty && f.ty->is_struct() && has_mutable(f.ty, depth + 1))) return true;
-        for (const BaseSpec& b : t->sd->bases)
-            if (has_mutable(b.ty, depth + 1)) return true;
-        if (t->sd->is_closure)
-            if (depth > 0) {
-                for (Func* m : t->sd->methods)
-                    if (m->method == S_operator_call && m->mutable_lambda) return true;
-                if (auto g = generic_lambdas_.find(t->sd); g != generic_lambdas_.end() && g->second->is_mutable)
-                    return true;
-            }
-        return false;
-    };
-    return !has_mutable(cls, 0);
+    return trait_value("is_move_constructible", {cls});
 }
 
 void Parser::check_wrapper_target(Type* wt, Expr* c, SrcLoc loc) {
@@ -1194,6 +1162,8 @@ Expr* Parser::assign_function(Expr* obj, Expr* c, SrcLoc loc, Expr* made) {
     Type* fty = wt->base;
     if (c->kind == ExprKind::InitList && c->args().size() == 1) c = c->args()[0];
     if (c->kind == ExprKind::InitList && c->args().empty()) c = int_lit(0, long_type, loc);
+    if (c->kind == ExprKind::Comma && c->ty->kind == TypeKind::Func)
+        return comma(c->a, assign_function(obj, c->b, loc, made));
     if (c->kind == ExprKind::Deref && c->ty->kind == TypeKind::Func) c = addr_of(c);
     if (c->ty->is_struct() && c->ty->sd == wt->sd) return copy_into(obj, c, loc, false);
     auto ret_cv_differs = [&](Type* ft) { return ft->base->is_class() && ft->base->cv != fty->base->cv; };
@@ -1265,6 +1235,7 @@ Expr* Parser::assign_function(Expr* obj, Expr* c, SrcLoc loc, Expr* made) {
         if (!contains(users, cls)) users.push_back(cls);
     } else if ((c->kind == ExprKind::Int && c->ival == 0)
                || (c->ty->is_ptr() && c->ty->base->kind == TypeKind::Void)) {
+        if (has_effects(c)) return comma(c, assign_function(obj, int_lit(0, long_type, loc), loc));
         id = int_lit(0, long_type, loc);
     } else {
         fatal(loc, "cannot assign '{}' to a std::function", Types::display(c->ty));
@@ -1374,8 +1345,9 @@ Expr* Parser::call_function(Expr* w, Vec<Expr*>& args, SrcLoc loc) {
     Expr* self = un(ExprKind::Deref, w->ty, var_ref(p, loc));
     Vec<Expr*> a{
         pun(member(self, member_off(w->ty, HookId::fn_id), long_type)),
-        pun(member(un(ExprKind::Deref, w->ty, var_ref(p, loc)), member_off(w->ty, HookId::fn_obj), ptr(void_type))),
-        pun(member(un(ExprKind::Deref, w->ty, var_ref(p, loc)), member_off(w->ty, HookId::fn_x), ptr(void_type)))
+        cast(addr_of(member(un(ExprKind::Deref, w->ty, var_ref(p, loc)), member_off(w->ty, HookId::fn_obj),
+                            ptr(void_type))),
+             ptr(void_type))
     };
     a.insert(a.end(), args.begin(), args.end());
     Expr* c = call_func(d, std::move(a), loc);
@@ -1812,7 +1784,7 @@ bool Parser::build_fn_dispatchers() {
         d->locals.resize(d->params.size());
         bool sret = info.fty->base->is_aggregate();
         bool id_last = d->fp_id > d->hidden;
-        usize first = (sret ? 1 : 0) + (info.wrapper ? 3 : !id_last);
+        usize first = (sret ? 1 : 0) + (info.wrapper ? 2 : !id_last);
         usize args_end = id_last ? d->fp_id : d->params.size();
         Var* idv = d->params[d->fp_id];
         Stmt* sw = mk_stmt(StmtKind::Switch, loc);
@@ -1905,7 +1877,7 @@ bool Parser::build_fn_dispatchers() {
             info.host = internal_func(interner().intern("__ftl_msgcall<" + sig_key(info.fty) + ">"), info.fty->base, ps);
             info.host->hidden = sret ? 1 : 0;
         }
-        d->fp_table.clear();
+        d->rare.own().fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
         auto other_type = [&](Func* f) {
             return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
@@ -2026,7 +1998,7 @@ bool Parser::build_fn_dispatchers() {
             prog_.funcs.push_back(t);
             return t;
         };
-        if (table) d->fp_table.push_back({0, arm_of(nullptr)});
+        if (table) d->rare.own().fp_table.push_back({0, arm_of(nullptr)});
         for (Func* f : *all) {
             if (table && (open || data_arms || cxx() || f->ty->params.size() - f->hidden == args_end - first)) {
                 Func* t = arm_of(f);
@@ -2035,7 +2007,7 @@ bool Parser::build_fn_dispatchers() {
                 for (Var* p : d->params) c->args().push_back(var_node(p, p->ty, loc));
                 add_case(func_ids_[f]);
                 returned(body, c);
-                d->fp_table.push_back({func_ids_[f], t});
+                d->rare.own().fp_table.push_back({func_ids_[f], t});
                 continue;
             }
             if (unknown(f) || other_type(f)) {
@@ -2069,20 +2041,8 @@ bool Parser::build_fn_dispatchers() {
         }
         if (info.wrapper) {
             for (Type* c : cls) {
-                Expr* obj_e = var_ref(d->params[first - 2], loc);
-                if (inline_callable(c)) {
-                    Var* t = new_temp(array(long_type, 2), loc);
-                    obj_e = comma(
-                        comma(
-                            assign(pun(member(var_ref(t, loc), 0, ptr(void_type))), obj_e),
-                            assign(
-                                pun(member(var_ref(t, loc), target_ptr_size, ptr(void_type))),
-                                var_ref(d->params[first - 1], loc)
-                            )
-                        ),
-                        cast(addr_of(var_ref(t, loc)), ptr(void_type))
-                    );
-                }
+                Expr* obj_e = var_ref(d->params[first - 1], loc);
+                if (!inline_callable(c)) obj_e = un(ExprKind::Deref, ptr(void_type), cast(obj_e, ptr(ptr(void_type))));
                 Vec<Expr*> a = make_args();
                 Type* oc = info.fty->fn_const ? Types::qual(c, c->cv | Type::cv_const) : c;
                 Expr* obj = un(ExprKind::Deref, oc, cast(obj_e, ptr(oc)));

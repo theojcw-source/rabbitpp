@@ -163,6 +163,17 @@ static struct __ftl_f128 __ftl_f128_nan(struct __ftl_f128 a, struct __ftl_f128 b
 static struct __ftl_f128 __ftl_f128_quiet(struct __ftl_f128 a) {
   return __ftl_f128_isnan(a) ? __ftl_f128_nan(a, a, 1) : a;
 }
+static int __ftl_f128_usual(unsigned long sign, long e, struct __ftl_u128 m, int sticky, struct __ftl_f128* r) {
+  if ((unsigned long)(e - 1) >= 0x7ffd) return 0;
+  unsigned long rest = (m.lo & 0x7fff) | (sticky != 0), lo = m.lo >> 15 | m.hi << 49;
+  if (rest) {
+    double t = __ftl_opaque(0x1p-60);
+    if (1.0 + t != 1.0 - t) return 0;
+  }
+  r->lo = lo + (rest + (lo & 1) > 0x4000);
+  r->hi = sign + ((unsigned long)(e - 1) << 48) + (m.hi >> 15) + (r->lo < lo);
+  return 1;
+}
 
 static struct __ftl_sf __ftl_f128_sum(struct __ftl_f128 a, struct __ftl_f128 b, unsigned long flip) {
   struct __ftl_sf x, y;
@@ -184,6 +195,33 @@ static struct __ftl_sf __ftl_f128_sum(struct __ftl_f128 a, struct __ftl_f128 b, 
   return __ftl_sf_make(x.s, __FTL_SF_FINITE, x.e + 1, p);
 }
 static struct __ftl_f128 __ftl_f128_addsub(struct __ftl_f128 a, struct __ftl_f128 b, unsigned long flip) {
+  struct __ftl_f128 v = a, w = __ftl_f128_bits(b.lo, b.hi ^ flip);
+  long ea = (long)(v.hi >> 48 & 0x7fff), eb = (long)(w.hi >> 48 & 0x7fff), d = ea - eb;
+  if ((unsigned long)(ea - 1) < 0x7ffe && (unsigned long)(eb - 1) < 0x7ffe) {
+    if (d < 0 || (d == 0 && __ftl_sf_less(__ftl_f128_mag(v), __ftl_f128_mag(w)))) {
+      struct __ftl_f128 t = v;
+      v = w, w = t, ea = eb, d = -d;
+    }
+    if (d <= 126) {
+      struct __ftl_u128 p = __ftl_sf_pair(v.hi << 15 | v.lo >> 49 | __FTL_SF_SIGN, v.lo << 15);
+      struct __ftl_u128 q = __ftl_sf_pair(w.hi << 15 | w.lo >> 49 | __FTL_SF_SIGN, w.lo << 15);
+      int rest = 0;
+      p.lo = p.lo >> 1 | p.hi << 63, p.hi >>= 1;
+      d++;
+      if (d >= 64) rest = q.lo != 0, q.lo = q.hi, q.hi = 0, d -= 64;
+      if (d) {
+        rest |= q.lo << (64 - d) != 0;
+        q.lo = q.lo >> d | q.hi << (64 - d), q.hi >>= d;
+      }
+      q.lo |= (unsigned long)rest;
+      p = (long)(v.hi ^ w.hi) < 0 ? __ftl_sf_minus(p, q) : __ftl_sf_plus(p, q);
+      if (p.hi) {
+        int z = __builtin_clzl(p.hi);
+        if (z) p.hi = p.hi << z | p.lo >> (64 - z), p.lo <<= z;
+        if (__ftl_f128_usual(v.hi & __FTL_SF_SIGN, ea + 1 - z, p, 0, &v)) return v;
+      }
+    }
+  }
   struct __ftl_sf r = __ftl_f128_sum(a, b, flip);
   return __ftl_f128_signed(r.s, __ftl_sf_encode(r, 113, 16383));
 }
@@ -202,8 +240,21 @@ static void __ftl_sf_mul(unsigned long* r, struct __ftl_sf x, struct __ftl_sf y)
   r[0] = low.lo, r[1] = mid.lo, r[2] = high.lo, r[3] = high.hi;
 }
 struct __ftl_f128 __ftl_f128_mul(struct __ftl_f128 a, struct __ftl_f128 b) {
-  struct __ftl_sf x = __ftl_f128_unpack(a), y = __ftl_f128_unpack(b);
   unsigned long r[4];
+  long ea = (long)(a.hi >> 48 & 0x7fff), eb = (long)(b.hi >> 48 & 0x7fff);
+  if ((unsigned long)(ea - 1) < 0x7ffe && (unsigned long)(eb - 1) < 0x7ffe) {
+    struct __ftl_f128 v;
+    struct __ftl_sf p, q;
+    p.hi = a.hi << 15 | a.lo >> 49 | __FTL_SF_SIGN, p.lo = a.lo << 15;
+    q.hi = b.hi << 15 | b.lo >> 49 | __FTL_SF_SIGN, q.lo = b.lo << 15;
+    __ftl_sf_mul(r, p, q);
+    int z = !(r[3] >> 63);
+    if (z) r[3] = r[3] << 1 | r[2] >> 63, r[2] <<= 1;
+    if (__ftl_f128_usual((a.hi ^ b.hi) & __FTL_SF_SIGN, ea + eb - 16382 - z, __ftl_sf_pair(r[3], r[2]),
+                         (r[1] | r[0]) != 0, &v))
+      return v;
+  }
+  struct __ftl_sf x = __ftl_f128_unpack(a), y = __ftl_f128_unpack(b);
   int s = x.s ^ y.s;
   if (x.c | y.c) {
     if (x.c == __FTL_SF_ISNAN || y.c == __FTL_SF_ISNAN) return __ftl_f128_nan(a, b, 1);
@@ -232,6 +283,10 @@ struct __ftl_f128 __ftl_f128_div(struct __ftl_f128 a, struct __ftl_f128 b) {
   d = __ftl_sf_shr(__ftl_sf_pair(y.hi, y.lo), 3, &i);
   for (i = 0; i < 4; i++) q = __ftl_sf_plus(__ftl_sf_shl(q, 29), __ftl_sf_pair(0, __ftl_sf_digit(&r, d, 29)));
   for (; !__ftl_sf_less(r, d); r = __ftl_sf_minus(r, d)) q = __ftl_sf_plus(q, __ftl_sf_pair(0, 1));
+  struct __ftl_f128 v;
+  i = __builtin_clzl(q.hi);
+  if (__ftl_f128_usual((unsigned long)s << 63, x.e - y.e + 16394 - i, __ftl_sf_shl(q, i), (r.hi | r.lo) != 0, &v))
+    return v;
   return __ftl_f128_pack(s, x.e - y.e - 4 * 29, q.hi, q.lo, (r.hi | r.lo) != 0);
 }
 struct __ftl_f128 __ftl_f128_neg(struct __ftl_f128 a) { return __ftl_f128_bits(a.lo, a.hi ^ __FTL_SF_SIGN); }
@@ -269,7 +324,14 @@ static struct __ftl_f128 __ftl_f128_encode(struct __ftl_sf x) {
 }
 struct __ftl_f128 __ftl_f128_from_i64(long x) { return __ftl_f128_encode(__ftl_sf_from_i64(x)); }
 struct __ftl_f128 __ftl_f128_from_u64(unsigned long x) { return __ftl_f128_pack(0, 0, 0, x, 0); }
-struct __ftl_f128 __ftl_f128_from_f64(double x) { return __ftl_f128_encode(__ftl_sf_from_f64(x)); }
+struct __ftl_f128 __ftl_f128_from_f64(double x) {
+  union { double d; unsigned long u; } v;
+  v.d = x;
+  unsigned long e = v.u >> 52 & 0x7ff;
+  if (e - 1 < 0x7fe)
+    return __ftl_f128_bits(v.u << 60, (v.u & __FTL_SF_SIGN) | (e + 16383 - 1023) << 48 | (v.u << 12 >> 16));
+  return __ftl_f128_encode(__ftl_sf_from_f64(x));
+}
 struct __ftl_f128 __ftl_u128_to_f128(struct __ftl_u128 a, int sgn) {
   return __ftl_f128_encode(__ftl_sf_from_int(a, sgn));
 }
