@@ -86,4 +86,5 @@ the application's own tests have not been run again with it.
 ## License
 
 MIT with FTLC's runtime exception, like FTLC: see [LICENSE](LICENSE). FTLC and its logo are trademarks of Rysana, Inc.
-FTLC's own readme is [here](docs/ftlc-readme.md).
+FTLC's own readme is [here](docs/ftlc-readme.md). The other pages of `docs/`, but for the list of
+defects, are FTLC's own: they describe FTLC, and its installer installs FTLC, not Rabbit++.
