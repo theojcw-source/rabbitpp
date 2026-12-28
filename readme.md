@@ -4,7 +4,9 @@ Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.4.
 Rysana, Inc. It adds Objective-C and Objective-C++, Apple's frameworks and Arm's NEON instructions, so that it can
 build Mac applications on Apple silicon. It is not made or endorsed by Rysana.
 
-It was written with an AI coding agent (Claude Code) and tested by comparing its programs with those of Apple's clang.
+**Written by an AI agent.** An AI agent wrote every change made to FTLC here, directed by a person who did not write
+the code. It was checked by running programs, not by reading it: GCC's and LLVM's test suites, and comparisons with what
+Apple's clang builds. No person has reviewed it line by line.
 
 **Status: experimental.** It builds one real application whole (846 files of C, C++ and Objective-C++, with whisper.cpp,
 OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Apple M5 with macOS 26.
