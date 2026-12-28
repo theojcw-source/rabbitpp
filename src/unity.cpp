@@ -80,6 +80,7 @@
 #include "ir/unroll_jam.cpp"
 #include "ir/widen.cpp"
 #include "ir/vectorize.cpp"
+#include "ir/neon_loops.cpp"
 #include "ir/promote.cpp"
 #include "ir/loadpromote.cpp"
 #include "ir/vector_buffers.cpp"

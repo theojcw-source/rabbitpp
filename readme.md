@@ -49,13 +49,22 @@ does not have; only their encodings were compared.
 
 ## Speed of the programs
 
-Not faster than clang overall. In the application above, export and transcription take the same time. Four motion
-graphics compositions drawn on the processor give the same pictures as with clang: two take the same time, the two
-heaviest take 10% and 19% longer.
+On 31 small C and C++ programs (image filters, matrix products, hashing, sorting, containers), the running time against
+Apple's `clang -O2 -ffp-contract=off`, as a geometric mean: **0.91** (below 1 is faster). Before the loop vectorizer it
+was 1.07. These are short programs timed on a machine that was doing other things; take the figure to within a few
+percent. It is not faster everywhere: an 8 by 8 DCT still takes 2.6 times as long.
 
-What was done for arm64, in the order of what it gave: scalar floats grouped into NEON vectors (SLP), which FTLC does for
-x86 only; doubles that stay in floating-point registers when they are copied as eight bytes; roundings and conversions to
-integers in one instruction; loops in place of more tail recursions.
+In the application above, two motion graphics compositions drawn on the processor give the same pictures as with clang;
+one takes 10% less time, the other 9% more. Export and transcription were last timed before the vectorizer, and took the
+same time as with clang.
+
+What was done for arm64: a loop vectorizer for NEON (`src/ir/neon_loops.cpp`: integers and floats, interleaved pixel
+channels, sums of floats added in order, short loops over the channels of a pixel), which FTLC does for x86 only; scalar
+floats grouped into NEON vectors (SLP), likewise; doubles that stay in floating-point registers when they are copied as
+eight bytes; roundings and conversions to integers in one instruction; loops in place of more tail recursions.
+
+The vectorizer is new. The test suites above pass with it, and `tests/loops` compares each of its cases with clang, but
+the application's own tests have not been run again with it.
 
 ## Known limits
 

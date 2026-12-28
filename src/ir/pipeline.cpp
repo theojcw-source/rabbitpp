@@ -393,6 +393,13 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         if (!loops) compute_rpo(f);
         if (GATED(loops, promote_loop_memory(m, f, true))) simplify_cfg(f), eliminate_dead_code(f);
+        if (target_has_neon_ops && GATED(loops, neon_vectorize_inner_loops(f))) {
+            simplify(f);
+            fold_constant_branches(f);
+            simplify_cfg(f);
+            eliminate_dead_code(f);
+            checked_dominance(f, "neon inner");
+        }
         if (target_unrolls_nests
             && GATED(loops, (collapse_nests(f), unroll_nested_constant_loops(f)))) {
             simplify(f);

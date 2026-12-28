@@ -1406,6 +1406,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     a_.ins(neg ? sub_imm(sf, d, rx, imm, hi) : add_imm(sf, d, rx, imm, hi));
                     return done(i, d);
                 }
+                case Op::Mul: {  // x * (2^k + 1) is one addition, a cycle where the multiplication takes three
+                    u64 m = (sf ? u64(v) : u64(u32(v))) - 1;
+                    if (m < 2 || (m & (m - 1))) break;
+                    u32 rx = R(x, S0);
+                    a_.ins(add_reg(sf, d, rx, rx, 0, u32(__builtin_ctzll(m))));
+                    return done(i, d);
+                }
                 case Op::And:
                 case Op::Or:
                 case Op::Xor: {

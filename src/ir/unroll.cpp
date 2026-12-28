@@ -1099,8 +1099,9 @@ class FullUnroller {
             };
             for (Block* x : body)
                 for (Inst* i : x->insts)
-                    if ((i->op == Op::Store && !(trip <= 4 && i->mem == Ty::I8 && i->ops[0]->op == Op::Add
-                                                 && (field(i->ops[0]->ops[0]) || field(i->ops[0]->ops[1]))))
+                    if ((i->op == Op::Store && !(target_has_neon_ops && trip <= 4 && body.size() == 1)
+                         && !(trip <= 4 && i->mem == Ty::I8 && i->ops[0]->op == Op::Add
+                              && (field(i->ops[0]->ops[0]) || field(i->ops[0]->ops[1]))))
                         || i->op == Op::Call || i->op == Op::Syscall || i->op == Op::MemCopy || i->op == Op::VMem)
                         return 0;
         }

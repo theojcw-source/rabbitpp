@@ -5053,6 +5053,10 @@ bool vectorize_loops(Function& f, bool avx2, bool zmm, bool fma, bool size) {
             }))
             return false;
     }
+    if constexpr (target_has_neon_ops) {
+        bool neon = neon_vectorize_loops(f);
+        return FloatVectorizer(f, false, false, false).run() || neon;
+    }
     if constexpr (!target_has_x86_vector_ops) return FloatVectorizer(f, false, false, false).run();
     i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
