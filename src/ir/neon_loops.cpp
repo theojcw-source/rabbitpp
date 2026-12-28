@@ -33,7 +33,11 @@ class NeonLoops {
             if (ok) transform(), changed = true;
             if (ok && inner_) compute_rpo(f_), compute_dominators(f_), compute_loop_depth(f_);
         }
-        return changed;
+        if (inner_) return changed;
+        bool flat = false;
+        for (usize bi = 0, nb = f_.blocks.size(); bi < nb; ++bi) flat |= flatten(f_.blocks[bi]);
+        if (flat) remove_unreachable(f_);
+        return changed || flat;
     }
 
    private:
@@ -95,6 +99,123 @@ class NeonLoops {
     Vec<Induction> inds_;
     Vec<Ordered> ords_;
     Val iv_val_{};
+
+    // ---- loops with branches ------------------------------------------------------------------------------------
+
+    // May be computed in every turn, though the loop asks for it in some only: it cannot fail, reads and writes nothing.
+    static bool speculates(const Inst* i) {
+        return is_pure(i->op) && i->op != Op::Load && i->op != Op::SDiv && i->op != Op::UDiv && i->op != Op::SRem && i->op != Op::URem
+            && !is_vec_ty(i->ty) && !(rounding_math && raises_fp_flag(i));
+    }
+    // A loop of several blocks whose branches only choose values. Its turn is copied into one block, where selects
+    // choose; the copy takes the loop's place if it can be done several turns at once, and is dropped if not.
+    bool flatten(Block* h) {
+        if (h->preds.size() != 2 || h->succs.size() == 0 || h->vector_loop) return false;
+        Vec<Block*> order{h};
+        Vec<Pair<Block*, usize>> waiting;  // blocks some of whose predecessors were met
+        Vec<u8> always{1};                 // every turn comes through
+        Block* latch = nullptr;
+        usize insts = 0;
+        for (usize k = 0; k < order.size(); ++k) {
+            Block* b = order[k];
+            if (latch || order.size() > 12 || (insts += b->insts.size()) > 128) return false;
+            always.push_back(0), always[k] = waiting.empty() && k + 1 == order.size();
+            const Inst* t = b->terminator();
+            if (!t || (t->op != Op::Br && t->op != Op::CondBr)) return false;
+            for (const Inst* i : b->insts)
+                if (i != t && i->op != Op::Phi && !(always[k] && (i->op == Op::Load || i->op == Op::Store)) && !speculates(i)) return false;
+            if (contains(b->succs, h)) {
+                if (t->op != Op::CondBr || b->succs[0] != h || b->succs[1] == h || b == h) return false;
+                latch = b;
+                continue;
+            }
+            if (b->succs.size() == 2 && b->succs[0] == b->succs[1]) return false;
+            for (Block* n : b->succs) {
+                usize w = 0;
+                while (w < waiting.size() && waiting[w].first != n) ++w;
+                if (w == waiting.size()) waiting.push_back({n, 0});
+                if (++waiting[w].second == n->preds.size()) order.push_back(n), waiting.erase(waiting.begin() + w);
+            }
+        }
+        if (!latch || !waiting.empty() || order.back() != latch) return false;
+        usize back = h->preds[0] == latch ? 0 : 1;
+        Block *pre = h->preds[1 - back], *exit = latch->succs[1];
+        if (h->preds[back] != latch || pre->succs.size() != 1 || contains(order, exit) || pre == latch) return false;
+
+        ValueMap vm;
+        Block* n = f_.new_block();
+        n->count = h->count;
+        IRBuilder nb(f_, n);
+        Vec<Inst*> phis;
+        for (Inst* p : h->phis()) {
+            Inst* c = nb.make(Op::Phi, p->ty);
+            vm.set(p, c), phis.push_back(p);
+        }
+        for (usize k = 0; k < order.size(); ++k) {
+            Block* b = order[k];
+            for (Inst* i : b->insts) {
+                if (i == b->terminator()) continue;
+                if (i->op == Op::Phi) {
+                    if (b == h) continue;
+                    Vec<Pair<Block*, Inst*>> memo;
+                    vm.set(i, choose(h, latch, b, i, vm, nb, memo));
+                } else if (i->op == Op::Const || i->op == Op::FConst) {
+                    Inst* c = clone_inst(f_, i);
+                    f_.blocks[0]->insert_before_terminator(c);
+                    vm.set(i, c);
+                } else {
+                    Inst* c = clone_mapped(f_, i, n, vm);
+                    if (!always[k]) c->drop_ub_flags();
+                }
+            }
+        }
+        nb.end(vm.get(latch->terminator()->ops[0]), n, exit);
+        n->preds = {pre, n};
+        for (Inst* p : phis) set_operands(vm.find(p), {p->ops[1 - back], vm.get(p->ops[back])});
+        pre->succs.replace(h, n), exit->preds.replace(latch, n);
+        if (!match(n)) {
+            pre->succs.replace(n, h), exit->preds.replace(n, latch);
+            n->preds.clear(), n->succs.clear();
+            n->truncate(0);
+            f_.blocks.pop_back();
+            return false;
+        }
+        for (Block* b : order) b->preds.clear(), b->succs.clear();
+        for (Block* x : f_.blocks) {
+            if (x == n || contains(order, x)) continue;
+            for (Inst* i : x->insts)
+                for (usize o = 0; o < i->ops.size(); ++o)
+                    if (Inst* c = vm.find(i->ops[o])) set_operand(i, o, c);
+        }
+        for (Block* b : order) b->truncate(0);
+        transform();
+        return true;
+    }
+    // What the phi p of block `join` is in a turn that is at the end of block a; null if it no longer gets there.
+    Inst* choose(Block* a, const Block* latch, Block* join, Inst* p, ValueMap& vm, IRBuilder& nb, Vec<Pair<Block*, Inst*>>& memo) {
+        for (auto [b, v] : memo)
+            if (b == a) return v;
+        const Inst* t = a->terminator();
+        auto edge = [&](Block* s) -> Inst* {
+            if (s == join) return vm.get(p->ops[pred_index(join, a)]);
+            return s == latch ? nullptr : choose(s, latch, join, p, vm, nb, memo);
+        };
+        Inst* v = nullptr;
+        if (t->op == Op::Br) {
+            v = edge(a->succs[0]);
+        } else {
+            Inst *x = edge(a->succs[0]), *y = edge(a->succs[1]);
+            if (!x || !y || x == y) {
+                v = x ? x : y;
+            } else {
+                Inst* c = vm.get(t->ops[0]);
+                if (c->ty != Ty::I32) c = nb.cmp(Op::Ne, c, ib_.entry_const(c->ty, 0));
+                v = nb.select(c, x, y);
+            }
+        }
+        memo.push_back({a, v});
+        return v;
+    }
 
     // ---- what the loop is ------------------------------------------------------------------------------------
 

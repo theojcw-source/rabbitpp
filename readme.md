@@ -72,7 +72,8 @@ floats grouped into NEON vectors (SLP), likewise; doubles that stay in floating-
 eight bytes; roundings and conversions to integers in one instruction; loops in place of more tail recursions.
 
 FTLC 0.5.1 has its own NEON vectorizer. Both are kept: FTLC's runs first, as its simple loops were
-up to 3.5 times as fast on the Mac it was timed on, and Rabbit++'s takes the loops it leaves, such as pixels and ordered sums.
+up to 3.5 times as fast on the Mac it was timed on, and Rabbit++'s takes the loops it leaves, such as pixels, ordered
+sums and branches that only choose values.
 
 The vectorizer is new. The test suites above pass with it, and `tests/loops` compares each of its cases with clang, but
 the application's own tests have not been run again with it.
