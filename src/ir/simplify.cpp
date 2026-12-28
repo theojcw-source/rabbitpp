@@ -1836,6 +1836,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         f64 r = m == 1 ? std::floor(x)
                             : m == 2   ? std::ceil(x)
                             : m == 3   ? std::trunc(x)
+                            : i->imm & 16 ? std::round(x)
                                        : std::nearbyint(x);
                         become_fconst(i, r);
                         changed = true;
@@ -1847,7 +1848,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                         continue;
                     }
                     if (i->op == Op::FToSI && (i->ty == Ty::I64 || i->ty == Ty::I32)) {
-                        become_const(i, fp_to_int_insn(x, i->ty == Ty::I64));
+                        become_const(i, i->imm == fp_to_u64 ? fp_to_int(x, 8, true) : fp_to_int_insn(x, i->ty == Ty::I64));
                         changed = true;
                         continue;
                     }

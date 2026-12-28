@@ -49,11 +49,13 @@ does not have; only their encodings were compared.
 
 ## Speed of the programs
 
-Not faster than clang overall. In the application above, export and transcription take the same time, and rendering
-motion graphics on the processor takes about 27% longer. On twelve small kernels of ggml and OpenColorIO, Rabbit++ is
-faster on three, about even on one and slower on eight, up to 1.8 times.
+Not faster than clang overall. In the application above, export and transcription take the same time. Four motion
+graphics compositions drawn on the processor give the same pictures as with clang: two take the same time, the two
+heaviest take 10% and 19% longer.
 
-The automatic grouping of scalar operations into vectors (SLP) works for x86 only.
+What was done for arm64, in the order of what it gave: scalar floats grouped into NEON vectors (SLP), which FTLC does for
+x86 only; doubles that stay in floating-point registers when they are copied as eight bytes; roundings and conversions to
+integers in one instruction; loops in place of more tail recursions.
 
 ## Known limits
 
@@ -64,6 +66,8 @@ The automatic grouping of scalar operations into vectors (SLP) works for x86 onl
   unsigned ones, so overloads cannot tell them apart.
 - No `goto` out of a statement expression, no `pthread_cancel`, no `<unwind.h>`, no `scalar_storage_order`.
 - The headers of `mac/include` stand in for some of Apple's (`sys/sysctl.h`, `sys/mount.h`, `simd`) and hold only what was needed.
+- A multiplication followed by an addition is rounded twice. Clang joins them on arm64 (`-ffp-contract=on`), so the last
+  bit of a result can differ from clang's; with `-ffp-contract=off` the two agree.
 - `abort()` does not write out what `stdout` still holds, as Apple's does.
 - Objective-C is for arm64 macOS only. The Linux, Windows and WebAssembly compilers still build, and compile two small
   programs; the full suites were not run on them.

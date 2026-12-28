@@ -1122,7 +1122,8 @@ struct ConstEval {
             case ExprKind::FRound: {
                 f64 x = dbl(eval(e->a));
                 int m = int(e->ival & 7);
-                return bits(m == 1 ? std::floor(x) : m == 2 ? std::ceil(x) : m == 3 ? std::trunc(x) : std::nearbyint(x));
+                return bits(m == 1 ? std::floor(x) : m == 2 ? std::ceil(x) : m == 3 ? std::trunc(x)
+                            : e->ival & 16 ? std::round(x) : std::nearbyint(x));
             }
             case ExprKind::Ovf: {
                 i64 x = eval(e->a), y = eval(e->b);

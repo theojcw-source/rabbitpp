@@ -129,6 +129,8 @@ inline constexpr bool target_unrolls_nests = per_arch(true, false, true);
 inline constexpr bool target_fills_any_counter_loop = per_arch(false, true, true);
 inline constexpr bool target_min_is_x86 = per_arch(true, true, false);
 inline constexpr bool target_has_fp_to_u64 = per_arch(false, false, true);
+// A float out of an integer's range gives its nearest end, and a NaN zero, as fcvtz* does; x86 gives the least integer.
+inline constexpr bool target_fp_to_int_saturates = per_arch(false, true, false);
 inline constexpr bool target_has_overflow_flags = per_arch(true, true, false);
 inline constexpr bool target_has_two_word_return = per_arch(true, true, true);
 // Apple's arm64 does not let an unnamed bit-field raise a structure's alignment; AAPCS does.
@@ -185,10 +187,14 @@ inline u32 shift_count(i64 n, u32 bits) { return u32(n) & (bits <= 32 ? 31 : bit
 inline i64 fp_to_int_insn(f64 x, bool wide) {
     f64 lim = wide ? 0x1p63 : 0x1p31;
     i64 min = wide ? INT64_MIN : INT32_MIN;
+    if constexpr (target_fp_to_int_saturates)
+        if (x != x || x >= lim) return x != x ? 0 : wide ? INT64_MAX : INT32_MAX;
     return (wide ? x >= -lim : x > -lim - 1) && x < lim ? i64(x) : min;
 }
 inline i64 fp_to_int(f64 x, u32 size, bool is_unsigned) {
     if (size < 4 || (size == 4 && !is_unsigned)) return fp_to_int_insn(x, false);
+    if constexpr (target_fp_to_int_saturates)
+        if (size == 8 && is_unsigned) return x > 0 ? x < 0x1p64 ? i64(u64(x)) : -1 : 0;
     i64 i = fp_to_int_insn(x, true), hi = size == 8 && is_unsigned ? fp_to_int_insn(x - 0x1p63, true) : 0;
     return target_fp_to_unsigned_negative_zero && is_unsigned && x < 0 ? 0 : i | (hi & (i >> 63));
 }

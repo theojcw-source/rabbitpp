@@ -82,6 +82,9 @@ double trunc(double x) {
   return t;
 }
 double round(double x) {
+#ifdef __aarch64__
+  return __builtin_ftl_round(x, 24);
+#endif
   if (__FTL_HW_ROUND) {
     union { double d; unsigned long u; } v = {x};
     if (((v.u >> 52) & 0x7ff) >= 1023 + 52) return x + 0.0;

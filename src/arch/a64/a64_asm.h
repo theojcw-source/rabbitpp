@@ -223,7 +223,9 @@ inline u32 fmadd(u32 dbl, u32 rd, u32 rn, u32 rm, u32 ra) {
 }
 inline u32 scvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E220000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 ucvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E230000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
-inline u32 fcvtzs(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E380000u | sf << 31 | dbl << 22 | rn << 5 | rd; }
+enum class FToI : u32 { NS = 0x200000, PS = 0x280000, MS = 0x300000, ZS = 0x380000, ZU = 0x390000, AS = 0x240000 };
+inline u32 fcvt_int(FToI to, u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E000000u | u32(to) | sf << 31 | dbl << 22 | rn << 5 | rd; }
+inline u32 int_to_fp_v(bool uns, u32 dbl, u32 rd, u32 rn) { return 0x5E21D800u | u32{uns} << 29 | dbl << 22 | rn << 5 | rd; }
 inline u32 fmov_to_gpr(u32 sf, u32 rd, u32 vn) { return (sf ? 0x9E660000u : 0x1E260000u) | vn << 5 | rd; }
 inline u32 fmov_from_gpr(u32 sf, u32 vd, u32 rn) { return (sf ? 0x9E670000u : 0x1E270000u) | rn << 5 | vd; }
 enum class VOp3 : u32 { FAdd = 0x4E20D400, FSub = 0x4EA0D400, FMul = 0x6E20DC00, FDiv = 0x6E20FC00, Orr = 0x4EA01C00 };
@@ -231,6 +233,8 @@ inline u32 vop3(VOp3 op, u32 dbl, u32 rd, u32 rn, u32 rm) { return u32(op) | dbl
 inline u32 vfsqrt(u32 dbl, u32 rd, u32 rn) { return 0x6EA1F800u | dbl << 22 | rn << 5 | rd; }
 inline u32 vmov(u32 rd, u32 rn) { return vop3(VOp3::Orr, 0, rd, rn, rn); }
 inline u32 vdup_lane0(u32 dbl, u32 rd, u32 rn) { return (dbl ? 0x4E080400u : 0x4E040400u) | rn << 5 | rd; }
+inline u32 vzip1_d(u32 rd, u32 rn, u32 rm) { return 0x4EC03800u | rm << 16 | rn << 5 | rd; }
+inline u32 vlane1_d(u32 rd, u32 rn) { return 0x5E180400u | rn << 5 | rd; }
 inline u32 vdup_byte(u32 rd, u32 rn) { return 0x4E010C00u | rn << 5 | rd; }
 inline u32 vmovi_zero(u32 rd) { return 0x6F00E400u | rd; }
 inline u32 vins_d1(u32 rd, u32 rn) { return 0x4E181C00u | rn << 5 | rd; }

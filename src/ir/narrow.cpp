@@ -296,6 +296,7 @@ bool narrow_float_candidate(const Inst* i) {
     }
 }
 
+// Doubles that were copied as eight bytes: phis and selects of I64 whose values all come from doubles and are read as doubles.
 bool float_phi_webs(Function& f) {
     auto bits_of_double = [](const Inst* v) { return v->op == Op::Bitcast && v->ops[0]->ty == Ty::F64; };
     auto arith = [](const Inst* v) {
@@ -303,15 +304,12 @@ bool float_phi_webs(Function& f) {
             || v->op == Op::FSqrt || v->op == Op::FMin || v->op == Op::FMax || v->op == Op::FAbs;
     };
     auto computed = [&](const Inst* v) { return bits_of_double(v) && arith(v->ops[0]); };
-    bool any = false;
-    for (Block* b : f.blocks)
-        for (Inst* i : b->phis())
-            any |= i->ty == Ty::I64 && any_of(i->ops, computed);
-    if (!any) return false;
+    auto node = [](const Inst* i) { return i->ty == Ty::I64 && (i->op == Op::Phi || i->op == Op::Select); };
     Vec<Inst*> phis;
-    for (Block* b : f.blocks)
-        for (Inst* i : b->phis())
-            if (i->ty == Ty::I64) phis.push_back(i);
+    bool any = false;
+    for (Inst* i : insts_of(f))
+        if (node(i)) phis.push_back(i), any |= any_of(i->ops, [&](const Inst* o) { return i->op == Op::Select ? bits_of_double(o) : computed(o); });
+    if (!any) return false;
     InstMap<i32> web(f, -1);
     Vec<i32> up(phis.size(), -1);
     for (usize k = 0; k < phis.size(); ++k) web[phis[k]] = i32(k);
@@ -320,24 +318,24 @@ bool float_phi_webs(Function& f) {
         return up[k] >= 0 ? up[k] : k;
     };
     for (Inst* p : phis)
-        for (Inst* o : p->ops)
-            if (i32 a = root(web[p]), c = web[o] >= 0 ? root(web[o]) : a; a != c) up[a] = c;
+        for (usize k = p->op == Op::Select; k < p->ops.size(); ++k)
+            if (i32 a = root(web[p]), w = web[p->ops[k]], c = w >= 0 ? root(w) : a; a != c) up[a] = c;
     Vec<u8> bad(phis.size(), 0), pays(phis.size(), 0);
     for (Inst* p : phis)
-        for (Inst* o : p->ops)
-            if (web[o] >= 0) continue;
-            else if (bits_of_double(o)) pays[root(web[p])] |= computed(o) ? 1 : 0;
+        for (usize k = p->op == Op::Select; k < p->ops.size(); ++k)
+            if (Inst* o = p->ops[k]; web[o] >= 0) continue;
+            else if (bits_of_double(o)) pays[root(web[p])] |= computed(o) || p->op == Op::Select ? 1 : 0;
             else if (o->op != Op::Const) bad[root(web[p])] = 1;
     InstMap<i32> cast_of(f, -1);
     for (Inst* i : insts_of(f))
         for (usize k = 0; k < i->ops.size(); ++k) {
             i32 w = web[i->ops[k]];
-            if (w < 0 || i->op == Op::Phi) continue;
+            if (w < 0 || i->op == Op::Phi || (i->op == Op::Select && k && web[i] >= 0)) continue;
             if (i->op == Op::Bitcast && i->ty == Ty::F64) cast_of[i] = root(w);
             else if (!(i->op == Op::Store && k == 1 && i->mem == Ty::I64)) bad[root(w)] = 1;
         }
     for (Inst* i : insts_of(f))
-        if (arith(i))
+        if (arith(i) || i->op == Op::FTrunc || i->op == Op::FRound32 || is_fcompare(i->op))
             for (Inst* o : i->ops)
                 if (i32 r = cast_of[o]; r >= 0) pays[r] |= 2;
     bool changed = false;
@@ -347,7 +345,7 @@ bool float_phi_webs(Function& f) {
             continue;
         }
         set_ty(p, Ty::F64);
-        for (usize k = 0; k < p->ops.size(); ++k)
+        for (usize k = p->op == Op::Select; k < p->ops.size(); ++k)
             if (Inst* o = p->ops[k]; o->op == Op::Bitcast) {
                 set_operand(p, k, o->ops[0]);
             } else if (o->op == Op::Const) {
@@ -361,7 +359,7 @@ bool float_phi_webs(Function& f) {
     if (!changed) return false;
     Replacer rep(f);
     for (Inst* i : insts_of(f))
-        if (Inst* v = i->ops.empty() || i->op == Op::Phi ? nullptr : i->ops.back(); v && web[v] >= 0) {
+        if (Inst* v = i->ops.empty() || i->op == Op::Phi || i->op == Op::Select ? nullptr : i->ops.back(); v && web[v] >= 0) {
             if (i->op == Op::Bitcast) rep.set(i, v);
             else i->mem = Ty::F64, touch(i);
         }

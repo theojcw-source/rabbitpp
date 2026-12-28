@@ -1136,7 +1136,7 @@ class FuncAlloc {
             i32 chosen = -1;
             for (i8 r :
                  rf_->order[t().is_xmm_ty(ty_of[c.v]) ? RegisterFile::Float : RegisterFile::Int])
-                if (chosen < 0 && (rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) && fits(r)) chosen = r;
+                if (chosen < 0 && keeps(r, ty_of[c.v], calls) && fits(r)) chosen = r;
             if (chosen < 0) continue;
             promoted_ |= RegMask{1} << chosen;
             for (usize l = 0; l < headers.size(); ++l)
@@ -1348,7 +1348,7 @@ class FuncAlloc {
                     chosen = r;
                 };
                 for (i8 r : rf_->order[vec ? RegisterFile::Float : RegisterFile::Int])
-                    if (rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls) try_reg(r);
+                    if (keeps(r, c.ty, calls)) try_reg(r);
                 if (chosen < 0) return false;
                 promoted_ |= RegMask{1} << chosen;
                 occupy(chosen, lo, hi);
@@ -1404,6 +1404,11 @@ class FuncAlloc {
         );
         for (; it != scratch_points_.end() && it->first <= hi; ++it) m |= it->second;
         return m;
+    }
+    // Whether a value of this type can wait in r: a call may keep only the low half of a register (v8 to v15 on Arm).
+    bool keeps(i32 r, Ty ty, bool calls) const {
+        if (!(t().allowed_regs(ty, rf_->masks.data()) >> r & 1)) return false;
+        return rf_->preserved(r) ? (used_mask_ >> r & 1) != 0 : !calls;
     }
     bool call_in(i32 lo, i32 hi) const { return !call_positions_.empty() && calls_upto(lo) < calls_upto(hi); }
     bool reg_free_in(i32 r, i32 lo, i32 hi) const {

@@ -179,11 +179,45 @@ void rotate_loop(Function& f, Block* h) {
 
 }
 
-bool eliminate_tail_recursion(Function& f) {
+// Whether no address of a local outlives the frame or reaches the call that takes the frame's place: locals are only
+// loaded from, stored to, and lent to functions that write nothing, and no integer that may be an address is passed on.
+static bool locals_stay(const Function& f) {
+    Vec<u8> local(usize(f.next_id), 0);
+    for (bool more = true; more;) {
+        more = false;
+        for (const Block* b : f.blocks)
+            for (const Inst* i : b->insts) {
+                if (i->op == Op::Alloca && b != f.blocks[0]) return false;
+                bool from = i->op == Op::Alloca;
+                for (usize k = 0; k < i->ops.size(); ++k) {
+                    if (!local[i->ops[k]->id] || i->op == Op::Load || (i->op == Op::Store && k == 0)) continue;
+                    if (i->op == Op::Call) {
+                        const Function* g = i->callee;
+                        if (!g || g == &f || g->writes_other || g->written_params) return false;
+                    } else if (i->op != Op::Phi && i->op != Op::Select && i->op != Op::Add && i->op != Op::Copy) {
+                        return false;
+                    }
+                    from |= i->ty != Ty::F64 && i->ty != Ty::F32;
+                }
+                if (from && !local[i->id]) local[i->id] = 1, more = true;
+            }
+    }
+    for (const Block* b : f.blocks)
+        for (const Inst* i : b->insts)
+            if (i->op == Op::Call && i->callee == &f)
+                for (const Inst* o : i->ops)
+                    if (local[o->id] || (o->ty == Ty::I64 && o->op != Op::Const)) return false;
+    return true;
+}
+
+bool eliminate_tail_recursion(Function& f, bool summaries) {
     Block* h = f.blocks[0];
     if (!h->preds.empty()) return false;
     for (Inst* i : h->insts)
-        if (i->op == Op::Alloca) return false;
+        if (i->op == Op::Alloca) {
+            if (!summaries || !locals_stay(f)) return false;
+            break;
+        }
     return_boolean_calls(f);
     Vec<u32> use_count;
     auto uses = [&](const Inst* i) {
@@ -235,6 +269,9 @@ bool eliminate_tail_recursion(Function& f) {
         Inst* i = h->insts[k];
         if (i->op == Op::Arg) {
             args[i->imm] = i;
+            e->append(i);
+            h->erase_at(k);
+        } else if (i->op == Op::Alloca) {
             e->append(i);
             h->erase_at(k);
         } else {

@@ -2871,6 +2871,11 @@ class Lowerer {
         if (ft == Ty::F64) {
             if (tt == Ty::I32 && (!to->is_unsigned() || to->size < 4)) return narrow(emit(Op::FToSI, Ty::I32, {v}), to);
             Inst* i = emit(Op::FToSI, Ty::I64, {v});
+            if constexpr (target_fp_to_int_saturates)
+                if (tt == Ty::I64 && to->is_unsigned()) {
+                    i->imm = fp_to_u64;
+                    return i;
+                }
             if (tt == Ty::I64 && to->is_unsigned()) {
                 Inst* hi = emit(Op::FToSI, Ty::I64, {emit(Op::FSub, Ty::F64, {v, fconst(9223372036854775808.0)})});
                 Inst* big = emit(Op::Sar, Ty::I64, {i, iconst(63, Ty::I64)});

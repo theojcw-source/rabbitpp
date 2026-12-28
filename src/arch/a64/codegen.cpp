@@ -702,6 +702,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             }
         auto plain = [&](const Inst* o) { return skip_[o->id] == Fold::None || skip_[o->id] == Fold::Remat; };
         for (Block* b : f_.blocks)
+            for (Inst* i : b->insts)
+                if (!i->dead && i->op == Op::FToSI && i->imm != fp_to_u64 && i->ops[0]->op == Op::FRound && !i->ops[0]->dead
+                    && ((i->ops[0]->imm & 16) || !(i->ops[0]->imm & 4)) && sole_use(i->ops[0], b))
+                    fold_reader(i->ops[0], Fold::Operand);
+        for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (i->dead || skip_[i->id] != Fold::None || chain_[i->id] || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
                 bool shift = (i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar) && i->ops[1]->op == Op::Const;
@@ -1511,6 +1516,28 @@ class FuncGen : public FuncAlloc<FuncGen> {
         paired_ = j;
         return true;
     }
+    static FToI round_to_int(const Inst* r) {
+        static constexpr FToI modes[] = {FToI::NS, FToI::MS, FToI::PS, FToI::ZS};
+        return r->imm & 16 ? FToI::AS : modes[r->imm & 3];
+    }
+    // An integer that memory gives only to be made a float is loaded where floats are.
+    bool load_as_float(Inst* i) {
+        Inst* j = next_emitted(i);
+        if (!optimized_ || !j || (j->op != Op::SIToF && j->op != Op::UIToF) || j->ops[0] != i || uses_[i->id].size() != 1
+            || !live(j) || is_vec_ty(j->ty))
+            return false;
+        Ty mem = i->mem == Ty::None ? i->ty : i->mem;
+        if (is_fp(mem) || is_vec_ty(mem)) return false;
+        u32 size = log2_size(mem), dbl = dbl_of(j->ty), width = 2 + dbl;
+        bool narrow = size < 2 && !i->mem_signed;
+        if (!narrow && (size != width || (size == 2 && i->ty != Ty::I32))) return false;
+        u32 d = D(j, FS0);
+        access(size, 1, true, d, address(i->ops[0]));
+        a_.ins(int_to_fp_v(narrow || j->op == Op::UIToF, dbl, d, d));
+        done(j, d);
+        paired_ = j;
+        return true;
+    }
     void load(Inst* i) {
         Ty mem = i->mem == Ty::None ? i->ty : i->mem;
         Addr m = address(i->ops[0]);
@@ -1777,6 +1804,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (live(i)) neon(i);
             return;
         }
+        if (i->op == Op::VLane) {
+            if (!live(i)) return;
+            if (i->ty != Ty::F64 || i->ops[0]->ty != Ty::V2F64) fatal("internal: a64: a lane that is no double in %s", codegen_fn);
+            u32 d = D(i, FS0), r = F(i->ops[0], FS1);
+            if (i->imm) a_.ins(vlane1_d(d, r));
+            else if (d != r) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
+            return done(i, d);
+        }
         if (is_vec_ty(i->ty) && i->op != Op::Load && i->op != Op::Phi) {
             if (live(i)) vector(i);
             return;
@@ -1803,7 +1838,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (live(i)) int_binary(i);
                 return;
             case Op::Load:
-                if (live(i) && !pair(i)) load(i);
+                if (live(i) && !pair(i) && !load_as_float(i)) load(i);
                 return;
             case Op::Store:
                 if (!pair(i)) store(i);
@@ -1892,6 +1927,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         } else if (lanes && i->op >= Op::FAdd && i->op <= Op::FDiv) {
             u32 a = F(x, FS0), b = F(i->ops[1], FS1);
             a_.ins(vop3(ops[int(i->op) - int(Op::FAdd)], dbl, d, a, b));
+        } else if (i->op == Op::VPack && i->ty == Ty::V2F64) {
+            u32 a = F(x, FS0), b = F(i->ops[1], FS1);
+            a_.ins(vzip1_d(d, a, b));
         } else if (lanes && i->op == Op::FSqrt) {
             a_.ins(vfsqrt(dbl, d, F(x, FS0)));
         } else {
@@ -1980,7 +2018,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 else if (i->op == Op::FRound) {
                     static constexpr FpUnary modes[] = {FpUnary::RintN, FpUnary::RintM, FpUnary::RintP,
                                                         FpUnary::RintZ};
-                    if (i->imm & 4) op = (i->imm & 8) ? FpUnary::RintI : FpUnary::RintX;
+                    if (i->imm & 16) op = FpUnary::RintA;
+                    else if (i->imm & 4) op = (i->imm & 8) ? FpUnary::RintI : FpUnary::RintX;
                     else op = modes[i->imm & 3];
                 }
                 u32 d = D(i, FS0);
@@ -2033,14 +2072,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 return done(i, d);
             }
             case Op::FToSI: {
-                u32 r = F(x, FS0), d = D(i, S0), dbl = dbl_of(x->ty);
-                a_.ins(fcvtzs(sf, dbl, d, r));
-                u64 limit = dbl ? (sf ? 0x43E0000000000000ULL : 0x41E0000000000000ULL) : (sf ? 0x5F000000ULL : 0x4F000000ULL);
-                a_.mov_imm(1, S1, limit);
-                a_.ins(fmov_from_gpr(dbl, FS1, S1));
-                a_.ins(fcmp(dbl, r, FS1));
-                a_.mov_imm(sf, S1, sf ? u64{1} << 63 : u64{1} << 31);
-                a_.ins(csel(sf, d, d, S1, MI));
+                FToI to = i->imm == fp_to_u64 ? FToI::ZU : FToI::ZS;
+                if (skip_[x->id] == Fold::Operand) to = round_to_int(x), x = x->ops[0];
+                u32 r = F(x, FS0), d = D(i, S0);
+                a_.ins(fcvt_int(to, sf, dbl_of(x->ty), d, r));
                 return done(i, d);
             }
             case Op::FExt:
@@ -2649,7 +2684,7 @@ void emit_host_addresses(const Module& m, FuncCode& out, const Vec<Function*>& e
 }
 
 // Called by the host: hands what it received to a function of FTLC's, structures by address.
-void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& out) {
+void emit_host_callback(const Module::HostAbi& abi, Function* attach, i32 tls_slot, FuncCode& out) {
     using Abi = Module::HostAbi;
     A64Asm& a = out.a;
     constexpr u32 saved_x = 16, saved_d = 80, saved = 144, kept = 160;
@@ -2704,9 +2739,8 @@ void emit_host_callback(const Module& m, const Module::HostAbi& abi, FuncCode& o
         a.ins(ldstp(false, true, 2, k, k + 1, at, i32(saved_d + 8 * k)));
     }
     // A thread the host made has no thread-local storage of ours the first time it comes.
-    if (Function* attach = find_function(m, "__ftl_host_attach"))
-        if (auto slot = find(m.globals, "__ftl_tls_slot", &Global::name); slot != m.globals.end()) {
-            i32 g = i32(slot - m.globals.begin());
+    if (attach)
+        if (i32 g = tls_slot; g >= 0) {
             a.ins(mrs_tpidrro(T0));
             a.ins(logic_imm(Logic::And, 1, T0, T0, u32(bitmask_imm(~u64{7}, 1))));
             out.data.push_back({u32(a.pos()), g, 0, false, RelocKind::A64AdrPage21});
@@ -2881,13 +2915,16 @@ void Executable::write(const char* path) {
     if (!m.host_callbacks.empty()) {
         if (!address) address = arena().make<Function>(), address->name = "__ftl_host_address";
         Vec<Function*> entries;
+        Function* attach = find_function(m, "__ftl_host_attach");
+        auto slot = find(m.globals, "__ftl_tls_slot", &Global::name);
+        i32 tls_slot = slot == m.globals.end() ? -1 : i32(slot - m.globals.begin());
         for (const Module::HostAbi& abi : m.host_callbacks) {
             Function* f = nullptr;
             if (abi.target) {
                 f = arena().make<Function>();
                 f->name = "__ftl_callback." + abi.target->name;
                 FuncCode fc;
-                emit_host_callback(m, abi, fc);
+                emit_host_callback(abi, attach, tls_slot, fc);
                 f->text_pos = place(fc);
                 if (m.callbacks_at < 0) m.callbacks_at = f->text_pos;
                 m.callbacks_end = i64(text.size());

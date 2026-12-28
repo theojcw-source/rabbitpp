@@ -465,9 +465,10 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         }
         GATED(loops, reassociate_loop_chains(f));
         reassociate_by_height(f);
-        if (target_has_x86_vector_ops && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
+        if (GATED(has_floats(f), float_phi_webs(f))) simplify(f), eliminate_dead_code(f);
+        if ((target_has_x86_vector_ops || target_has_neon_ops) && slp_vectorize(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp");
         bool floats = has_floats(f);
-        if (target_has_x86_vector_ops && GATED(floats, slp_vectorize_f32x4(m, f)))
+        if ((target_has_x86_vector_ops || target_has_neon_ops) && GATED(floats, slp_vectorize_f32x4(m, f)))
             eliminate_dead_code(f), checked_dominance(f, "slp f32x4");
         if (target_has_x86_vector_ops && slp_vectorize_int(m, f)) eliminate_dead_code(f), checked_dominance(f, "slp int");
         if (split_combined_stores(f)) eliminate_dead_code(f);
@@ -494,6 +495,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (thread_decided_branches(f, true)) simplify_cfg(f);
         sink_increments(f);
         if (floats) floats = has_floats(f);
+        if (GATED(floats, float_phi_webs(f))) simplify(f), eliminate_dead_code(f);
         if (GATED(floats, narrow_floats(f))) eliminate_dead_code(f);
         if (GATED(floats, form_fp_abs(f))) eliminate_dead_code(f);
         if (target_has_x86_vector_ops && (isa_of(m.isa, f) & Avx2)
@@ -1066,6 +1068,12 @@ void optimize(Module& m, int level, FunctionSink* sink) {
             });
             m.function_sizes = std::move(sizes);
         }
+        Vec<Function*> selves;
+        for (Function* f : m.funcs)
+            if (!f->blocks.empty() && any_inst(*f, [&](const Inst* i) { return i->op == Op::Call && i->callee == f; }))
+                selves.push_back(f);
+        for (Function* f : selves)
+            if (eliminate_tail_recursion(*f, true)) f->loops = true;
     }
     bool new_noreturn = infer_noreturn(m);
     if (level >= 2 && inline_calls(m)) {

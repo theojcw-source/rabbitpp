@@ -51,7 +51,7 @@ void merge_duplicate_phis(Function& f);
 bool eliminate_dead_stores(const Module& m, Function& f);
 bool drop_stores_of_loaded_values(Function& f);
 bool fold_fresh_local_loads(Function& f);
-bool eliminate_tail_recursion(Function& f);
+bool eliminate_tail_recursion(Function& f, bool summaries = false);
 bool form_switches(Function& f);
 void lower_switches(Function& f, bool keep_dense = false);
 void realign_locals(Function& f);
