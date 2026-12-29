@@ -558,6 +558,7 @@ struct ObjC {
 
     // First pass: every class, protocol and method the program declares.
     void collect() {
+        Vec<Pair<String, Method>> written;      // in an @implementation
         for (usize i = from; i + 1 < t.size(); ++i) {
             if (!is(i, "@")) continue;
             StringView w = name(t[i + 1]);
@@ -604,16 +605,19 @@ struct ObjC {
                 for (i = h.body; !at(i, "end"); ++i) {
                     if (i + 1 >= t.size()) fatal(t.back().loc(), "Objective-C: @end is missing");
                     if (t[i].kind == Tok::LBrace) i = close(i);
-                    else if ((t[i].kind == Tok::Minus || t[i].kind == Tok::Plus) && t[i + 1].kind == Tok::LParen
-                             && (t[i - 1].kind == Tok::RBrace || t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::Ident
-                                 || t[i - 1].kind == Tok::RParen)) {
+                    else if (defines_method(i, h.body)) {
                         Method m;
                         i = method(i, m, nullptr) - 1;
-                        add(c, m);
+                        written.push_back({h.cls, std::move(m)});
                     }
                 }
             }
         }
+        // What a header declares is what is sent: a definition may write the same types with names of its own file.
+        Vec<bool> declared;
+        for (auto& [cls, m] : written) declared.push_back(find(cls, m.as, m.cls) != nullptr);
+        for (usize k = 0; k < written.size(); ++k)
+            if (!declared[k]) add(classes[written[k].first], written[k].second);
     }
 
     // ---- expressions
@@ -823,6 +827,33 @@ struct ObjC {
                 if (in_system(t[m->at].loc().line) == system) return m;
         return nullptr;
     }
+    // The method of that name that the message `[` at i sends, its selector at `sel`: of the receiver's class when the
+    // text says it, since two classes may take different types under one name.
+    const Method* called(const String& as, usize i, usize sel, const Scope& s) {
+        if (sel == i + 2) {
+            String r(name(t[i + 1]));
+            const Method* m = nullptr;
+            if (r == "self") m = find(s.cls, as, s.cls_method);
+            else if (r == "super") {
+                if (auto c = classes.find(s.cls); c != classes.end()) m = find(c->second.super, as, s.cls_method);
+            } else if (classes.contains(r)) m = find(r, as, true);
+            if (m) return m;
+        }
+        const Method* any = called(as);
+        bool one = true;
+        for (const Method* m : named(as))
+            for (usize k = 0; one && k < m->params.size(); ++k) one = k < any->params.size() && same_type(m->params[k].type, any->params[k].type);
+        if (one) return any;
+        // A variable or a property, `x`, `_x` or `a.x`: its nearest declaration above, `C* x`.
+        if (t[sel - 1].kind == Tok::Ident && (sel == i + 2 || t[sel - 2].kind == Tok::Dot || t[sel - 2].kind == Tok::Arrow)) {
+            u32 var = t[sel - 1].sym, prop = var;
+            if (String n(name(t[sel - 1])); n.size() > 1 && n[0] == '_') prop = interner().intern(n.substr(1));
+            for (usize k = i; k > from + 2; --k)
+                if (t[k].kind == Tok::Ident && (t[k].sym == var || t[k].sym == prop) && t[k - 1].kind == Tok::Star && t[k - 2].kind == Tok::Ident)
+                    if (const Method* m = find(String(name(t[k - 2])), as, false)) return m;
+        }
+        return any;
+    }
     usize send(usize i, usize sel, Toks& out, Scope& s) {
         SrcLoc loc = t[i].loc();
         usize e = close(i);
@@ -883,7 +914,7 @@ struct ObjC {
         for (usize k = 0; k < args.size(); ++k) {
             if (k || super || to_class) text(out, ",", loc);
             if (t[args[k].first].kind == Tok::LBrace) {      // {…}: of the parameter's type
-                if (const Method* m = called(as); m && k < m->params.size()) {
+                if (const Method* m = called(as, i, sel, s); m && k < m->params.size()) {
                     text(out, "__ftl_bare<", loc);
                     put(out, m->params[k].type);
                     text(out, ">", loc);
@@ -1215,7 +1246,7 @@ struct ObjC {
         Vec<Method> own;
         for (; !at(end, "end"); ++end)
             if (t[end].kind == Tok::LBrace) end = close(end);
-            else if (starts_method(end)) {
+            else if (defines_method(end, h.body)) {
                 Method m;
                 end = method(end, m, nullptr) - 1;
                 written.insert((m.cls ? "+" : "-") + m.sel);
@@ -1283,7 +1314,13 @@ struct ObjC {
             if (at(k, "dynamic") || at(k, "synthesize")) {
                 while (t[k].kind != Tok::Semi) ++k;
                 ++k;
-            } else if (starts_method(k)) {
+            } else if (t[k].kind == Tok::LBrace) {      // of a function or a variable: no method starts in it
+                Scope none;
+                none.cls = h.cls;
+                usize e = close(k) + 1;
+                code(k, e, out, none);
+                k = e;
+            } else if (defines_method(k, h.body)) {
                 Method m;
                 k = method(k, m, nullptr);
                 while (t[k].kind == Tok::Semi) ++k;
@@ -1341,6 +1378,11 @@ struct ObjC {
         }
         i = end + 2;
     }
+    // In an @implementation, whose text after its head starts at `body`: a method is where a declaration would be.
+    bool defines_method(usize i, usize body) const {
+        return (t[i].kind == Tok::Minus || t[i].kind == Tok::Plus) && (t[i + 1].kind == Tok::LParen || word(t[i + 1]))
+            && (i == body || t[i - 1].kind == Tok::RBrace || t[i - 1].kind == Tok::Semi);
+    }
     bool starts_method(usize i) const {
         return (t[i].kind == Tok::Minus || t[i].kind == Tok::Plus) && (t[i + 1].kind == Tok::LParen || word(t[i + 1]))
             && (t[i - 1].kind == Tok::RBrace || t[i - 1].kind == Tok::Semi || t[i - 1].kind == Tok::Ident
@@ -1380,22 +1422,22 @@ struct ObjC {
             n = it->second.super;
         }
     }
+    static bool same_type(const Toks& a, const Toks& b) {
+        if (a.size() != b.size()) return false;
+        for (usize k = 0; k < a.size(); ++k)
+            if (a[k].kind != b[k].kind || (a[k].kind == Tok::Ident && a[k].sym != b[k].sym)) return false;
+        return true;
+    }
     // The same method declared elsewhere, first: a file before this one may send it.
     UnorderedMap<String, Vec<const Method*>> by_selector;
     const Method& earliest(const Method& m) {
         if (by_selector.empty())
             for (const String& n : order)
                 for (const Method& x : classes[n].methods) by_selector[x.sel].push_back(&x);
-        auto same = [](const Toks& a, const Toks& b) {
-            if (a.size() != b.size()) return false;
-            for (usize k = 0; k < a.size(); ++k)
-                if (a[k].kind != b[k].kind || (a[k].kind == Tok::Ident && a[k].sym != b[k].sym)) return false;
-            return true;
-        };
         const Method* best = &m;
         for (const Method* x : by_selector[m.sel]) {
-            bool ok = x->at < best->at && x->cls == m.cls && x->variadic == m.variadic && x->related == m.related && x->params.size() == m.params.size() && same(x->ret, m.ret);
-            for (usize k = 0; ok && k < m.params.size(); ++k) ok = same(x->params[k].type, m.params[k].type);
+            bool ok = x->at < best->at && x->cls == m.cls && x->variadic == m.variadic && x->related == m.related && x->params.size() == m.params.size() && same_type(x->ret, m.ret);
+            for (usize k = 0; ok && k < m.params.size(); ++k) ok = same_type(x->params[k].type, m.params[k].type);
             if (ok) best = x;
         }
         return *best;
