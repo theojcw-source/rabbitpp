@@ -4951,12 +4951,14 @@ struct Preprocessor {
         return r;
     }
     Vec<u8> file_state;
+    // Apple's headers are the same for every file: a static of theirs needs no copy per file.
+    bool of_the_system(u32 id) const {
+        return lex_options.objc && diag_line_in_system_header(program_files->first_line[program_files->id_file[id]] + 1);
+    }
     u8 file_state_of(u32 file) {
         u32 id = program_files->id[file];
         if (file_state.size() <= id) file_state.resize(program_files->id_file.size(), 0);
-        // Apple's headers are the same for every file: a static of theirs needs no copy per file.
-        if (!file_state[id] && lex_options.objc && diag_line_in_system_header(program_files->first_line[program_files->id_file[id]] + 1))
-            file_state[id] = 1;
+        if (!file_state[id] && of_the_system(id)) file_state[id] = 1;
         if (!file_state[id]) file_state[id] = token_state(file_span(file));
         return file_state[id];
     }
@@ -5286,8 +5288,10 @@ struct Preprocessor {
             r.kept = false;
             for (OpenRead& o : open_reads) o.kept = false;
         }
-        if (!r.kept) unshared.insert(r.n);
-        else if (!own.empty()) own_inside[r.n] = own;
+        // Read again or not, one of Apple's says the same: what includes it stays shared. (They include each other in
+        // circles, and all of AppKit would be read again for every file.)
+        if (!r.kept && !of_the_system(read_file[r.n])) unshared.insert(r.n);
+        else if (r.kept && !own.empty()) own_inside[r.n] = own;
         if (!inside.empty()) used_inside[r.n] = std::move(inside);
         Vec<FileRead>& fr = file_reads[read_file[r.n]];
         if (fr.size() < 32 && r.kept) fr.push_back({std::move(r.ctx), std::move(r.deps), r.n, std::move(own)});
