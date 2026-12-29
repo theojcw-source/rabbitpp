@@ -1349,6 +1349,8 @@ Options parse_args(int argc, char** argv) {
     o.include_dirs.insert(o.include_dirs.begin(), o.quote_dirs.begin(), o.quote_dirs.end());
     o.include_dirs.insert(o.include_dirs.end(), o.system_dirs.begin(), o.system_dirs.end());
     o.include_dirs.insert(o.include_dirs.end(), o.after_dirs.begin(), o.after_dirs.end());
+    Ftl::lex_options.apple_sdk = Ftl::target_os_macos
+        && any_of(o.after_dirs, [](StringView d) { return d.ends_with("/usr/include") || d.ends_with("/usr/include/"); });
     {
         auto id = [](const String& d) {
             struct stat s{};

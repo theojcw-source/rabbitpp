@@ -917,7 +917,7 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
     if (included("sys/mount.h") || included("sys/param.h")) text("MNT_RDONLY 0x1\nMNT_LOCAL 0x1000\n");
     if (included("sys/ioctl.h"))
         fn("_IOWR(g, n, t) (0xc0000000ul | (sizeof(t) & 0x1fff) << 16 | (g) << 8 | (n))\n");
-    if (included("pthread.h") && !lex_options.objc)       // sys/qos.h of Apple has them
+    if (included("pthread.h") && !lex_options.objc && !lex_options.apple_sdk)       // sys/qos.h of Apple has them
         text("QOS_CLASS_USER_INTERACTIVE 0x21\nQOS_CLASS_USER_INITIATED 0x19\nQOS_CLASS_DEFAULT 0x15\n"
              "QOS_CLASS_UTILITY 0x11\nQOS_CLASS_BACKGROUND 0x09\n");
     if (included("os/lock.h")) text("OS_UNFAIR_LOCK_INIT ((os_unfair_lock){0})\n");

@@ -619,7 +619,7 @@ struct IncludePlan : Ftl::ProgramFiles {
             "semaphore.h", "setjmp.h", "signal.h", "spawn.h", "stdint.h", "stdio.h", "stdlib.h", "string.h", "strings.h", "sys/file.h", "sys/ioctl.h",
             "sys/mman.h", "sys/resource.h", "sys/select.h", "sys/socket.h", "sys/stat.h", "sys/statvfs.h", "sys/time.h", "sys/times.h", "sys/types.h",
             "sys/uio.h", "sys/un.h", "sys/utsname.h", "sys/wait.h", "syslog.h", "termios.h", "time.h", "unistd.h", "utime.h", "wchar.h", "wctype.h"};
-        return Ftl::lex_options.objc && names.contains(name) && found.find("/usr/include/") != String::npos && Ftl::builtin_header(name, true, true);
+        return (Ftl::lex_options.objc || Ftl::lex_options.apple_sdk) && names.contains(name) && found.find("/usr/include/") != String::npos && Ftl::builtin_header(name, true, true);
     }
     static String find_in(void* self, u32 f, StringView name, bool angle) {
         auto* p = static_cast<IncludePlan*>(self);
