@@ -710,11 +710,18 @@ struct ObjC {
             bool binary = declares || i && operand_end(t[i - 1]) && !(t[i - 1].kind == Tok::RParen && n == Tok::LBrace);
             if (!binary && (n == Tok::LBrace || n == Tok::LParen || word(t[i + 1]))) return block(i, out, s);
         } else if (k.kind == Tok::KwFor && t[i + 1].kind == Tok::LParen) {
-            usize e = close(i + 1);
+            // `in` is a word of the language only between what is named and what is walked: `for (x in xs)`. Anywhere
+            // else it is a name: `for (auto it = in.begin(); ...)`, `for (auto& in : xs)`, `for (int x : in)`.
+            usize e = close(i + 1), stop = e;
             for (usize j = i + 2; j < e; ++j) {
                 if (opens(t[j].kind)) j = close(j);
-                if (t[j].kind == Tok::Semi) break;
-                if (!(is(j, "in") && t[j + 1].kind != Tok::Assign && t[j + 1].kind != Tok::Colon && t[j + 1].kind != Tok::LBrace) && !(t[j].kind == Tok::Colon && is(j + 1, "@"))) continue;
+                if (t[j].kind == Tok::Semi) stop = i;
+            }
+            for (usize j = i + 2; j < stop; ++j) {
+                if (opens(t[j].kind)) j = close(j);
+                bool literal = t[j].kind == Tok::Colon && is(j + 1, "@");
+                if (t[j].kind == Tok::Colon && !literal) break;
+                if (!literal && !(is(j, "in") && j > i + 2 && operand_end(t[j - 1]) && t[j + 1].kind != Tok::Colon)) continue;
                 out.push_back(k), out.push_back(t[i + 1]);
                 code(i + 2, j, out, s);
                 text(out, ": __ftl_each(", loc);
