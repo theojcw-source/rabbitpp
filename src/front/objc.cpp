@@ -614,10 +614,24 @@ struct ObjC {
             }
         }
         // What a header declares is what is sent: a definition may write the same types with names of its own file.
+        // Not what a later file declares, which the definition's own file has not seen.
         Vec<bool> declared;
-        for (auto& [cls, m] : written) declared.push_back(find(cls, m.as, m.cls) != nullptr);
-        for (usize k = 0; k < written.size(); ++k)
-            if (!declared[k]) add(classes[written[k].first], written[k].second);
+        for (auto& [cls, m] : written) {
+            const Method* d = find(cls, m.as, m.cls);
+            declared.push_back(d && d->at < m.at);
+        }
+        for (usize k = 0; k < written.size(); ++k) {
+            if (declared[k]) continue;
+            auto& [cls, m] = written[k];
+            Class& c = classes[cls];
+            bool there = false;
+            for (Method& o : c.methods)
+                if (o.cls == m.cls && o.as == m.as) {
+                    there = true;
+                    if (m.at < o.at) o = m;
+                }
+            if (!there) c.methods.push_back(m);
+        }
     }
 
     // ---- expressions
@@ -1660,6 +1674,28 @@ struct ObjC {
     u32 system_line = ~0u;
     bool system_yes = false;
 
+    // The `x` of `++a.x`, whose operand starts at i, or 0.
+    usize stepped(usize i) const {
+        usize last = 0;
+        if (t[i].kind == Tok::LParen) {
+            usize e = close(i);
+            last = t[e - 1].kind == Tok::Ident && t[e - 2].kind == Tok::Dot ? e - 1 : 0;
+            i = e + 1;
+        } else if (t[i].kind == Tok::LBrack) {
+            i = close(i) + 1;
+        } else if (word(t[i])) {
+            ++i;
+        } else {
+            return 0;
+        }
+        for (;; ++i) {
+            Tok k = t[i].kind;
+            if ((k == Tok::Dot || k == Tok::Arrow) && word(t[i + 1])) last = k == Tok::Dot ? i + 1 : 0, ++i;
+            else if (k == Tok::LBrack || k == Tok::LParen) last = 0, i = close(i);
+            else return last;
+        }
+    }
+
     // ---- the program
     void run() {
         bool any = false;
@@ -1755,6 +1791,13 @@ struct ObjC {
                 Tok a = t[i + 2].kind;
                 if (is_assign_or_incdec(a)) used.insert("m_set" + n + "_");
             }
+        for (usize i = first; i + 1 < t.size(); ++i)
+            if ((t[i].kind == Tok::PlusPlus || t[i].kind == Tok::MinusMinus) && !operand_end(t[i - 1]))
+                if (usize p = stepped(i + 1)) {
+                    String n(name(t[p]));
+                    n[0] = char(toupper(n[0]));
+                    used.insert("m_set" + n + "_");
+                }
         for (usize i = from; i + 1 < t.size(); ++i)
             if (at(i, "interface") || at(i, "implementation")) {
                 Head h = head(i + 2);

@@ -4274,6 +4274,12 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* objc_strong(Type* t, SrcLoc loc);
     Type* block_type(Type* fn, SrcLoc loc, bool counted = false);
     Expr* objc_property(Expr* e, SrcLoc loc);
+    Expr* objc_step(const String& n, Expr* on, Tok op, Expr* by, bool post, SrcLoc loc);
+    struct ObjcRead {
+        Expr *value = nullptr, *on = nullptr;
+        String name;
+    };
+    ObjcRead objc_read_;       // the last property read: `++a.x` writes it
     Expr* objc_subscript(Expr* e, Expr* i, SrcLoc loc);
     bool x87_ld() const { return x87_long_double; }
     static Type* c_wchar_type() { return arch_info.wchar_signed ? int_type : uint_type; }

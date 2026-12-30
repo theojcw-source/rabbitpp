@@ -1551,6 +1551,7 @@ Expr* Parser::unary_full() {
         case Tok::PlusPlus:
         case Tok::MinusMinus: {
             Tok op = next().kind;
+            objc_read_.value = nullptr;
             return finish_unary(op, unary(), {loc});
         }
         case Tok::Plus: {
@@ -1959,7 +1960,9 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
             return addr_of(a);
         }
         case Tok::PlusPlus:
-        case Tok::MinusMinus: return finish_incdec(a, op == Tok::PlusPlus, false, loc);
+        case Tok::MinusMinus:
+            if (a && a == objc_read_.value) return objc_step(objc_read_.name, objc_read_.on, op, int_lit(1, int_type, loc), false, loc);
+            return finish_incdec(a, op == Tok::PlusPlus, false, loc);
         default: break;
     }
     return a;
@@ -2265,21 +2268,38 @@ Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
         return method_call(deref(to, loc), interner().intern(m), args, loc);
     };
     Tok op = peek().kind;
-    if (!is_assign_or_incdec(op)) return send(e, "m_" + n, {});
+    if (!is_assign_or_incdec(op)) {
+        Expr* r = send(e, "m_" + n, {});
+        objc_read_.value = r, objc_read_.on = e, objc_read_.name = n;
+        return r;
+    }
+    if (op != Tok::Assign) {
+        next();
+        bool step = op == Tok::PlusPlus || op == Tok::MinusMinus;
+        return objc_step(n, e, op, step ? int_lit(1, int_type, loc) : assignment(), step, loc);
+    }
     String set = "m_set" + n + "_";
     set[5] = char(toupper(set[5]));
     Var* o = new_temp(e->ty, loc);
     Expr* keep = assign(var_ref(o, loc), e);
     next();
-    Expr* v;
-    if (op == Tok::Assign) {
-        v = is(Tok::LBrace) ? initializer() : assignment();
-        if (v->kind == ExprKind::InitList || v->ty->is_class() || v->ty->kind == TypeKind::Array || v->ty->kind == TypeKind::Func)
-            return comma(keep, send(var_ref(o, loc), set, {v}));
-        Var* kept = new_temp(Types::unqual(unref(v->ty)), loc);      // the value of the whole: a.x = b.y = v
-        Expr* give = assign(var_ref(kept, loc), v);
-        return comma(comma(keep, comma(give, send(var_ref(o, loc), set, {var_ref(kept, loc)}))), var_ref(kept, loc));
-    }
+    Expr* v = is(Tok::LBrace) ? initializer() : assignment();
+    if (v->kind == ExprKind::InitList || v->ty->is_class() || v->ty->kind == TypeKind::Array || v->ty->kind == TypeKind::Func)
+        return comma(keep, send(var_ref(o, loc), set, {v}));
+    Var* kept = new_temp(Types::unqual(unref(v->ty)), loc);      // the value of the whole: a.x = b.y = v
+    Expr* give = assign(var_ref(kept, loc), v);
+    return comma(comma(keep, comma(give, send(var_ref(o, loc), set, {var_ref(kept, loc)}))), var_ref(kept, loc));
+}
+
+// `a.n op by`: `[a setN:[a n] op by]`. Its value is what is written, or with `post` what was there.
+Expr* Parser::objc_step(const String& n, Expr* on, Tok op, Expr* by, bool post, SrcLoc loc) {
+    auto send = [&](Expr* to, const String& m, Vec<Expr*> args) {
+        return method_call(deref(to, loc), interner().intern(m), args, loc);
+    };
+    String set = "m_set" + n + "_";
+    set[5] = char(toupper(set[5]));
+    Var* o = new_temp(on->ty, loc);
+    Expr* keep = assign(var_ref(o, loc), on);
     ExprKind k = ExprKind::Add;
     switch (op) {
         case Tok::PlusPlus: case Tok::PlusEq: k = ExprKind::Add; break;
@@ -2293,10 +2313,14 @@ Expr* Parser::objc_property(Expr* e, SrcLoc loc) {
         case Tok::ShlEq: k = ExprKind::Shl; break;
         default: k = ExprKind::Shr; break;
     }
-    v = op == Tok::PlusPlus || op == Tok::MinusMinus ? int_lit(1, int_type, loc) : assignment();
     Expr* old = send(var_ref(o, loc), "m_" + n, {});
     Type* t = old->ty;
-    return comma(keep, send(var_ref(o, loc), set, {cast(binary(k, old, v, loc), t)}));
+    if (!t->is_scalar()) return comma(keep, send(var_ref(o, loc), set, {cast(binary(k, old, by, loc), t)}));
+    Var *was = new_temp(Types::unqual(t), loc), *now = new_temp(Types::unqual(t), loc);
+    Expr* read = assign(var_ref(was, loc), old);
+    Expr* make = assign(var_ref(now, loc), cast(binary(k, var_ref(was, loc), by, loc), Types::unqual(t)));
+    Expr* give = send(var_ref(o, loc), set, {var_ref(now, loc)});
+    return comma(comma(keep, comma(read, comma(make, give))), var_ref(post ? was : now, loc));
 }
 
 // `x[i]` and `x[i] = v` on an array or a dictionary.
