@@ -2257,9 +2257,13 @@ bool Parser::build_fn_dispatchers() {
             prog_.funcs.push_back(t);
             return t;
         };
+        // A C file's function may take another number of arguments. A method's object counts among its hidden ones.
+        auto takes_these = [&](const Func* f) {
+            return cxx() || f->cls || f->ty->params.size() - f->hidden == args_end - first;
+        };
         if (table) d->rare.own().fp_table.push_back({0, arm_of(nullptr)});
         for (Func* f : *all) {
-            if (table && (open || data_arms || cxx() || f->ty->params.size() - f->hidden == args_end - first)) {
+            if (table && (open || data_arms || takes_these(f))) {
                 Func* t = arm_of(f);
                 Expr* c = mk(ExprKind::Call, info.fty->base, loc);
                 c->fn = t;
@@ -2273,9 +2277,7 @@ bool Parser::build_fn_dispatchers() {
                 finish(fitted(f, make_args()), func_ids_[f]);
                 continue;
             }
-            if (!cxx() && !info.wrapper && !info.fty->variadic
-                && f->ty->params.size() - f->hidden != args_end - first)
-                continue;
+            if (!info.wrapper && !info.fty->variadic && !takes_these(f)) continue;
             if (!info.wrapper) {
                 Expr* c = mk(ExprKind::Call, sret ? void_type : f->ty->base, loc);
                 c->fn = f;
