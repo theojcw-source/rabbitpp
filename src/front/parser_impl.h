@@ -3299,6 +3299,10 @@ class Parser : TokenCursor, ParseState, SoftState {
     void skip_class_body();
     bool unit_defines_tag(u32 name);
     bool tu_unit_defines_same(u32 name, usize pos);
+    const UnorderedSet<u32>& unit_own_tags();
+    bool names_own_tag(usize body, u32 name);
+    UnorderedSet<u32> tu_own_tags_;
+    bool tu_own_tags_built_ = false;
     struct TuEnum {
         u32 key;
         Type* t;

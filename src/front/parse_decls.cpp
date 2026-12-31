@@ -1605,7 +1605,8 @@ Type* Parser::struct_spec() {
                 }
                 if (in_main) slot = nullptr, tu_distinct_tags_.insert(key);
             } else if (!slot && (def ? !prev->second.t->sd->complete
-                                     : prev->second.pos == SIZE_MAX || tu_unit_defines_same(name, prev->second.pos))) {
+                                     : prev->second.pos == SIZE_MAX
+                                         || (tu_unit_defines_same(name, prev->second.pos) && (cxx() || !unit_own_tags().contains(name))))) {
                 slot = prev->second.t;
                 if (cxx()) declare(name, EntryKind::Type, slot, 0, loc);
                 if (in_main) tu_tag(key, slot, loc);
@@ -7012,15 +7013,7 @@ Type* Parser::tu_same_class(u32 key, u32 name, SrcLoc loc) {
         return any_of(t->sd->fields, [&](const Field& f) { return self(self, f.ty); });
     };
     if (k == SIZE_MAX && unit_langs_ && prog_.gnu_vectors && other_vector(other_vector, it->second.t)) return nullptr;
-    for (usize i = pos_, depth = 0; k == SIZE_MAX && !cxx() && !(tu_distinct_tags_.empty() && tu_distinct_typedefs_.empty()) && i + 1 < toks_.size(); ++i) {
-        const Token& t = toks_[i];
-        if (t.kind == Tok::LBrace) ++depth;
-        if (t.kind == Tok::Eof || (t.kind == Tok::RBrace && depth && --depth == 0)) break;
-        if (t.kind == Tok::Ident && tu_distinct_typedefs_.contains(t.sym)) return nullptr;
-        if ((t.kind == Tok::KwStruct || (t.kind == Tok::Ident && t.sym == S_union))
-            && toks_[i + 1].kind == Tok::Ident && toks_[i + 1].sym != name && tu_distinct_tags_.contains(toks_[i + 1].sym))
-            return nullptr;
-    }
+    if (k == SIZE_MAX && !cxx() && names_own_tag(pos_, name)) return nullptr;
     if (k == SIZE_MAX) {
         usize from = pos_;
         skip_class_body();
@@ -7114,6 +7107,57 @@ bool Parser::unit_defines_tag(u32 name) {
         }
     }
     return any_of(tu_unit_defs_, [&](const UnitTagDef& d) { return d.name == name; });
+}
+
+// The names of the C classes, and of their typedefs, that this file has for itself: an earlier file defines the class
+// otherwise, or it names such a class.
+const UnorderedSet<u32>& Parser::unit_own_tags() {
+    if (tu_own_tags_built_) return tu_own_tags_;
+    tu_own_tags_built_ = true;
+    unit_defines_tag(0);
+    auto is_tag = [&](usize i) {
+        return (toks_[i].kind == Tok::KwStruct || (toks_[i].kind == Tok::Ident && toks_[i].sym == S_union)) && toks_[i + 1].kind == Tok::Ident;
+    };
+    Vec<u32> work;
+    UnorderedMap<u32, Vec<u32>> named_by;
+    for (const UnitTagDef& d : tu_unit_defs_) {
+        auto prev = tu_prev_tags_.find(d.name);
+        if (prev == tu_prev_tags_.end() || prev->second.pos == SIZE_MAX || toks_[d.pos].kind != Tok::LBrace) continue;
+        if (tu_first_difference(prev->second.pos, d.pos) != SIZE_MAX) work.push_back(d.name);
+        for (usize i = d.pos + 1, e = closer(d.pos); i < e; ++i)
+            if (toks_[i].kind == Tok::Ident) named_by[toks_[i].sym].push_back(d.name);
+        if (usize e = closer(d.pos); d.pos >= 3 && toks_[d.pos - 3].kind == Tok::KwTypedef && toks_[e + 1].kind == Tok::Ident)
+            named_by[d.name].push_back(toks_[e + 1].sym);
+    }
+    if (work.empty()) return tu_own_tags_;
+    for (usize i = tu_start_; i + 4 < toks_.size() && toks_[i].kind != Tok::Eof && !(toks_[i].kind == Tok::Ident && toks_[i].sym == sym_tu_end_); ++i)
+        if (toks_[i].kind == Tok::KwTypedef && is_tag(i + 1)) {
+            usize k = i + 3;
+            while (toks_[k].kind == Tok::Star) ++k;
+            if (toks_[k].kind == Tok::Ident && toks_[k + 1].kind == Tok::Semi) named_by[toks_[i + 2].sym].push_back(toks_[k].sym);
+        }
+    while (!work.empty()) {
+        u32 n = take_back(work);
+        if (!tu_own_tags_.insert(n).second) continue;
+        if (auto it = named_by.find(n); it != named_by.end()) work.insert(work.end(), it->second.begin(), it->second.end());
+    }
+    return tu_own_tags_;
+}
+
+bool Parser::names_own_tag(usize body, u32 name) {
+    const UnorderedSet<u32>& own = unit_own_tags();
+    if (own.contains(name)) return true;
+    if (own.empty() && tu_distinct_tags_.empty() && tu_distinct_typedefs_.empty()) return false;
+    for (usize i = body, depth = 0; i + 1 < toks_.size(); ++i) {
+        const Token& t = toks_[i];
+        if (t.kind == Tok::LBrace) ++depth;
+        if (t.kind == Tok::Eof || (t.kind == Tok::RBrace && depth && --depth == 0)) break;
+        if (t.kind == Tok::Ident && tu_distinct_typedefs_.contains(t.sym)) return true;
+        if ((t.kind != Tok::KwStruct && !(t.kind == Tok::Ident && t.sym == S_union)) || toks_[i + 1].kind != Tok::Ident || toks_[i + 1].sym == name)
+            continue;
+        if (tu_distinct_tags_.contains(toks_[i + 1].sym) || own.contains(toks_[i + 1].sym)) return true;
+    }
+    return false;
 }
 
 bool Parser::tu_unit_defines_same(u32 name, usize pos) {

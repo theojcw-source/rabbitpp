@@ -2673,9 +2673,20 @@ Type* Parser::class_body(Type* st, u32 name) {
         bool is_mutable = false, no_unique = false;
         if (is_ident(S_friend, 1) && !is_ident(S_friend) && is_type_start(0))
             std::swap(toks_[pos_], toks_[pos_ + 1]);
+        // Put back once the member is read: another file's copy of the class is compared with these tokens.
+        struct Rotated {
+            Vec<Pair<usize, usize>> at;
+            Parser& p;
+            ~Rotated() {
+                for (usize i = at.size(); i-- > 0;) {
+                    Token* t = &p.toks_[0];
+                    std::rotate(t + at[i].first, t + at[i].first + 1, t + at[i].second + 1);
+                }
+            }
+        } rotated{{}, *this};
         for (usize k = pos_; toks_[k].kind == Tok::Ident && toks_[k].sym == S_alignas && toks_[k + 1].kind == Tok::LParen;)
             if (k = closer(k + 1) + 1; toks_[k].kind == Tok::Ident && toks_[k].sym == S___ftl_no_unique_address)
-                std::rotate(&toks_[pos_], &toks_[k], &toks_[k] + 1);
+                std::rotate(&toks_[pos_], &toks_[k], &toks_[k] + 1), rotated.at.push_back({pos_, k});
         for (;;) {
             if (is_ident(S___ftl_no_unique_address)) no_unique = true;
             else if (is_ident(S_virtual)) is_virtual = true;

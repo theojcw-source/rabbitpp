@@ -2974,13 +2974,7 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
     UnorderedMap<u64, i64> str_of;
     UnorderedMap<u64, Var*> global_of;
     bool indexed = false;
-    auto byte_storage = [](auto& rec, const Type* x) -> bool {
-        if (x->vkind() == TypeKind::Array) return (x->base->is_integer() && x->base->size == 1) || rec(rec, x->base);
-        if (x->vkind() != TypeKind::Struct || !x->sd) return false;
-        return any_of(x->sd->fields, [&](const Field& f) { return f.ty && rec(rec, f.ty); })
-            || any_of(x->sd->bases, [&](const BaseSpec& s) { return rec(rec, s.ty); });
-    };
-    bool to_self = self && self->global && !byte_storage(byte_storage, t);
+    bool to_self = self && self->global;
     for (u32 off : ptrs) {
         i64 ptr;
         bool null_only = off & null_only_offset, in_union = off & union_offset;

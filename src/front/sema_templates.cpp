@@ -2549,7 +2549,7 @@ void Parser::template_decl(TemplateDef* pre) {
         }
         if (!earlier_unit_template(td)) {
             declare(td->name, EntryKind::Template, td, 0, loc);
-            if (tu_main_lines_ && !in_runtime() && !main_line(loc.line)
+            if (tu_main_lines_ && !in_runtime() && main_line(loc.line) != 1
                 && std::any_of(toks_.begin() + start, toks_.begin() + td->var_init, [](const Token& t) { return t.kind == Tok::KwStatic; }))
                 tu_local_.push_back({td->name, td});
         }

@@ -2,7 +2,7 @@
 
 Each has a small program in [tests/upstream-bugs](../tests/upstream-bugs). All were seen on arm64 macOS with the 0.4.28
 sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 still has 2, 3, 6 and 7.
-8 and 9 were first seen in 0.5.9 and are still in 0.5.10.
+8 and 9 were first seen in 0.5.9 and are still in 0.5.10. 10 to 15 come from FTLC's own list of issues, and are in 0.5.10.
 
 | Program | What FTLC does | Expected |
 |---|---|---|
@@ -15,3 +15,9 @@ sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 st
 | `7-enum-renamed` | `redefinition` of an enumerator, when one file reads the header with the enumeration's name changed by a macro | compiles |
 | `8-set-braces.cpp` | `s = {first, last}` for a `std::set<std::string>`: `cannot use … iterator as a string` | takes the range |
 | `9-bind-then-c` | `no matching member function for call to 'operator()()'` at the first line of a C file, for a `std::bind` that a C++ file before it puts in a `std::function` (macOS) | compiles |
+| `10-own-struct`, `10-own-typedef` | two C files define a structure of the same name, which a shared header only names: one file reads the members where the other has them ([#693](https://github.com/rysana-os/ftlc/issues/693)) | each file has its own |
+| `11-static-template` | with a C file beside, a `static` variable template of a header has the value of the first C++ file in all ([#1759](https://github.com/rysana-os/ftlc/issues/1759)) | each file has its own |
+| `12-template-then-c` | with a C file beside, `does not name a type` in a member of a template that the last C++ file defines ([#1789](https://github.com/rysana-os/ftlc/issues/1789)) | compiles |
+| `13-alignas-twice` | `redefinition` of a class with `alignas(8) [[no_unique_address]]` that two files read ([#1767](https://github.com/rysana-os/ftlc/issues/1767)) | compiles |
+| `14-constinit-self.cpp` | a `constinit` object with its own address and an array of `char` is zero until its turn comes ([#2380](https://github.com/rysana-os/ftlc/issues/2380)) | set before the program starts |
+| `15-cast-function` | a C++ file calls a function that a C file converted to another type of pointer: nothing happens, and the result is 0 ([#2354](https://github.com/rysana-os/ftlc/issues/2354)) | calls it |

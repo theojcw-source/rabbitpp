@@ -1868,15 +1868,21 @@ static bool host_can_take(const Type* fty) {
 }
 bool Parser::build_fn_dispatchers() {
     bool changed = build_callable_manager();
-    auto bare = [&](Type* t) {
-        Override c_enums(c_enum_keys_, true);
-        String k = sig_key(t);
+    auto strip = [](String k) {
         for (const char* cv : {"~kv", "~k", "~v"})
             for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
         for (usize a = 0; (a = k.find("__anon_struct@", a)) != String::npos; ++a)
             if (usize b = k.find_first_not_of("0123456789", a + 14); b != String::npos && k[b] == '*') k.erase(a + 13, b - a - 13);
         return k;
     };
+    auto bare = [&](Type* t) {
+        Override c_enums(c_enum_keys_, true);
+        return strip(sig_key(t));
+    };
+    // C and C++ write some types apart: a cast in a file of one opens the calls made in the files of the other.
+    StringSet open_bare;
+    if (unit_langs_)
+        for (const String& k : fp_open_) open_bare.insert(strip(k));
     UnorderedMap<String, Vec<String>> by_bare;
     UnorderedMap<Type*, String> vt_keys;
     auto vt_key = [&](Type* vt) -> const String& {
@@ -1905,7 +1911,7 @@ bool Parser::build_fn_dispatchers() {
             info.sk = sig_key(&t);
         }
         const String& sk = info.sk;
-        bool open = info.noproto || (!info.wrapper && !info.fty->variadic && fp_open_.contains(sk));
+        bool open = info.noproto || (!info.wrapper && !info.fty->variadic && (fp_open_.contains(sk) || (!open_bare.empty() && open_bare.contains(strip(sk)))));
         bool data_in = !info.wrapper && data_sigs != fp_cast_from_.end() && data_sigs->second.contains(sk);
         if (open) {
             if (fp_cands_.size() != func_by_id_.size()) {

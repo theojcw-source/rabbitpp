@@ -1725,9 +1725,13 @@ void Parser::end_translation_unit() {
     poly_unit_start_ = poly_classes_.size();
     unit_member_defs_ = false;
     define_decl_only_instances();
+    bool group_end = unit_langs_ ? lang_at(pos_ - 1) != lang_at(pos_) || !lang_at(pos_ - 1) : !cxx();
+    if (group_end && cxx()) {  // the last C++ file: what it leaves cannot be read with the names of C
+        Override<bool> last(program_end_, true);
+        define_decl_only_instances();
+    }
     if (!contracts_.empty()) check_undefined_contracts();
     finish_noproto_calls(false);
-    bool group_end = unit_langs_ ? lang_at(pos_ - 1) != lang_at(pos_) || !lang_at(pos_ - 1) : !cxx();
     if (group_end) {
         for (auto& [sym, v] : header_statics_) erase_if(table_[sym], [&](const Entry& e) { return !e.depth && e.p == v; });
         header_statics_.clear();
@@ -1792,6 +1796,8 @@ void Parser::end_translation_unit() {
     tu_distinct_tags_.clear();
     tu_distinct_typedefs_.clear();
     tu_unit_defs_.clear();
+    tu_own_tags_.clear();
+    tu_own_tags_built_ = false;
     for (auto& e : tu_enums_) {
         auto [prev, fresh] = tu_prev_enums_.try_emplace(e.key, TuTag{e.t, e.pos});
         if (!fresh && prev->second.t == e.t && prev->second.pos == SIZE_MAX) prev->second.pos = e.pos;
