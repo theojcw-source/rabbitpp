@@ -103,6 +103,14 @@ void parallel_for(const Vec<u32>& order, u64 work, F&& fn) {
     parallel_for_erased(order, work, call, const_cast<void*>(static_cast<const void*>(&fn)));
 }
 
+void parallel_graph_erased(const Vec<u32>& order, const Vec<Vec<u32>>& before, const Vec<u64>& rank, u64 work,
+                           void (*fn)(void*, u32), void* ctx);
+template <class F>
+void parallel_graph(const Vec<u32>& order, const Vec<Vec<u32>>& before, const Vec<u64>& rank, u64 work, F&& fn) {
+    auto call = [](void* c, u32 i) { (*static_cast<std::remove_reference_t<F>*>(c))(i); };
+    parallel_graph_erased(order, before, rank, work, call, const_cast<void*>(static_cast<const void*>(&fn)));
+}
+
 template <class F>
 void parallel_runs(usize n, usize run, u64 work, F&& fn) {
     parallel_for(iota_order((n + run - 1) / run), work, [&](u32 r) {

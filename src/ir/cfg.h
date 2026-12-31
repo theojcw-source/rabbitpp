@@ -155,7 +155,7 @@ inline void number_blocks(Function& f) {
 [[nodiscard]] bool is_back_edge(const Block* h, const Block* p);
 void loop_entries(const Block* h, Vec<Block*>& latches, Vec<Block*>& outside);
 [[nodiscard]] inline bool may_not_return(const Inst* i) {
-    return i->op == Op::Call && (!i->callee || i->callee->writes_other || i->callee->written_params != 0);
+    return i->op == Op::Call && (!i->callee || i->callee->may_hang || i->callee->writes_other || i->callee->written_params != 0);
 }
 [[nodiscard]] inline bool writes_unknown_memory(const Inst* i) {
     switch (i->op) {

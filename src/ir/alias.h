@@ -59,7 +59,10 @@ class AliasInfo {
     }
     [[nodiscard]] bool disjoint(const Inst* a, const Inst* b) const {
         i32 ca = class_of(a), cb = class_of(b);
-        return ca != unknown_class && cb != unknown_class ? ca != cb : disjoint_roots(a, b);
+        if (ca != unknown_class && cb != unknown_class) return ca != cb;
+        auto passed = [&](const Inst* x) { return base_offset(x).base->op == Op::Arg || arg_based(x); };
+        if (target_has_neon && ((is_local_class(ca) && passed(b)) || (is_local_class(cb) && passed(a)))) return true;
+        return disjoint_roots(a, b);
     }
     [[nodiscard]] const Inst* buffer_owner(const Inst* a) const {
         for (int k = 0; k < 8; ++k) {

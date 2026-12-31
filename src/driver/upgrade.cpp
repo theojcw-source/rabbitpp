@@ -425,6 +425,9 @@ inline int stage(const String& built, const String& into, String& temp) {
 
 inline int build_compiler(const String& ftlc, const String& top, const String& version, const String& want,
                           String& built) {
+    if (target_name() != "x64-linux")
+        return fail("building the compiler from source by ftlc works on x64-linux only for now; for %s follow "
+                    "docs/build.md of the source (Other targets)", target_name());
     bool a64_linux = target_name() == "a64-linux", macos = target_name().ends_with("-macos");
     Vec<String> sc = a64_linux ? Vec<String>{"-fsigned-char"} : Vec<String>{};
     auto cmd = [&](const String& exe, Vec<String> args, bool flags = true, bool link_static = false) {

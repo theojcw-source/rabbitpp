@@ -121,7 +121,8 @@ void rotate_loop(Function& f, Block* h) {
     usize work = 0;
     for (Inst* i : h->insts) {
         if (i == t || (i->ops.empty() && is_pure(i->op))) continue;
-        if (i->op != Op::Phi && (!is_int_alu(i->op) || ++work > 4)) return;
+        bool copied = is_int_alu(i->op) || (arch_info.arch == Arch::A64 && !target_os_macos && i->op == Op::Load && latches.size() == 1);
+        if (i->op != Op::Phi && (!copied || ++work > 4)) return;
         moved.push_back(i);
     }
     compute_rpo(f);

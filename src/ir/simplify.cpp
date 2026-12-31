@@ -108,7 +108,7 @@ bool unsigned_magic32(u32 d, u64* m, int* p) {
 }
 
 bool is_boolean(const Inst* v, int depth) {
-    if (is_compare(v->op) || v->op == Op::Ovf) return true;
+    if (is_compare(v->op) || v->op == Op::Ovf || v->op == Op::Carry) return true;
     if (v->op == Op::Load && v->boolean && v->mem == Ty::I8 && v->ty == Ty::I32) return true;
     if (v->op == Op::Const) return v->imm == 0 || v->imm == 1;
     if (depth >= 4) return false;
@@ -838,6 +838,8 @@ static u64 known_zero_bits(const Inst* v, int depth = 0) {
     if (v->op == Op::Alloca) return v->align() - 1;
     if (v->ty != Ty::I32 && v->ty != Ty::I64) return 0;
     if (v->op == Op::Call || v->op == Op::CallHi) return result_word_padding(v);
+    if (v->op == Op::ZExt8 || (v->op == Op::Load && v->mem == Ty::I8 && !v->mem_signed)) return ~u64{0xff};
+    if (v->op == Op::ZExt16 || (v->op == Op::Load && v->mem == Ty::I16 && !v->mem_signed)) return ~u64{0xffff};
     if (depth > 4 || v->ops.size() != 2) return 0;
     int w = v->ty == Ty::I64 ? 64 : 32;
     u64 high = w == 64 ? 0 : ~u64{0} << 32;
@@ -1640,6 +1642,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                 changed = replaced(rep, i, i->ops[0]->op != Op::Const || i->ops[0]->imm ? i->ops[1] : i->ops[2]);
                 continue;
             }
+            if (const Inst *c = i->op == Op::Select ? i->ops[0] : nullptr, *m = c ? i->ops[2] : nullptr; target_has_neon && c && c->op == Op::FNe
+                && c->ops[0] == c->ops[1] && (m->op == Op::FMin || m->op == Op::FMax) && m->ops[0] == i->ops[1] && m->ops[1] == c->ops[0]) {
+                Inst *x = c->ops[0], *y = i->ops[1];
+                i->set_op(m->op == Op::FMin ? Op::FMinNum : Op::FMaxNum);
+                set_operands(i, {x, y});
+                changed = true;
+                continue;
+            }
             if ((i->op == Op::FMin || i->op == Op::FMax)
                 && (i->ops[0] == i->ops[1]
                     || (i->ops[0]->op == Op::FConst && i->ops[1]->op == Op::FConst && i->ops[0]->ty == i->ops[1]->ty
@@ -1805,6 +1815,11 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     || i->ops[0]->op == Op::Add || i->ops[0]->op == Op::Mul || i->ops[0]->op == Op::Alloca)
                 && drop_undemanded_operand(f, b, k, i, rep, nuses)) {
                 changed = true;
+                continue;
+            }
+            if (i->op == Op::And && i->ops[1]->is_const() && i->ops[0]->op == Op::Or && i->ops[0]->ty == i->ty
+                && u64(const_imm(i->ty, i64(known_zero_bits(i->ops[0]) | u64(i->ops[1]->imm)))) == ~u64{0}) {
+                changed = replaced(rep, i, i->ops[0]);
                 continue;
             }
             if (i->op == Op::And && i->ops[1]->is_const() && i->ops[1]->imm >= 0
@@ -2490,6 +2505,14 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     changed = replaced(rep, i, IRBuilder(f).at_index(b, k++).constant(i->ty, i64(d)));
                     continue;
                 }
+                if (c1 && c2 && !iv_increment(i->ops[0]) && !iv_increment(i->ops[1]) && single_use(i->ops[1])) {
+                    auto ib = IRBuilder(f).at(b, k);
+                    Inst* d = ib.make(Op::Sub, i->ty, {x, y});
+                    d->int_addr = i->int_addr;
+                    i->set_op(Op::Add);
+                    set_operands(i, {d, ib.constant(i->ty, i64(u64(c1) - u64(c2)))});
+                    changed = true;
+                }
             }
             if (i->op == Op::Add && i->ty == Ty::I32 && i->ops[1]->is_const(-32)
                 && i->ops[0]->op == Op::Trunc && i->ops[0]->ops[0]->op == Op::Clz
@@ -2735,11 +2758,21 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     int sh;
                     signed_magic(i32(c), 32, &M, &sh);
                     auto ib = IRBuilder(f).at(b, k);
+                    if (arch_info.arch == Arch::A64) {
+                        bool pos = known_zero_bits(x) >> 31 & 1;
+                        Inst* p = ib.make(Op::Mul, Ty::I64, {ib.make(pos ? Op::ZExt : Op::SExt, Ty::I64, {x}), ib.constant(Ty::I64, i64(u32(M)))});
+                        Inst* q = ib.make(Op::Trunc, Ty::I32, {ib.make(pos ? Op::Shr : Op::Sar, Ty::I64, {p, ib.constant(Ty::I64, 32 + sh)})});
+                        if (!pos) q = ib.make(Op::Add, Ty::I32, {q, ib.make(Op::Shr, Ty::I32, {x, ib.constant(Ty::I32, 31)})});
+                        quotients.push_back({x, c, q, b, i->ty, true});
+                        from_quotient(ib, i, x, c, q);
+                        changed = true;
+                        continue;
+                    }
                     Inst* wide = ib.make(Op::SExt, Ty::I64, {x});
                     Inst* prod = ib.make(Op::Mul, Ty::I64, {wide, ib.constant(Ty::I64, M)});
-                    Inst* hi = ib.make(Op::Trunc, Ty::I32, {ib.make(Op::Sar, Ty::I64, {prod, ib.constant(Ty::I64, 32)})});
+                    Inst* hi = ib.make(Op::Trunc, Ty::I32, {ib.make(Op::Sar, Ty::I64, {prod, ib.constant(Ty::I64, M < 0 ? 32 : 32 + sh)})});
                     if (M < 0) hi = ib.make(Op::Add, Ty::I32, {hi, x});
-                    if (sh) hi = ib.make(Op::Sar, Ty::I32, {hi, ib.constant(Ty::I32, sh)});
+                    if (M < 0 && sh) hi = ib.make(Op::Sar, Ty::I32, {hi, ib.constant(Ty::I32, sh)});
                     Inst* q = ib.make(Op::Add, Ty::I32, {hi, ib.make(Op::Shr, Ty::I32, {x, ib.constant(Ty::I32, 31)})});
                     quotients.push_back({x, c, q, b, i->ty, true});
                     from_quotient(ib, i, x, c, q);

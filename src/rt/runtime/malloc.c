@@ -1058,3 +1058,6 @@ void __ftl_bt_free(void* h) {
 __attribute__((noinline)) long __ftl_mismatch32(const char* x, const char* y, long n);
 __attribute__((noinline)) int __ftl_memeq32(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n) == n; }
 const unsigned* __ftl_find_u32(const unsigned* p, const unsigned* e, unsigned v);
+#if defined(__aarch64__)
+const unsigned long* __ftl_find_u64(const unsigned long* p, const unsigned long* e, unsigned long v);
+#endif

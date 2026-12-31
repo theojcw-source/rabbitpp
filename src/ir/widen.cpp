@@ -208,6 +208,7 @@ class Widener {
         }
     }
     bool doms_ = false;
+    bool depths_ = false;
     void need_doms() {
         if (!doms_) compute_rpo(f_), compute_dominators(f_), doms_ = true;
     }
@@ -286,7 +287,7 @@ class Widener {
     }
     Vec<u8> dies_[2];
     bool narrow_dies(Inst* u, const Inst* v, bool wider) {
-        if (u->op == Op::SExt || u->op == Op::Phi) return true;
+        if (u->op == Op::SExt || u->op == Op::Phi || u->op == Op::Ret) return true;
         if (sext_exact_compare(u->op)) {
             const Inst* x = u->ops[0] == v ? u->ops[1] : u->ops[0];
             return !wider || x->is_const() || x->op == Op::Arg || x->block == f_.blocks[0] || widenable(x);
@@ -390,11 +391,17 @@ class Widener {
                 ? 1 : 2;
         return m == 1;
     }
-    bool on_product_recurrence(const Inst* v, int depth) {
+    bool on_product_recurrence(const Inst* v, int depth, const Block* at = nullptr) {
         if (usize(v->id) >= n0_) return false;
-        if (v->op == Op::Phi) return v->ty == Ty::I32 && product_recurrence(v);
+        if (!at) at = v->block;
+        if (v->op == Op::Phi) {
+            if (v->ty != Ty::I32 || !product_recurrence(v)) return false;
+            if constexpr (!target_has_neon) return true;
+            if (!depths_) need_doms(), compute_loop_depth(f_), depths_ = true;
+            return v->block->loop_depth >= at->loop_depth;
+        }
         if (!(widenable(v) || scales(v)) || depth == 0) return false;
-        return on_product_recurrence(v->ops[0], depth - 1) || on_product_recurrence(v->ops[1], depth - 1);
+        return on_product_recurrence(v->ops[0], depth - 1, at) || on_product_recurrence(v->ops[1], depth - 1, at);
     }
 
     void place(Inst* anchor, Inst* n) {

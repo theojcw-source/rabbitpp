@@ -751,12 +751,24 @@ void compute_loop_depth_now(Function& f) {
 }
 
 namespace {
-[[maybe_unused]] bool unlikely_block(const Block* b) { return b->cold || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable); }
+bool calls_slow_path(const Block* b) {
+    return any_of(b->insts, [](const Inst* i) {
+        return i->op == Op::Call && i->callee && i->callee->is_runtime && i->callee->name.ends_with("_slow");
+    });
+}
+[[maybe_unused]] bool unlikely_block(const Block* b) {
+    return b->cold || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable)
+        || (arch_info.arch == Arch::A64 && !target_os_macos && calls_slow_path(b));
+}
 [[maybe_unused]] f32 branch_weight(const Block* s) {
     if (unlikely_block(s)) return 1.0f / 16;
     if (s->hint_cold) return 0.625f;
+    if (arch_info.arch == Arch::A64 && !target_os_macos && s->preds.size() == 1
+        && any_of(s->insts, [](const Inst* i) { return i->op == Op::Call; }))
+        return 0.5f;
     const Inst* t = s->terminator();
-    return t && t->op == Op::Ret && s->preds.size() == 1 ? 0.25f : 1.0f;
+    if (t && t->op == Op::Ret && s->preds.size() == 1) return 0.25f;
+    return s->preds.size() == 1 && any_of(s->insts, [](const Inst* i) { return i->op == Op::Call; }) ? 0.5f : 1.0f;
 }
 f32 opcode_weight(const Block* b, usize j) {
     const Inst* t = b->terminator();

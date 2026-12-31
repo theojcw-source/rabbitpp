@@ -382,7 +382,12 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
         bool uns = c.op == LaneOp::GtU || c.op == LaneOp::LeU;
         if ((c.op == LaneOp::Gt || c.op == LaneOp::Le || uns) && !(uns && c.imm < 8 * scalar)) {
             i32 a = c.a, b = c.b;
-            auto off_by = [&](i32 x, i32 y, i64 d) { return is_const(x) && is_const(y) && at(x).imm == at(y).imm + d; };
+            auto off_by = [&](i32 x, i32 y, i64 d) {
+                if (!is_const(x) || !is_const(y)) return false;
+                i64 lhs = at(x).imm, rhs = at(y).imm;
+                if (uns && (lhs < 0) != (rhs < 0)) return false;
+                return d == 1 ? rhs < INT64_MAX && lhs == rhs + 1 : rhs > INT64_MIN && lhs == rhs - 1;
+            };
             if (same(t, a) && (same(e, b) || off_by(e, b, 1))) return extreme(uns ? LaneOp::MaxU : LaneOp::MaxS, scalar, a, e);
             if (same(e, a) && (same(t, b) || off_by(t, b, 1))) return extreme(uns ? LaneOp::MinU : LaneOp::MinS, scalar, a, t);
             if (same(t, b) && off_by(e, a, -1)) return extreme(uns ? LaneOp::MinU : LaneOp::MinS, scalar, b, e);

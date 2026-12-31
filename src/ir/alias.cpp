@@ -409,6 +409,24 @@ struct WriteSummaries {
     void scan(usize begin, usize end);
     void solve();
 };
+bool has_endless_loop(const Function& f) {
+    i32 n = 0;
+    for (const Block* b : f.blocks) n = max(n, b->id + 1);
+    Vec<u8> leaves(usize(n), 0);
+    Vec<const Block*> work;
+    auto reach = [&](const Block* b) {
+        if (!leaves[b->id]) leaves[b->id] = 1, work.push_back(b);
+    };
+    for (const Block* b : f.blocks)
+        if (b->succs.empty()) reach(b);
+    while (!work.empty()) {
+        const Block* b = work.back();
+        work.pop_back();
+        for (const Block* p : b->preds) reach(p);
+    }
+    return any_of(f.blocks, [&](const Block* b) { return !leaves[b->id]; });
+}
+
 void WriteSummaries::scan(usize begin, usize end) {
     Vec<Site>& sites = sites_of[begin / chunk];
     Vec<Arg>& args = args_of[begin / chunk];
@@ -470,6 +488,7 @@ void WriteSummaries::scan(usize begin, usize end) {
             if (other && !hoist_candidates) break;
         }
         f->writes_other = other;
+        f->may_hang = f->loops && has_endless_loop(*f);
         if (!other) f->written_params = w;
         own[fi].sites = u32(sites.size()) - own[fi].first_site;
         if (hoist_candidates) {
@@ -491,6 +510,7 @@ void WriteSummaries::solve() {
             Function* f = m.funcs[fi];
             u64 w = f->written_params;
             bool other = false;
+            bool hangs = f->may_hang;
             const Vec<Arg>& args = args_of[fi / chunk];
             for (u32 si = own[fi].first_site, se = si + own[fi].sites; si < se && !other; ++si) {
                 const Site& st = sites_of[fi / chunk][si];
@@ -498,6 +518,7 @@ void WriteSummaries::solve() {
                     other = true;
                     break;
                 }
+                hangs |= st.g->may_hang;
                 if (!st.g->written_params) continue;
                 for (u32 a = st.first; a < st.first + st.count; ++a) {
                     if (!(st.g->written_params >> args[a].k & 1)) continue;
@@ -508,6 +529,7 @@ void WriteSummaries::solve() {
                     w |= u64{1} << args[a].p;
                 }
             }
+            if (hangs != f->may_hang) f->may_hang = hangs, changed = true;
             if (other) {
                 f->writes_other = true, changed = true;
             } else if (w != f->written_params) {

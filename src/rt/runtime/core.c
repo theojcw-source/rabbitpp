@@ -135,6 +135,11 @@ struct __ftl_f128 { _Alignas(16) unsigned long lo; unsigned long hi; };
 struct __ftl_f16 { unsigned short v; };
 struct __ftl_bf16 { unsigned short v; };
 struct __ftl_FILE { int fd; };
+#if defined(__aarch64__)
+#define __FTL_WIDE_MEM 1
+#else
+#define __FTL_WIDE_MEM (__builtin_ftl_isa() & 256)
+#endif
 typedef struct __ftl_FILE FILE;
 typedef __WCHAR_TYPE__ wchar_t;
 typedef unsigned int wint_t;

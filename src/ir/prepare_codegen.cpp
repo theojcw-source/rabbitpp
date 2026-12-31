@@ -250,13 +250,13 @@ void xors_of_ands_as_andn(Function& f) {
         if (m) f.blocks[0]->insert_at(0, m);
 }
 
+static void erase_before(Inst* d, Block* b, usize& k) {
+    usize at = d->block->index_near(d, d->block == b ? k : 0);
+    if (d->block == b && at < k) --k;
+    d->block->erase_at(at);
+}
 void widen_scaled_int_indexes(Function& f) {
     Vec<u32> uses;
-    auto erase = [](Inst* d, Block* b, usize& k) {
-        usize at = d->block->index_near(d, d->block == b ? k : 0);
-        if (d->block == b && at < k) --k;
-        d->block->erase_at(at);
-    };
     for (Block* b : f.blocks)
         for (usize k = 0; k < b->insts.size(); ++k) {
             Inst* i = b->insts[k];
@@ -271,7 +271,7 @@ void widen_scaled_int_indexes(Function& f) {
                 ++k;
                 i->set_op(Op::Shl);
                 set_operands(i, {w, IRBuilder(f).at(b, k).entry_const(Ty::I64, s->ops[1]->imm & 31)});
-                if (shift_dead) erase(s, b, k);
+                if (shift_dead) erase_before(s, b, k);
                 continue;
             }
             if ((i->op != Op::Shl && i->op != Op::Mul) || !i->ops[1]->is_const()) continue;
@@ -285,7 +285,36 @@ void widen_scaled_int_indexes(Function& f) {
             if (usize(e->id) >= uses.size() || uses[e->id] != 1) continue;
             i->set_op(Op::Shl);
             set_operands(i, {e->ops[0], IRBuilder(f).at(b, k).entry_const(Ty::I64, t + e->ops[1]->imm)});
-            erase(e, b, k);
+            erase_before(e, b, k);
+        }
+}
+
+void scale_fields_in_place(Function& f) {
+    Vec<u32> uses;
+    for (Block* b : f.blocks)
+        for (usize k = 0; k < b->insts.size(); ++k) {
+            Inst* i = b->insts[k];
+            if (i->op != Op::Shl || !i->ops[1]->is_const() || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
+            Inst* z = i->ops[0]->op == Op::ZExt ? i->ops[0] : nullptr;
+            Inst* a = z ? z->ops[0] : i->ops[0];
+            if (a->op != Op::And || !a->ops[1]->is_const() || (a->ty != Ty::I32 && a->ty != Ty::I64)) continue;
+            Inst* s = a->ops[0];
+            if (s->op != Op::Shr || !s->ops[1]->is_const()) continue;
+            i64 c = i->ops[1]->imm, r = s->ops[1]->imm, m = a->ops[1]->imm;
+            if (c <= 0 || r < c || r > (s->ty == Ty::I64 ? 63 : 31) || (r > c && c <= 3) || c > 30 || m <= 0
+                || m > INT32_MAX >> c)
+                continue;
+            if (uses.empty()) count_operand_uses(f, uses);
+            auto single = [&](const Inst* v) { return usize(v->id) < uses.size() && uses[v->id] == 1; };
+            if (!single(a) || !single(s) || (z && !single(z))) continue;
+            IRBuilder ib = IRBuilder(f).at(b, k);
+            set_operand(a, 1, ib.entry_const(a->ty, m << c));
+            if (r > c) set_operand(s, 1, ib.entry_const(s->ty, r - c)), s->nsw = false;
+            else set_operand(a, 0, s->ops[0]), erase_before(s, b, k);
+            i->set_op(z ? Op::ZExt : Op::And);
+            if (z) set_operands(i, {a});
+            else set_operands(i, {a->ops[0], a->ops[1]});
+            erase_before(z ? z : a, b, k);
         }
 }
 

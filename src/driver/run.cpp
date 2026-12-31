@@ -281,6 +281,8 @@ inline int main(int argc, char** argv, int first, bool diff) {
         if (lock >= 0) {
             String tmp = exe + ".build";
             auto unchanged = [&] {
+                if (const char* verify = std::getenv("FTLC_CACHE_VERIFY"); verify && std::strcmp(verify, "full") == 0)
+                    return false;
                 if (!opts.empty() || !units.empty() || !is_source(script) || script[0] == '-'
                     || access(exe.c_str(), Ftl::target_os_windows ? F_OK : X_OK) != 0)
                     return false;

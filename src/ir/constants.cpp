@@ -526,7 +526,7 @@ void fold_unwritten_globals(Module& m) {
 
 [[gnu::noinline]] bool reciprocal_invariant_divisions(Function& f) {
     auto candidate = [](const Inst* i) {
-        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const();
+        return is_div(i->op) && i->ty == Ty::I32 && !i->ops[1]->is_const() && !(target_has_neon && (i->op == Op::SDiv || i->op == Op::SRem));
     };
     if (!f.may_div) return false;
     if (none_of(f.blocks, [&](const Block* b) { return !b->cold && any_of(b->insts, candidate); })) return false;

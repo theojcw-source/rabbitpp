@@ -17,7 +17,7 @@
 
 namespace Ftl::BuildCache {
 
-constexpr StringView manifest_magic = "FTLC-M1\n", result_magic = "FTLC-R1\n";
+constexpr StringView manifest_magic = "FTLC-M2\n", result_magic = "FTLC-R2\n";
 constexpr usize max_candidates = 8;
 
 struct Config {
@@ -79,8 +79,11 @@ inline void put_field(String& out, StringView v) {
     put_u64(out, v.size());
     out.append(v);
 }
-inline void seal(String& out) {
-    Hash128 h = hash128(out);
+inline Hash128 checksum(StringView data, Hash128 key) {
+    return Hasher().add_u64(key.lo).add_u64(key.hi).add(data).finish();
+}
+inline void seal(String& out, Hash128 key = {}) {
+    Hash128 h = checksum(out, key);
     put_u64(out, h.lo);
     put_u64(out, h.hi);
 }
@@ -104,10 +107,10 @@ struct Reader {
     }
 };
 
-inline bool unseal(StringView data, StringView magic, StringView& body) {
+inline bool unseal(StringView data, StringView magic, StringView& body, Hash128 key = {}) {
     if (data.size() < magic.size() + 16 || !data.starts_with(magic)) return false;
     StringView all = data.substr(0, data.size() - 16);
-    Hash128 h = hash128(all), want;
+    Hash128 h = checksum(all, key), want;
     std::memcpy(&want.lo, data.data() + all.size(), 8);
     std::memcpy(&want.hi, data.data() + all.size() + 8, 8);
     if (!(h == want)) return false;
@@ -144,6 +147,7 @@ inline String build_id(const Config& c) {
 struct Output {
     char kind;
     String path, bytes, plugin;
+    bool operator==(const Output&) const = default;
 };
 
 struct Result {
@@ -151,9 +155,10 @@ struct Result {
     String plugin_dir;
     bool emitters = false;
     Vec<Output> outputs;
+    bool operator==(const Result&) const = default;
 };
 
-inline String encode(const Result& r) {
+inline String encode(const Result& r, Hash128 key) {
     String out(result_magic);
     put_field(out, r.err);
     put_field(out, r.plugin_dir);
@@ -165,13 +170,13 @@ inline String encode(const Result& r) {
         put_field(out, o.bytes);
         put_field(out, o.plugin);
     }
-    seal(out);
+    seal(out, key);
     return out;
 }
 
-inline bool decode(StringView data, Result& r) {
+inline bool decode(String& data, Result& r, Hash128 key) {
     StringView body;
-    if (!unseal(data, result_magic, body)) return false;
+    if (!unseal(data, result_magic, body, key)) return false;
     Reader rd{body};
     r.err = rd.field();
     r.plugin_dir = rd.field();
@@ -182,8 +187,14 @@ inline bool decode(StringView data, Result& r) {
         StringView kind = rd.field();
         o.kind = kind.size() == 1 ? kind[0] : '?';
         o.path = rd.field();
-        o.bytes = rd.field();
+        StringView bytes = rd.field();
         o.plugin = rd.field();
+        if (n == 1 && rd.ok && rd.in.empty()) {
+            usize at = usize(bytes.data() - data.data());
+            data.resize(at + bytes.size());
+            data.erase(0, at);
+            o.bytes = std::move(data);
+        } else o.bytes = bytes;
         r.outputs.push_back(std::move(o));
     }
     return rd.ok && rd.in.empty();
@@ -205,9 +216,9 @@ inline Hash128 result_key(const Hash128& m, const Vec<Track::Entry>& deps) {
     return h.finish();
 }
 
-inline bool decode(StringView data, Vec<Candidate>& out) {
+inline bool decode(StringView data, Vec<Candidate>& out, Hash128 key) {
     StringView body;
-    if (!unseal(data, manifest_magic, body)) return false;
+    if (!unseal(data, manifest_magic, body, key)) return false;
     Reader rd{body};
     u64 n = rd.u();
     for (u64 k = 0; rd.ok && k < n; ++k) {
@@ -226,7 +237,7 @@ inline bool decode(StringView data, Vec<Candidate>& out) {
     return rd.ok && rd.in.empty();
 }
 
-inline String encode(const Vec<Candidate>& cs) {
+inline String encode(const Vec<Candidate>& cs, Hash128 key) {
     String out(manifest_magic);
     put_u64(out, cs.size());
     for (const Candidate& c : cs) {
@@ -240,7 +251,7 @@ inline String encode(const Vec<Candidate>& cs) {
         put_u64(out, c.result.lo);
         put_u64(out, c.result.hi);
     }
-    seal(out);
+    seal(out, key);
     return out;
 }
 
@@ -251,6 +262,11 @@ inline String observe(const Track::Entry& e) {
             return read_regular_file(e.path, bytes) ? hash128(bytes).hex() : String("-");
         }
         case Track::Probe: return Track::probe_value(e.path.c_str());
+        case Track::File: {
+            String value;
+            Track::file_identity(e.path.c_str(), &value);
+            return value;
+        }
         case Track::Dir: return Track::dir_value(e.path.c_str());
         case Track::Canon: {
             String s = real_path(e.path.c_str());
@@ -264,7 +280,7 @@ inline bool lookup(const Config& c, const Hash128& m, Result& out) {
     String path = entry_path(c, 'm', m), data;
     if (!read_regular_file(path, data)) return false;
     Vec<Candidate> cs;
-    if (!decode(data, cs)) {
+    if (!decode(data, cs, m)) {
         unlink(path.c_str());
         return false;
     }
@@ -291,7 +307,7 @@ inline bool lookup(const Config& c, const Hash128& m, Result& out) {
         String rpath = entry_path(c, 'r', cand.result), rdata;
         if (!read_regular_file(rpath, rdata)) continue;
         Result r;
-        if (!decode(rdata, r)) {
+        if (!decode(rdata, r, cand.result)) {
             unlink(rpath.c_str());
             continue;
         }
@@ -303,28 +319,28 @@ inline bool lookup(const Config& c, const Hash128& m, Result& out) {
     return false;
 }
 
-constexpr StringView pack_magic = "FTLC-P1\n";
+constexpr StringView pack_magic = "FTLC-P2\n";
 
 template <class Code>
-String encode_pack(const Vec<Code>& funcs) {
+String encode_pack(const Vec<Code>& funcs, Hash128 key) {
     String out(pack_magic);
     u64 n = 0;
     for (const Code& c : funcs) n += !c.code.empty() || !c.reused.empty();
     put_u64(out, n);
     for (const Code& c : funcs)
         if (!c.code.empty() || !c.reused.empty()) put_field(out, c.key), put_field(out, c.code.empty() ? c.reused : c.code);
-    seal(out);
+    seal(out, key);
     return out;
 }
 
-inline bool decode_pack(StringView data, UnorderedMap<String, StringView>& out) {
+inline bool decode_pack(StringView data, UnorderedMap<String, StringView>& out, Hash128 key) {
     StringView body;
-    if (!unseal(data, pack_magic, body)) return false;
+    if (!unseal(data, pack_magic, body, key)) return false;
     Reader rd{body};
     u64 n = rd.u();
     for (u64 k = 0; rd.ok && k < n; ++k) {
-        StringView key = rd.field(), code = rd.field();
-        if (rd.ok) out.emplace(String(key), code);
+        StringView name = rd.field(), code = rd.field();
+        if (rd.ok) out.emplace(String(name), code);
     }
     return rd.ok && rd.in.empty();
 }
@@ -333,7 +349,7 @@ inline u64 pack_cap(const Config& c) { return c.max_bytes / 8; }
 
 template <class F>
 void for_each_entry(const Config& c, F fn) {
-    for (char kind : {'m', 'r', 'p'}) {
+    for (char kind : {'m', 'r', 'p', 'i'}) {
         String top = c.dir + "/" + kind;
         DIR* d = opendir(top.c_str());
         if (!d) continue;
@@ -367,10 +383,10 @@ inline void evict(const Config& c) {
     for_each_entry(c, [&](char kind, StringView name, const String& p, const struct stat& st) {
         if (!S_ISREG(st.st_mode)) return;
         if (name[0] == '.' && st.st_mtim.tv_sec + 3600 > std::time(nullptr)) return;
-        files[kind == 'p'].push_back(
-            {p, st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, u64(st.st_size)});
+        bool pack = kind == 'p' || kind == 'i';
+        files[pack].push_back({p, st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec, u64(st.st_size)});
         total += u64(st.st_size);
-        if (kind == 'p') packs += u64(st.st_size);
+        if (pack) packs += u64(st.st_size);
     });
     if (total <= c.max_bytes && packs <= pack_cap(c)) return;
     auto by_age = [](const File& a, const File& b) { return a.mtime != b.mtime ? a.mtime < b.mtime : a.path < b.path; };
@@ -389,7 +405,43 @@ inline void evict(const Config& c) {
     }
 }
 
-inline void store(const Config& c, const Hash128& m, Vec<Track::Entry> deps, const Result& r) {
+constexpr StringView link_magic = "FTLC-I1\n";
+
+inline void store_link(const Config& c, const Hash128& from, const Hash128& to) {
+    String out(link_magic);
+    put_u64(out, to.lo), put_u64(out, to.hi);
+    seal(out, from);
+    put_atomic(entry_path(c, 'i', from), out);
+}
+
+inline bool load_link(const Config& c, const Hash128& from, Hash128& to) {
+    String path = entry_path(c, 'i', from), data;
+    StringView body;
+    if (!read_regular_file(path, data) || !unseal(data, link_magic, body, from)) return false;
+    Reader rd{body};
+    to.lo = rd.u(), to.hi = rd.u();
+    if (rd.ok && rd.in.empty()) touch(path);
+    return rd.ok && rd.in.empty();
+}
+
+inline void discard_program(const Config& c, const Hash128& program) {
+    if (Hash128 of; load_link(c, program, of)) unlink(entry_path(c, 'r', of).c_str());
+    unlink(entry_path(c, 'i', program).c_str());
+}
+
+inline bool lookup_program(const Config& c, const Hash128& program, String& exe) {
+    Hash128 key;
+    if (!load_link(c, program, key)) return false;
+    Result r;
+    String rpath = entry_path(c, 'r', key), bytes;
+    if (!read_regular_file(rpath, bytes) || !decode(bytes, r, key)) return false;
+    for (Output& o : r.outputs)
+        if (o.kind == 'x') return touch(rpath), exe = std::move(o.bytes), true;
+    return false;
+}
+
+inline void store(const Config& c, const Hash128& m, Vec<Track::Entry> deps, const Result& r,
+                  const Hash128* program = nullptr) {
     mark(c);
     sort(deps, [](const Track::Entry& x, const Track::Entry& y) {
         return x.path != y.path ? x.path < y.path : x.kind < y.kind;
@@ -399,21 +451,30 @@ inline void store(const Config& c, const Hash128& m, Vec<Track::Entry> deps, con
     struct stat st;
     u64 size = 0;
     if (stat(rpath.c_str(), &st) != 0) {
-        String bytes = encode(r);
+        String bytes = encode(r, rk);
         size = bytes.size();
         if (!put_atomic(rpath, bytes)) return;
     }
     String mpath = entry_path(c, 'm', m), data;
     Vec<Candidate> cs, old;
     cs.push_back({std::move(deps), rk});
-    if (read_regular_file(mpath, data) && decode(data, old))
+    if (read_regular_file(mpath, data) && decode(data, old, m))
         for (Candidate& o : old) {
             if (o.result == rk) continue;
             if (cs.size() < max_candidates) cs.push_back(std::move(o));
             else unlink(entry_path(c, 'r', o.result).c_str());
         }
-    put_atomic(mpath, encode(cs));
+    put_atomic(mpath, encode(cs, m));
+    if (program) store_link(c, *program, rk);
     if ((rk.lo & 31) == 0 || size > c.max_bytes / 256 || c.max_bytes < (u64{1} << 20)) evict(c);
+}
+
+inline void discard_results(const Config& c, Hash128 key) {
+    String manifest = entry_path(c, 'm', key), data;
+    Vec<Candidate> entries;
+    if (read_regular_file(manifest, data) && decode(data, entries, key))
+        for (const Candidate& e : entries) unlink(entry_path(c, 'r', e.result).c_str());
+    unlink(manifest.c_str());
 }
 
 constexpr u64 stats_fold_bytes = 64 << 10;
@@ -492,7 +553,7 @@ inline int stats_or_clear_command(const Config& c, StringView what, StringView u
                          c.dir.c_str());
             return 1;
         }
-        for (const char* sub : {"m", "r", "p", "id", "run"})
+        for (const char* sub : {"m", "r", "p", "i", "id", "run"})
             remove_tree(c.dir + "/" + sub), rmdir((c.dir + "/" + sub).c_str());
         unlink((c.dir + "/stats").c_str());
         unlink((c.dir + "/stats-total").c_str());
@@ -502,7 +563,7 @@ inline int stats_or_clear_command(const Config& c, StringView what, StringView u
     u64 n[3] = {}, bytes = 0, pack_bytes = 0;
     for_each_entry(c, [&](char kind, StringView name, const String&, const struct stat& st) {
         if (name[0] == '.') return;
-        ++n[kind == 'm' ? 0 : kind == 'r' ? 1 : 2];
+        if (kind != 'i') ++n[kind == 'm' ? 0 : kind == 'r' ? 1 : 2];
         bytes += u64(st.st_size);
         if (kind == 'p') pack_bytes += u64(st.st_size);
     });

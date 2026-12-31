@@ -83,16 +83,37 @@ static i32 find_root(Vec<i32>& up, i32 v) {
     while (up[v] != v) v = up[v] = up[up[v]];
     return v;
 }
-static i32 take_slot(Vec<i32>& slot_end, i32 from, i32 to) {
-    auto it = find_if(slot_end, [&](i32 e) { return e <= from; });
-    auto slot = i32(it - slot_end.begin());
-    if (it == slot_end.end()) slot_end.push_back(0);
-    slot_end[slot] = to;
+static RegMask clobbers_in(const RegAllocConfig& cfg, i32 v, const LiveRanges& ranges) {
+    RegMask m = 0;
+    const auto& c = *cfg.clobbers;
+    const auto& kept = *cfg.kept_args;
+    auto it = c.begin();
+    for (const LiveRange& r : ranges)
+        for (it = std::lower_bound(it, c.end(), r.from); it != c.end() && *it < r.to; ++it) {
+            u32 k = u32(it - c.begin());
+            RegMask lost = (*cfg.clobbers_of)[k];
+            if (lost & ~m)
+                for (auto a = std::ranges::lower_bound(kept, k, {}, &KeptArg::call); a != kept.end() && a->call == k; ++a)
+                    if (a->v == v) lost &= ~a->reg;
+            m |= lost;
+        }
+    return m;
+}
+struct SlotPool {
+    template <class T> using Lowest = std::priority_queue<T, Vec<T>, std::greater<T>>;
+    Lowest<Pair<i32, i32>> busy;
+    Lowest<i32> free;
+    i32 n = 0;
+    i32 take(i32 from, i32 to) {
+        for (; !busy.empty() && busy.top().first <= from; busy.pop()) free.push(busy.top().second);
+        if (free.empty()) free.push(n++);
+        i32 slot = free.top();
+        free.pop(), busy.push({to, slot});
     return slot;
 }
+};
 
 class LinearScan {
-    static constexpr f32 preserved_cost = 4;
    public:
     LinearScan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
         : ivs_(ivs), cfg_(cfg), loc_(loc), base_n_(ivs.size()) {
@@ -102,32 +123,40 @@ class LinearScan {
         order_mask_ = cfg.order_mask;
         if (cfg.spill_at) cfg.spill_at->assign(ivs.size(), -1);
         reg_.assign(ivs.size(), -1);
-        clobber_known_.assign(ivs.size(), 0);
+        clobber_known_.assign(ivs.size(), 0), clobber_masks_.assign(ivs.size(), 0);
         fixed_known_.assign(ivs.size(), 0);
+        if (cfg.fixed_points)
+            for (const FixedPoint& e : *cfg.fixed_points) fixed_all_ |= e.regs;
     }
 
     i32 run() {
         Vec<i32> order;
         weight_per_len_.assign(ivs_.size(), 0);
         has_child_.assign(ivs_.size(), 0);
-        for (usize v = 0; v < ivs_.size(); ++v) {
-            if (ivs_[v].parent >= 0) has_child_[ivs_[v].parent] |= 1;
-            if (!ivs_[v].allowed || ivs_[v].empty()) continue;
+        Vec<i32> parent_len;
+        auto length = [&](i32 v) {
             i32 len = 0;
-            for (const LiveRange& r : ivs_[ivs_[v].dormant ? ivs_[v].parent : i32(v)].ranges)
-                len += r.to - r.from;
-            if (ivs_[v].parent >= 0 && !ivs_[v].dormant && !ivs_[v].carries_uses) {
-                i32 pl = 0;
-                for (const LiveRange& r : ivs_[ivs_[v].parent].ranges) pl += r.to - r.from;
-                len += pl / 50;
+            for (const LiveRange& r : ivs_[v].ranges) len += r.to - r.from;
+            return len;
+        };
+        for (usize v = 0; v < ivs_.size(); ++v) {
+            const LiveInterval& iv = ivs_[v];
+            if (iv.parent >= 0) has_child_[iv.parent] |= 1;
+            if (!iv.allowed || iv.empty()) continue;
+            i32 len = iv.dormant ? 0 : length(i32(v));
+            if (iv.parent >= 0 && (iv.dormant || !iv.carries_uses)) {
+                if (parent_len.empty()) parent_len.assign(ivs_.size(), -1);
+                i32& pl = parent_len[iv.parent];
+                if (pl < 0) pl = length(iv.parent);
+                len += iv.dormant ? pl : pl / 50;
             }
-            weight_per_len_[v] = weight_per_length(ivs_[v].weight, len);
-            if (!ivs_[v].dormant) {
+            weight_per_len_[v] = weight_per_length(iv.weight, len);
+            if (!iv.dormant) {
                 order.push_back(i32(v));
                 continue;
             }
             if (first_dormant_.empty()) first_dormant_.assign(ivs_.size(), -1), next_dormant_.assign(ivs_.size(), -1);
-            usize p = usize(ivs_[v].parent);
+            usize p = usize(iv.parent);
             next_dormant_[v] = first_dormant_[p];
             first_dormant_[p] = i32(v);
         }
@@ -148,7 +177,7 @@ class LinearScan {
             for (i32 v : order) {
                 const LiveRanges& rs = ivs_[v].ranges;
                 if (rs.size() != 1) {
-                    if (covers_clobber(v)) prefer_saved_[group_root(ivs_, v)] = 1;
+                    if (covers_clobber(v)) prefer_saved_[group_root(ivs_, v)] |= clobbers(v);
                     continue;
                 }
                 i32 from = rs[0].from, to = rs[0].to;
@@ -158,11 +187,11 @@ class LinearScan {
                     c = ci < cl->size() && (*cl)[ci] < to;
                 }
                 clobber_known_[v] = u8(1 | (c ? 2 : 0));
-                if (c) prefer_saved_[group_root(ivs_, v)] = 1;
+                if (c) prefer_saved_[group_root(ivs_, v)] |= clobbers(v);
                 RegMask m = 0;
                 if (sc) {
                     while (si < sc->size() && (*sc)[si].pos < from) ++si;
-                    for (usize k = si; k < sc->size() && (*sc)[k].pos <= to; ++k) m |= (*sc)[k].regs_for(v);
+                    for (usize k = si; k < sc->size() && (*sc)[k].pos <= to && m != fixed_all_; ++k) m |= (*sc)[k].regs_for(v);
                 }
                 fixed_known_[v] = m + 1;
             }
@@ -174,6 +203,9 @@ class LinearScan {
             Vec<i32> loc1 = loc_, reg1 = reg_, spilled1 = spilled_, web1, from_def1 = from_def_;
             Sparse<WebRanges> web_ranges1;
             Vec<LiveInterval> kids1(ivs_.begin() + base_n_, ivs_.end());
+            Vec<i32> saved1;
+            for (i32 v : order)
+                if (ivs_[v].saved) saved1.push_back(v);
             swap(web1, web_), swap(web_ranges1, web_ranges_);
             saving_ = true;
             reset();
@@ -184,6 +216,7 @@ class LinearScan {
                 loc_ = std::move(loc1), reg_ = std::move(reg1), spilled_ = std::move(spilled1);
                 web_ = std::move(web1), web_ranges_ = std::move(web_ranges1), from_def_ = std::move(from_def1);
                 for (i32 v : order) ivs_[v].saved = false;
+                for (i32 v : saved1) ivs_[v].saved = true;
             }
         }
         recolor_copies();
@@ -197,7 +230,7 @@ class LinearScan {
     void spares(F&& f) {
         f(cursor_, reg_, spilled_, active_, inactive_, prefer_saved_, weight_per_len_, moved_, first_dormant_,
           next_dormant_, woken_, force_, want_save_, web_, web_ranges_, children_, clobber_known_,
-          fixed_known_, has_child_, next_change_);
+          clobber_masks_, fixed_known_, has_child_, next_change_);
     }
 
    private:
@@ -295,7 +328,7 @@ class LinearScan {
             reg_cost[r] += can ? iv.save_cost : preserved_cost;
             crossing |= RegMask{1} << r;
         }
-        want_save_.assign(ivs_.size(), 0);
+
         f32 gain = 0;
         for (i32 v : spilled_) {
             const LiveInterval& iv = ivs_[v];
@@ -308,6 +341,7 @@ class LinearScan {
         for (i32 r = 0; r < 64; ++r)
             if ((crossing >> r & 1) && reg_cost[r] < preserved_cost) gain += preserved_cost - reg_cost[r];
         if (gain < 1) return false;
+        want_save_.assign(ivs_.size(), 0);
         for (i32 v : order) {
             i32 r = reg_[v];
             if (r >= 0 && (crossing >> r & 1) && reg_cost[r] < preserved_cost) want_save_[v] = 1;
@@ -329,7 +363,7 @@ class LinearScan {
             keep = std::move(*kept);
         else split_ranges(p.ranges, c.ranges, keep, in);
         p.ranges = std::move(keep);
-        clobber_known_[c.parent] = 0, fixed_known_[c.parent] = 0, cursor_[c.parent] = 0, next_change_[c.parent] = no_edge;
+        clobber_known_[c.parent] = 0, clobber_masks_[c.parent] = 0, fixed_known_[c.parent] = 0, cursor_[c.parent] = 0, next_change_[c.parent] = no_edge;
         inactive_from_ = no_edge;
         i32 parent = c.parent;
         ivs_.push_back(std::move(c));
@@ -338,7 +372,7 @@ class LinearScan {
     }
     void resize_state(usize n) {
         cursor_.resize(n, 0), next_change_.resize(n, no_edge), reg_.resize(n, -1), loc_.resize(n, no_loc);
-        clobber_known_.resize(n, 0), fixed_known_.resize(n, 0), has_child_.resize(n, 0), prefer_saved_.resize(n, 0);
+        clobber_known_.resize(n, 0), clobber_masks_.resize(n, 0), fixed_known_.resize(n, 0), has_child_.resize(n, 0), prefer_saved_.resize(n, 0);
         weight_per_len_.resize(n, 0);
         if (cfg_.spill_at) cfg_.spill_at->resize(n, -1);
         if (!first_dormant_.empty()) first_dormant_.resize(n, -1), next_dormant_.resize(n, -1);
@@ -349,7 +383,7 @@ class LinearScan {
         if (ivs_.size() == base_n_) return;
         for (usize c = base_n_; c < ivs_.size(); ++c) {
             i32 p = ivs_[c].parent;
-            clobber_known_[p] = 0, fixed_known_[p] = 0, next_change_[p] = no_edge;
+            clobber_known_[p] = 0, clobber_masks_[p] = 0, fixed_known_[p] = 0, next_change_[p] = no_edge;
             inactive_from_ = no_edge;
             has_child_[p] &= 1;
         }
@@ -377,27 +411,27 @@ class LinearScan {
     static constexpr f32 split_fac = 0.5f;
     static constexpr f32 min_split_gain = 1.0f;
     bool saving_ = false;
-    bool cur_clobbered_ = false;
+    RegMask cur_clobbers_ = 0;
     RegMask cur_fixed_blocked_ = 0;
     i32 split_says_evict_ = -1;
     Vec<u8> no_split_;
     Vec<i32> call_blocks_;
+    Vec<RegMask> call_masks_;
     Vec<i32> conflict_[64];
     static constexpr usize max_split_blocks = 20;
     static constexpr usize max_victim_blocks = 80;
     i32 try_split(i32 cur, RegMask held) {
-        if (split_fac * uses_of(cur)[-1].second < min_split_gain) return -1;
-        if (!no_split_.empty() && no_split_[cur]) return -1;
-        const SplitInfo& si = split_info();
         const LiveInterval& iv = ivs_[cur];
         RegMask cand = iv.allowed & ~held & order_mask_;
-        if (!cand) return -1;
+        if (!cand || (!no_split_.empty() && no_split_[cur])) return -1;
+        if (split_fac * uses_of(cur)[-1].second < min_split_gain) return -1;
+        const SplitInfo& si = split_info();
         if (meets_inactive(cur))
             for (i32 v : inactive_)
                 if (i32 r = reg_[v]; cand >> r & 1) overlap_blocks(v, iv.ranges, conflict_[r], 4 * max_split_blocks);
         if (cfg_.clobbers && (cand & cfg_.clobber_mask) && covers_clobber(cur)) {
-            RegMask clobbered = cand & cfg_.clobber_mask;
-            cand &= ~cfg_.clobber_mask;
+            RegMask clobbered = cand & clobbers(cur);
+            cand &= ~clobbered;
             usize calls = 0;
             const auto& c = *cfg_.clobbers;
             for (const LiveRange& x : iv.ranges)
@@ -407,12 +441,17 @@ class LinearScan {
                 cand |= clobbered;
                 Vec<i32>& cb = call_blocks_;
                 cb.clear();
+                Vec<RegMask>& cm = call_masks_;
+                cm.clear();
                 for (const LiveRange& x : iv.ranges)
                     for (auto it = std::lower_bound(c.begin(), c.end(), x.from); it != c.end() && *it < x.to; ++it)
-                        cb.push_back(si.block_at(*it));
+                        cb.push_back(si.block_at(*it)), cm.push_back(clobbers_at(usize(it - c.begin())));
                 for (RegMask m = clobbered; m; m &= m - 1) {
-                    Vec<i32>& bl = conflict_[__builtin_ctzll(m)];
-                    for (i32 k : cb) {
+                    i32 r = __builtin_ctzll(m);
+                    Vec<i32>& bl = conflict_[r];
+                    for (usize q = 0; q < cb.size(); ++q) {
+                        i32 k = cb[q];
+                        if (!(cm[q] >> r & 1)) continue;
                         if (bl.size() > 4 * max_split_blocks) break;
                         if (bl.empty() || bl.back() != k) bl.push_back(k);
                     }
@@ -467,7 +506,7 @@ class LinearScan {
             i32 er = -1;
             for (i8 r : cfg_.order) {
                 if (!(iv.allowed >> r & 1) || (cur_fixed_blocked_ >> r & 1)) continue;
-                if (cur_clobbered_ && (cfg_.clobber_mask >> r & 1)) continue;
+                if (cur_clobbers_ >> r & 1) continue;
                 if (wcost[r] < weight_per_len_[cur] && loss[r] < split_loss && (er < 0 || loss[r] < loss[er])) er = r;
             }
             if (er >= 0) {
@@ -694,7 +733,7 @@ class LinearScan {
     Vec<i32> reg_;
     Vec<i32> spilled_;
     Vec<i32> active_, inactive_;
-    Vec<u8> prefer_saved_;
+    Vec<RegMask> prefer_saved_;
     Vec<f32> weight_per_len_;
     Vec<i32> moved_;
     Vec<i32> first_dormant_, next_dormant_;
@@ -719,7 +758,19 @@ class LinearScan {
         return overlap(a, b, i, usize(j - b.begin()));
     }
     mutable Vec<u8> clobber_known_;
+    mutable Vec<RegMask> clobber_masks_;
     mutable Vec<u64> fixed_known_;
+    RegMask clobbers_at(usize k) const { return cfg_.clobbers_of ? (*cfg_.clobbers_of)[k] : cfg_.clobber_mask; }
+    RegMask clobbers(i32 cur) const {
+        if (!covers_clobber(cur)) return 0;
+        if (!cfg_.clobbers_of) return cfg_.clobber_mask;
+        RegMask& m = clobber_masks_[cur];
+        i32 root = cur;
+        while (ivs_[root].parent >= 0) root = ivs_[root].parent;
+        if (!m) m = clobbers_in(cfg_, root, ivs_[cur].ranges);
+        return m;
+    }
+    RegMask fixed_all_ = 0;
     [[gnu::always_inline]] bool covers_clobber(i32 cur) const {
         u8& k = clobber_known_[cur];
         if (!k) k = u8(1 | (covers_clobber_uncached(cur) ? 2 : 0));
@@ -749,7 +800,7 @@ class LinearScan {
         auto it = sc.begin();
         for (const LiveRange& r : ivs_[cur].ranges) {
             it = lower_bound_from(it, sc.end(), r.from, [](const FixedPoint& x, i32 p) { return x.pos < p; });
-            for (; it != sc.end() && it->pos <= r.to; ++it) m |= it->regs_for(cur);
+            for (; it != sc.end() && it->pos <= r.to && m != fixed_all_; ++it) m |= it->regs_for(cur);
         }
         return m;
     }
@@ -764,11 +815,11 @@ class LinearScan {
     void allocate(i32 cur) {
         const LiveInterval& iv = ivs_[cur];
         i32 pos = iv.start(), cur_end = iv.end();
-        RegMask blocked = ~iv.allowed;
+        RegMask held = 0;
         for (usize k = 0; k < active_.size();) {
             i32 v = active_[k];
             if (pos < next_change_[v]) {
-                blocked |= RegMask{1} << reg_[v];
+                held |= RegMask{1} << reg_[v];
                 ++k;
             } else if (ivs_[v].end() <= pos) {
                 active_[k] = active_.back();
@@ -780,10 +831,11 @@ class LinearScan {
                 active_.pop_back();
             } else {
                 next_change_[v] = ivs_[v].ranges[cursor_[v]].to;
-                blocked |= RegMask{1} << reg_[v];
+                held |= RegMask{1} << reg_[v];
                 ++k;
             }
         }
+        RegMask blocked = ~iv.allowed | held;
         auto block_inactive = [&](i32 v) {
             if (next_change_[v] < cur_end && !(blocked >> reg_[v] & 1) && intersects(v, cur))
                 blocked |= RegMask{1} << reg_[v];
@@ -799,6 +851,7 @@ class LinearScan {
                 inactive_.pop_back();
             } else if (covers(v, pos)) {
                 next_change_[v] = ivs_[v].ranges[cursor_[v]].to;
+                held |= RegMask{1} << reg_[v];
                 blocked |= RegMask{1} << reg_[v];
                 active_.push_back(v);
                 inactive_[k] = inactive_.back();
@@ -832,12 +885,17 @@ class LinearScan {
         RegMask wanted = usize(cur) >= base_n_ ? wanted_later(cur) : 0;
         blocked |= wanted;
         bool clobbered = covers_clobber(cur);
-        i32 chosen = pick(cur, clobbered ? blocked | cfg_.clobber_mask : blocked);
+        RegMask lost = clobbers(cur);
+        i32 chosen = iv.frameless && !lost ? pick(cur, blocked | ~cfg_.clobber_mask) : -1;
+        if (chosen < 0) chosen = pick(cur, blocked | lost);
         if (chosen >= 0 && cfg_.split && !wanted && usize(cur) < base_n_ && iv.parent < 0
             && !iv.copies.empty() && first_dormant(cur) < 0)
-            if (i32 r = split_for_partner(cur, chosen, clobbered ? fixed_blocked | cfg_.clobber_mask : fixed_blocked);
+            if (i32 r = split_for_partner(cur, chosen, fixed_blocked | lost | (iv.frameless ? ~cfg_.clobber_mask : 0));
                 r >= 0)
                 chosen = r;
+        if (cfg_.clobbers_of && lost && iv.start() == 0 && iv.parent < 0 && iv.save_cost >= 0 && iv.save_cost <= 1.25f
+            && iv.fixed_hint >= 0 && chosen != iv.fixed_hint && !(blocked >> iv.fixed_hint & 1))
+            chosen = iv.fixed_hint, ivs_[cur].saved = true;
         if (const LiveInterval& c = ivs_[cur]; saving_ && clobbered && c.save_cost >= 0 && c.parent < 0) {
             bool no_preserved = !(c.allowed & ~cfg_.clobber_mask);
             if (chosen < 0 ? c.save_cost < save_limit(c) && (no_preserved || c.copies.empty())
@@ -849,12 +907,10 @@ class LinearScan {
         if (chosen < 0 && cfg_.split
             && (ivs_[cur].parent < 0 || (usize(cur) < base_n_ && ivs_[cur].dormant && clobbered))
             && first_dormant(cur) < 0 && !ivs_[cur].saved && ivs_[cur].ranges.size() <= 4 * max_split_blocks) {
-            RegMask held = 0;
-            for (i32 v : active_) held |= RegMask{1} << reg_[v];
-            cur_clobbered_ = clobbered, cur_fixed_blocked_ = fixed_blocked, split_says_evict_ = -1;
+            cur_clobbers_ = lost, cur_fixed_blocked_ = fixed_blocked, split_says_evict_ = -1;
             chosen = try_split(cur, held);
         }
-        if (chosen < 0 && !wanted) chosen = evict(cur, clobbered, fixed_blocked, split_says_evict_);
+        if (chosen < 0 && !wanted) chosen = evict(cur, lost, fixed_blocked, split_says_evict_);
         split_says_evict_ = -1;
         if (chosen < 0) {
             spill(cur, ivs_[cur].start());
@@ -862,7 +918,8 @@ class LinearScan {
         }
         reg_[cur] = chosen;
         loc_[cur] = chosen;
-        next_change_[cur] = no_edge;
+        const auto& ranges = ivs_[cur].ranges;
+        next_change_[cur] = !ranges.empty() && ranges[0].from == pos ? ranges[0].to : no_edge;
         active_.push_back(cur);
     }
 
@@ -889,6 +946,7 @@ class LinearScan {
         return m;
     }
     i32 pick(i32 cur, RegMask blocked) {
+        if (blocked == ~RegMask{0}) return -1;
         const LiveInterval& iv = ivs_[cur];
         i32 chosen = iv.fixed_first && iv.fixed_hint >= 0 && !(blocked >> iv.fixed_hint & 1) ? iv.fixed_hint : -1;
         bool hinted = iv.hints[0] >= 0;
@@ -908,6 +966,7 @@ class LinearScan {
             RegMask regs = 0;
             for (const auto& [p, w, edge] : iv.copies)
                 if (i32 r = reg_[p]; r >= 0 && !(blocked >> r & 1)) regs |= RegMask{1} << r;
+            if (!(regs & ~(RegMask{1} << chosen))) return chosen;
             bool by_freq = regs & (regs - 1) && cfg_.edge_freq;
             f32 score[64] = {};
             for (const LiveCopy& copy : iv.copies)
@@ -935,7 +994,7 @@ class LinearScan {
                     }
             }
         if (chosen < 0 && iv.fixed_hint >= 0 && !(blocked >> iv.fixed_hint & 1)) chosen = iv.fixed_hint;
-        bool free_choice = chosen < 0;
+        if (chosen >= 0) return chosen;
         RegMask avoid_mask = 0;
         if (iv.avoid >= 0 && reg_[iv.avoid] >= 0) avoid_mask = RegMask{1} << reg_[iv.avoid];
         if (iv.avoid2 >= 0 && reg_[iv.avoid2] >= 0) avoid_mask |= RegMask{1} << reg_[iv.avoid2];
@@ -943,12 +1002,11 @@ class LinearScan {
         int passes = !free ? 0 : free & avoid_mask ? 2 : 1;
         for (int pass = 0; pass < passes && chosen < 0; ++pass) {
             RegMask ok = ~blocked & (pass ? ~RegMask{0} : ~avoid_mask);
-            if ((ok & ~cfg_.clobber_mask & order_mask_) && prefer_saved_[group_root(ivs_, cur)])
-                chosen = first_free(ok & ~cfg_.clobber_mask);
+            if (RegMask kept = ok & ~prefer_saved_[group_root(ivs_, cur)]; kept & order_mask_) chosen = first_free(kept);
             if (chosen < 0) chosen = first_free(ok);
         }
-        if (iv.avoid_soft && passes == 2 && chosen >= 0 && free_choice) chosen = soft_avoid(cur, blocked, chosen);
-        if (chosen >= 0 && free_choice) {
+        if (iv.avoid_soft && passes == 2 && chosen >= 0) chosen = soft_avoid(cur, blocked, chosen);
+        if (chosen >= 0) {
             RegMask cycle = iv.copies.empty() ? 0 : phi_cycle_regs(cur);
             if (cycle >> chosen & 1) {
                 RegMask same_kind = (cfg_.clobber_mask >> chosen & 1) ? cfg_.clobber_mask : ~cfg_.clobber_mask;
@@ -959,7 +1017,7 @@ class LinearScan {
     }
 
     [[gnu::noinline]] i32 soft_avoid(i32 cur, RegMask blocked, i32 chosen) {
-        i32 plain = prefer_saved_[group_root(ivs_, cur)] ? first_free(~blocked & ~cfg_.clobber_mask) : -1;
+        i32 plain = first_free(~blocked & ~prefer_saved_[group_root(ivs_, cur)]);
         if (plain < 0) plain = first_free(~blocked);
         return plain >= 0 && (cfg_.clobber_mask >> plain & 1) != (cfg_.clobber_mask >> chosen & 1) ? plain : chosen;
     }
@@ -992,6 +1050,7 @@ class LinearScan {
                         && (swaps || reg_[c2.partner] != reg_[p]) && c2.edge == copy.edge
                         && overlap(ivs_[c2.partner].ranges, iv.ranges)) {
                         cycle |= RegMask{1} << r;
+                        if (only >= 0) return cycle;
                         break;
                     }
             }
@@ -1011,7 +1070,7 @@ class LinearScan {
         Vec<i32>& hs = holders_;
         hs.clear();
         for (i32 v : active_) hs.push_back(v);
-        RegMask can = ivs_[cur].allowed & ~cur_fixed_blocked_ & ~(cur_clobbered_ ? cfg_.clobber_mask : 0);
+        RegMask can = ivs_[cur].allowed & ~cur_fixed_blocked_ & ~cur_clobbers_;
         if (meets_inactive(cur))
             for (i32 v : inactive_)
                 if ((can >> reg_[v] & 1) && intersects(v, cur)) hs.push_back(v);
@@ -1025,11 +1084,11 @@ class LinearScan {
         }
     }
     Vec<i32> holders_;
-    i32 evict(i32 cur, bool clobbered, RegMask fixed_blocked, i32 forced = -1) {
+    i32 evict(i32 cur, RegMask lost, RegMask fixed_blocked, i32 forced = -1) {
         f32 cost[64];
         for (f32& c : cost) c = 0;
         for (i32 v : active_) cost[reg_[v]] += weight_per_len_[v];
-        RegMask can = ivs_[cur].allowed & ~fixed_blocked & ~(clobbered ? cfg_.clobber_mask : 0);
+        RegMask can = ivs_[cur].allowed & ~fixed_blocked & ~lost;
         if (meets_inactive(cur))
             for (i32 v : inactive_)
                 if ((can >> reg_[v] & 1) && intersects(v, cur)) cost[reg_[v]] += weight_per_len_[v];
@@ -1061,14 +1120,21 @@ class LinearScan {
     using Occupancy = Vec<Vec<Pair<LiveRange, i32>>>;
     Occupancy occupancy(RegMask wanted) const {
         Occupancy occ(64);
-        for (usize v = 0; v < ivs_.size(); ++v)
+        auto add = [&](i32 v) {
             if (reg_[v] >= 0 && (wanted >> reg_[v] & 1))
-                for (const LiveRange& x : ivs_[v].ranges) occ[reg_[v]].push_back({x, i32(v)});
+                for (const LiveRange& x : ivs_[v].ranges) occ[reg_[v]].push_back({x, v});
+        };
+        for (i32 v : *scan_order_) add(v);
+        if (!first_dormant_.empty())
+            for (usize v = 0; v < base_n_; ++v)
+                if (ivs_[v].dormant) add(i32(v));
+        for (usize v = base_n_; v < ivs_.size(); ++v) add(i32(v));
+        auto before = [](const auto& x, const auto& y) {
+            return x.first.from != y.first.from ? x.first.from < y.first.from : x.second < y.second;
+        };
         for (RegMask m = wanted; m; m &= m - 1) {
             auto& o = occ[__builtin_ctzll(m)];
-            sort(o, [](const auto& x, const auto& y) {
-                return x.first.from != y.first.from ? x.first.from < y.first.from : x.second < y.second;
-            });
+            if (!std::is_sorted(o.begin(), o.end(), before)) sort(o, before);
         }
         return occ;
     }
@@ -1112,7 +1178,7 @@ class LinearScan {
         for (const Cand& c : cands) {
             i32 v = c.v;
             const LiveInterval& iv = ivs_[v];
-            RegMask bad = ~iv.allowed | fixed_mask(v) | (covers_clobber(v) ? cfg_.clobber_mask : 0);
+            RegMask bad = ~iv.allowed | fixed_mask(v) | clobbers(v);
             i32 chosen = -1;
             f32 best = 0;
             for (auto [h, hw, edge] : iv.copies) {
@@ -1133,13 +1199,26 @@ class LinearScan {
         erase_if(spilled_, [&](i32 v) { return reg_[v] >= 0; });
     }
 
+    void vacate(Occupancy& occ, i32 r, i32 v) const {
+        auto& o = occ[r];
+        for (const LiveRange& x : ivs_[v].ranges) {
+            auto it = std::lower_bound(o.begin(), o.end(), x.from, [](const auto& y, i32 p) { return y.first.from < p; });
+            while (it->second != v) ++it;
+            o.erase(it);
+        }
+    }
+
     void recolor_copies() {
         usize n = ivs_.size();
+        auto pinned = [&](i32 x) {
+            const LiveInterval& iv = ivs_[x];
+            return (has_child_[x] & 2) || iv.parent >= 0 || iv.saved || iv.fixed_hint == reg_[x] || covers_clobber(x);
+        };
         Vec<i32> cands;
         for (usize v = 0; v < base_n_; ++v) {
             const LiveInterval& iv = ivs_[v];
             i32 r = reg_[v];
-            if (r < 0 || iv.copies.empty()) continue;
+            if (r < 0 || iv.copies.empty() || pinned(i32(v))) continue;
             for (auto [h, w, edge] : iv.copies)
                 if (reg_[h] >= 0 && reg_[h] != r && (iv.allowed >> reg_[h] & 1)) {
                     cands.push_back(i32(v));
@@ -1172,12 +1251,7 @@ class LinearScan {
             if (reg_[x] >= 0)
                 if (i32 k = seen_root[root(i32(x))]; k >= 0) units[k].push_back(i32(x));
         erase_if(units, [&](const Vec<i32>& u) {
-            if (u.size() > 4) return true;
-            for (i32 x : u) {
-                const LiveInterval& iv = ivs_[x];
-                if ((has_child_[x] & 2) || iv.parent >= 0 || iv.saved || iv.fixed_hint == reg_[x] || covers_clobber(x)) return true;
-            }
-            return false;
+            return u.size() > 4 || std::ranges::any_of(u, pinned);
         });
         if (units.empty()) return;
         RegMask wanted = 0;
@@ -1189,7 +1263,7 @@ class LinearScan {
         for (const Vec<i32>& u : units) {
             i32 cur = reg_[u[0]];
             RegMask bad = RegMask{1} << cur, free = 0;
-            for (i32 x : u) bad |= ~ivs_[x].allowed | fixed_mask(x);
+            for (i32 x : u) bad |= ~ivs_[x].allowed | fixed_mask(x) | (ivs_[x].frameless && (cfg_.clobber_mask >> cur & 1) ? ~cfg_.clobber_mask : 0);
             auto member = [&](i32 h) { return contains(u, h); };
             for (i32 x : u)
                 for (auto [h, w, edge] : ivs_[x].copies)
@@ -1215,7 +1289,7 @@ class LinearScan {
             for (i32 x : u) {
                 reg_[x] = best;
                 loc_[x] = best;
-                if (wanted >> cur & 1) erase_if(occ[cur], [&](const auto& y) { return y.second == x; });
+                if (wanted >> cur & 1) vacate(occ, cur, x);
                 occupy(occ, best, x);
             }
         }
@@ -1413,10 +1487,9 @@ class LinearScan {
             return web_ranges_[a].front().from < web_ranges_[b].front().from;
         });
         Vec<i32> slot_of(ivs_.size(), -1);
-        Vec<i32> slot_end;
+        SlotPool slots;
         for (i32 v : roots)
-            slot_of[v] = take_slot(slot_end, cfg_.own_slots ? INT32_MIN : web_ranges_[v].front().from,
-                                   web_ranges_[v].back().to);
+            slot_of[v] = slots.take(cfg_.own_slots ? INT32_MIN : web_ranges_[v].front().from, web_ranges_[v].back().to);
         for (i32 v : spilled_) loc_[v] = -1 - slot_of[web_root(v)];
 #ifdef FTL_CHECKED
         if (!cfg_.own_slots && !from_def_.empty()) {
@@ -1445,7 +1518,7 @@ class LinearScan {
             }
         }
 #endif
-        return i32(slot_end.size());
+        return slots.n;
     }
 };
 
@@ -1459,7 +1532,7 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
     if (cfg.split || cfg.spill_at || cfg.from_def) return -1;
     usize n = ivs.size();
     thread_local Vec<u64> keys;
-    thread_local Vec<i32> reg, spilled, web, ext_from, ext_to, roots, slot_of, slot_end, multi;
+    thread_local Vec<i32> reg, spilled, web, ext_from, ext_to, roots, slot_of, multi;
     thread_local Vec<f32> w;
     keys.clear();
     for (usize v = 0; v < n; ++v) {
@@ -1490,6 +1563,8 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
     const Vec<i32>& clob = cfg.clobbers ? *cfg.clobbers : no_clobbers;
     const Vec<FixedPoint>& sc = cfg.fixed_points ? *cfg.fixed_points : no_scratch;
     usize ci = 0, si = 0;
+    RegMask fixed_all = 0;
+    for (const FixedPoint& e : sc) fixed_all |= e.regs;
     for (u64 key : keys) {
         i32 cur = i32(u32(key));
         const LiveInterval& iv = ivs[cur];
@@ -1506,12 +1581,15 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
         while (si < sc.size() && sc[si].pos < from) ++si;
         while (ci < clob.size() && clob[ci] < from) ++ci;
         RegMask fixed_blocked = 0;
-        bool clobbered = false;
+        RegMask lost = 0;
+        auto lose = [&](usize c, i32 end) {
+            if (c < clob.size() && clob[c] < end) lost = cfg.clobbers_of ? clobbers_in(cfg, cur, iv.ranges) : cfg.clobber_mask;
+        };
         if (!holes) {
             w[cur] = weight_per_length(iv.weight, to - from);
-            for (usize k = si; k < sc.size() && sc[k].pos <= to; ++k)
+            for (usize k = si; k < sc.size() && sc[k].pos <= to && fixed_blocked != fixed_all; ++k)
                 fixed_blocked |= sc[k].regs_for(cur);
-            clobbered = ci < clob.size() && clob[ci] < to;
+            lose(ci, to);
         } else {
             i32 len = 0;
             usize k = si, c = ci;
@@ -1521,11 +1599,11 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
                 for (; k < sc.size() && sc[k].pos <= r.to; ++k)
                     fixed_blocked |= sc[k].regs_for(cur);
                 while (c < clob.size() && clob[c] < r.from) ++c;
-                clobbered |= c < clob.size() && clob[c] < r.to;
+                lose(c, r.to);
             }
             w[cur] = weight_per_length(iv.weight, len);
         }
-        RegMask blocked = ~iv.allowed | held | fixed_blocked | (clobbered ? cfg.clobber_mask : 0);
+        RegMask blocked = ~iv.allowed | held | fixed_blocked | lost;
         auto intersects = [&](i32 v) {
             const auto& a = ivs[v].ranges;
             auto i = std::partition_point(a.begin(), a.end(), [&](const LiveRange& x) { return x.to <= from; });
@@ -1591,7 +1669,7 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
                         cost[reg_of(v)] += w[v];
             i32 best = -1;
             for (i8 r : cfg.order) {
-                if (!(iv.allowed >> r & 1) || (clobbered && (cfg.clobber_mask >> r & 1)) || (fixed_blocked >> r & 1))
+                if (!(iv.allowed >> r & 1) || (lost >> r & 1) || (fixed_blocked >> r & 1))
                     continue;
                 if (best < 0 || cost[r] < cost[best]) best = r;
             }
@@ -1643,13 +1721,10 @@ i32 local_scan(Vec<LiveInterval>& ivs, const RegAllocConfig& cfg, Vec<i32>& loc)
     for (i32 v : spilled)
         if (root(v) == v) roots.push_back(v);
     stable_sort(roots, [&](i32 a, i32 b) { return ext_from[a] < ext_from[b]; });
-    slot_end.clear();
-    for (i32 v : roots)
-        slot_of[v] =
-            take_slot(slot_end, cfg.own_slots ? INT32_MIN : ext_from[v],
-                      ext_to[v]);
+    SlotPool slots;
+    for (i32 v : roots) slot_of[v] = slots.take(cfg.own_slots ? INT32_MIN : ext_from[v], ext_to[v]);
     for (i32 v : spilled) loc[v] = -1 - slot_of[root(v)];
-    return i32(slot_end.size());
+    return slots.n;
 }
 
 void undo_splits(Vec<LiveInterval>& ivs, usize n) {

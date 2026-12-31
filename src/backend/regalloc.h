@@ -48,6 +48,7 @@ struct LiveIntervalFields {
     bool carries_uses : 1 = false;
     bool dormant : 1 = false;
     bool saved : 1 = false;
+    bool frameless : 1 = false;
     f32 weight = 0;
     f32 copy_weight = 0;
     f32 save_cost = -1;
@@ -149,6 +150,12 @@ struct FixedPoint {
     RegMask regs_for(i32 v) const { return v == exempt ? regs & ~exempt_regs : regs; }
 };
 
+struct KeptArg {
+    u32 call;
+    i32 v;
+    RegMask reg;
+};
+
 struct RegAllocConfig {
     const Vec<i8>& order;
     RegMask order_mask;
@@ -156,6 +163,8 @@ struct RegAllocConfig {
     RegMask vector = 0;
     bool own_slots = false;
     const Vec<i32>* clobbers = nullptr;
+    const Vec<RegMask>* clobbers_of = nullptr;
+    const Vec<KeptArg>* kept_args = nullptr;
     const Vec<FixedPoint>* fixed_points = nullptr;
     Vec<i32>* spill_at = nullptr;
     SplitInfo* split = nullptr;
@@ -171,6 +180,8 @@ struct RegAllocConfig {
 };
 
 void join_groups(Vec<LiveInterval>& ivs, i32 a, i32 b);
+
+inline constexpr f32 preserved_cost = 4;
 
 inline constexpr i32 no_loc = i32(0x80808080u);
 

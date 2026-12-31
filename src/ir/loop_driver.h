@@ -178,6 +178,13 @@ static bool loads_ahead(const Block* b, Inst* x, Inst* s, BaseOf base_of) {
     return loaded;
 }
 
+inline bool many_ranges(const Block* b) {
+    if (b->insts.size() < 90) return false;
+    usize stores = 0, accesses = 0;
+    for (const Inst* i : b->insts) stores += i->op == Op::Store, accesses += i->op == Op::Store || i->op == Op::Load;
+    return stores * accesses > 8192;
+}
+
 struct SpanPairs {
     Vec<Pair<Inst*, Inst*>> tested;
     Inst* check(Function& f, Block* g, Inst* x, Inst* s, i64 span, bool ahead) {
@@ -473,6 +480,7 @@ class LoopDriver {
     friend V;
     V& self() { return static_cast<V&>(*this); }
     bool try_block(Block* b) {
+        if (many_ranges(b)) return false;
         CountedLoop c;
         refused_ = nullptr, refused_at_ = nullptr;
         if (!self().match(b, c)) {

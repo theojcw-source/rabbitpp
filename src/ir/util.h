@@ -68,7 +68,7 @@ inline bool rounds_by_mode(const Inst* i) {
 
 inline bool raises_fp_flag(const Inst* i) {
 #define FTL_RAISES(b) \
-    (b(Op::FToSI) | b(Op::FLt) | b(Op::FLe) | b(Op::FGt) | b(Op::FGe) | b(Op::FMin) | b(Op::FMax) | b(Op::FExt))
+    (b(Op::FToSI) | b(Op::FLt) | b(Op::FLe) | b(Op::FGt) | b(Op::FGe) | b(Op::FMin) | b(Op::FMax) | b(Op::FMinNum) | b(Op::FMaxNum) | b(Op::FExt))
     return rounds_by_mode(i) || op_in(i->op, FTL_RAISES(op_bit_lo), FTL_RAISES(op_bit_hi));
 #undef FTL_RAISES
 }
@@ -79,7 +79,7 @@ inline bool is_pure(Op op) {
     b(Op::Popcnt) | b(Op::Neg) | b(Op::Not) | b(Op::Eq) | b(Op::Ne) | b(Op::Slt) | b(Op::Sle) | b(Op::Sgt) | \
     b(Op::Sge) | b(Op::Ult) | b(Op::Ule) | b(Op::Ugt) | b(Op::Uge) | b(Op::FAdd) | b(Op::FSub) | b(Op::FMul) | \
     b(Op::FDiv) | b(Op::FNeg) | b(Op::FSqrt) | b(Op::FFma) | b(Op::FMin) | b(Op::FMax) | b(Op::FRound) | \
-    b(Op::FAbs) | b(Op::FCopySign) | b(Op::FEq) | b(Op::FNe) | b(Op::FLt) | b(Op::FLe) | b(Op::FGt) | \
+    b(Op::FAbs) | b(Op::FCopySign) | b(Op::FMinNum) | b(Op::FMaxNum) | b(Op::FEq) | b(Op::FNe) | b(Op::FLt) | b(Op::FLe) | b(Op::FGt) | \
     b(Op::FGe) | b(Op::SExt) | b(Op::ZExt) | b(Op::Trunc) | b(Op::SExt8) | b(Op::ZExt8) | b(Op::SExt16) | \
     b(Op::ZExt16) | b(Op::SIToF) | b(Op::UIToF) | b(Op::FToSI) | b(Op::FRound32) | b(Op::FExt) | \
     b(Op::FTrunc) | b(Op::Bitcast) | b(Op::GlobalAddr) | b(Op::StrAddr) | b(Op::Const) | b(Op::FConst) | \

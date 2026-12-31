@@ -273,7 +273,26 @@ void __ftl_vec_fill_copy(struct __ftl_vec* v, char* val, long esz, int kind) {
   for (long i = 0; i < n; i++) __ftl_elem_copy(v->p + i * esz, val, esz, kind);
 }
 long __ftl_reverse16(char* lo, char* hi, long esz);
+#if defined(__aarch64__)
+#define __ftl_reverse_blocks(turn) \
+  for (; n >= 32 / esz; p += 16, n -= 32 / esz) { \
+    unsigned long *a = (unsigned long*)p, *b = (unsigned long*)(p + n * esz) - 2, x = a[0], y = a[1], u = b[0], v = b[1]; \
+    a[0] = turn(v), a[1] = turn(u), b[0] = turn(y), b[1] = turn(x); \
+  }
+static inline unsigned long __ftl_turn8(unsigned long x) { return x; }
+static inline unsigned long __ftl_turn4(unsigned long x) { return x >> 32 | x << 32; }
+static inline unsigned long __ftl_turn2(unsigned long x) {
+  x = x >> 32 | x << 32;
+  return (x >> 16 & 0x0000ffff0000ffffUL) | (x & 0x0000ffff0000ffffUL) << 16;
+}
+#endif
 void __ftl_reverse(char* p, long n, long esz) {
+#if defined(__aarch64__)
+  if (esz == 8) { __ftl_reverse_blocks(__ftl_turn8) }
+  else if (esz == 4) { __ftl_reverse_blocks(__ftl_turn4) }
+  else if (esz == 2) { __ftl_reverse_blocks(__ftl_turn2) }
+  else if (esz == 1) { __ftl_reverse_blocks(__builtin_bswap64) }
+#endif
   if (esz == 4 || esz == 8) {
     long k = __ftl_reverse16(p, p + n * esz, esz);
     p += k * esz;

@@ -111,6 +111,7 @@ class Unroller {
     }
 
     bool try_loop(Block* b) {
+        if (b->short_tail) return false;
         Inst* t = b->terminator();
         Inst* tc = t && t->op == Op::CondBr ? t->ops[0] : nullptr;
         Op old_op = tc ? tc->op : Op::Ne;
@@ -296,6 +297,15 @@ class Unroller {
         }
         usize rotated = 0;
         for (Inst* p : phis) rotated += p->ops.size() == 2 && p->ops[back]->op == Op::Phi && p->ops[back]->block == b;
+        if (arch_info.arch == Arch::A64) {
+            auto local = [](const Inst* v) {
+                const Inst* base = base_offset(v, false).base;
+                return base->op == Op::Alloca ? base : nullptr;
+            };
+            for (const Inst* i : b->insts)
+                if (i->op == Op::Store && i->ops[1]->op == Op::Load && i->ops[1]->block == b)
+                    if (const Inst* x = local(i->ops[0])) rotated += x == local(i->ops[1]->ops[0]);
+        }
         bool rotation = rotated >= 3 && n <= 2 * max_body + 3;
         if (n > max_body + 3 && !rotation) return false;
         auto outer_counter = [&](const Inst* s) {

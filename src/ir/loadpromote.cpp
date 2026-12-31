@@ -67,9 +67,19 @@ Inst* carried_phi(Function& f, Block* h, Block* pre, Inst* iv, const AddrForm& a
     return phi;
 }
 
+void replace_later(const Function& f, const Vec<Block*>& body, Vec<Inst*>& repl, const Vec<Inst*>& from, Inst* to) {
+    if (repl.size() < usize(f.next_id)) repl.resize(usize(f.next_id) + 64, nullptr);
+    for (Inst* l : from) repl[l->id] = to, kill(l);
+    auto replaced = [&](const Inst* i) { return contains(from, i); };
+    for (Block* x : body) {
+        x->erase_if(replaced);
+        for (Inst* i : x->insts) map_operands(i, [&](Inst* o) { return replaced(o) ? to : o; });
+    }
+}
+
 template <class Inside, class Outside>
 bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>& latches, const Vec<Block*>& body,
-                           Inside inside, Outside outside_def) {
+                           Vec<Inst*>& repl, Inside inside, Outside outside_def) {
     Inst* iv = nullptr;
     i64 step = 0;
     AddrForm at{};
@@ -155,17 +165,13 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
         }
         return true;
     }
-    auto replaced = [&](const Inst* i) { return contains(loads, i); };
-    for (Inst* i : insts_of(f))
-        map_operands(i, [&](Inst* o) { return replaced(o) ? phi : o; });
-    for (Inst* l : loads) kill(l);
-    for (Block* x : body) x->erase_if(replaced);
+    replace_later(f, body, repl, loads, phi);
     return true;
 }
 
 template <class Inside, class Outside>
 bool reuse_carried_loads(Function& f, Block* h, Block* pre, const Vec<Block*>& latches, const Vec<Block*>& body,
-                         Inside inside, Outside outside_def) {
+                         Vec<Inst*>& repl, Inside inside, Outside outside_def) {
     Vec<Inst*> loads, stores;
     for (Block* x : body)
         for (Inst* i : x->insts) {
@@ -215,10 +221,7 @@ bool reuse_carried_loads(Function& f, Block* h, Block* pre, const Vec<Block*>& l
         for (Inst* s : stores) ok = ok && tbaa_disjoint(s, l1) && tbaa_disjoint(s, l2);
         if (!ok) continue;
         Inst* phi = carried_phi(f, h, pre, x2, f2, f2.off, l2->ty, l2->tbaa, inside, [&](Block*) { return l1; });
-        for (Inst* i : insts_of(f))
-            replace_operand(i, l2, phi);
-        kill(l2);
-        l2->block->erase_if([&](const Inst* i) { return i == l2; });
+        replace_later(f, body, repl, {l2}, phi);
         ++reused;
         changed = true;
     }
@@ -266,12 +269,12 @@ bool promote_loop_loads(Function& f, bool reuse_only) {
         auto inside = [&](const Block* b) { return in_loop[b->id] != 0; };
         auto outside_def = [&](const Inst* v) { return !v->block || !inside(v->block); };
         if (reuse_only) {
-            if (size <= forward_limit) changed |= reuse_carried_loads(f, h, pre, latches, body, inside, outside_def);
+            if (size <= forward_limit) changed |= reuse_carried_loads(f, h, pre, latches, body, repl, inside, outside_def);
             continue;
         }
         if (size > forward_limit) continue;
         sort(body, [](Block* a, Block* b) { return a->rpo < b->rpo; });
-        changed |= forward_carried_store(f, h, pre, latches, body, inside, outside_def);
+        changed |= forward_carried_store(f, h, pre, latches, body, repl, inside, outside_def);
         if (size > limit) continue;
         Vec<Block*> exiting = exiting_blocks(body, inside);
         bool inner_loop = false;

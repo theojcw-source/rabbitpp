@@ -441,6 +441,10 @@ static int lower_bit_builtin(const Module& m, Function& f, Block* b, usize& k, I
         call_becomes(i, n == "__builtin_ftl_mulhi_u64" ? Op::MulHU : Op::MulHS, {i->ops[0], i->ops[1]});
         return 1;
     }
+    if (i->ops.size() == 2 && (n == "__builtin_ftl_fminnum" || n == "__builtin_ftl_fmaxnum")) {
+        call_becomes(i, n == "__builtin_ftl_fminnum" ? Op::FMinNum : Op::FMaxNum, {i->ops[0], i->ops[1]});
+        return 1;
+    }
     if (i->ops.empty() && (n == "__builtin_ftl_avx2" || n == "__builtin_ftl_gfni")) {
         if (!(isa_of(m.isa, f) & (n[14] == 'a' ? Avx2 : Gfni))) return -1;
         become_const(i, 1);
@@ -620,6 +624,12 @@ bool lower_builtin_calls(const Module& m, Function& f) {
                 strcmps.push_back(i);
                 continue;
             }
+            if (arch_info.arch == Arch::A64 && i->ty == Ty::I64 && i->ops.size() == 1 && n == "strlen")
+                if (i64 len = literal_length_at(m, i->ops[0]); len >= 0) {
+                    become_const(i, len);
+                    any = true;
+                    continue;
+                }
             if (i->ty == Ty::I64
                 && ((i->ops.size() == 1 && n == "strlen")
                     || (i->ops.size() == 2 && n == "strchr" && literal_length_at(m, i->ops[0]) >= 0)

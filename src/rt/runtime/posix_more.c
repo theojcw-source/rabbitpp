@@ -949,6 +949,7 @@ void* memcpy(void* d, const void* s, unsigned long n) {
   for (; i < n; i++) a[i] = b[i];
   return d;
 }
+void* __ftl_memchr_long(const void* s, int c, unsigned long n) { return memchr(s, c, n); }
 static inline unsigned long __ftl_zeros(unsigned long w) {
   return (w - 0x0101010101010101UL) & ~w & 0x8080808080808080UL;
 }
@@ -957,6 +958,7 @@ static inline unsigned long __ftl_word(const void* p) {
   __builtin_memcpy(&w, p, 8);
   return w;
 }
+#if !defined(__aarch64__)
 __attribute__((pure)) unsigned long strlen(const char* s) {
   const char* p = s;
   for (; (unsigned long)p & 7; p++)
@@ -975,7 +977,6 @@ __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
     if (*p == (unsigned char)c) return (void*)p;
   return 0;
 }
-void* __ftl_memchr_long(const void* s, int c, unsigned long n) { return memchr(s, c, n); }
 __attribute__((pure)) void* memrchr(const void* s, int c, unsigned long n) {
   const unsigned char* p = (const unsigned char*)s;
   while (n--)
@@ -1014,11 +1015,20 @@ long __ftl_mismatch32(const char* x, const char* y, long n) {
   while (i < n && x[i] == y[i]) i++;
   return i;
 }
-long __ftl_mismatch16(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n); }
 const unsigned* __ftl_find_u32(const unsigned* p, const unsigned* e, unsigned v) {
   while (p != e && *p != v) p++;
   return p;
 }
+#else
+long __ftl_find_any4(const char* h, long pos, long n, unsigned set);
+long __ftl_rfind_any4(const char* h, long pos, unsigned set);
+long __ftl_find_pair(const char* h, long i, long last, int c0, int c1, const char* t);
+static unsigned __ftl_set4(const char* set, long m) {
+  return (unsigned char)set[0] | (unsigned)(unsigned char)set[m > 1] << 8 | (unsigned)(unsigned char)set[m > 2 ? 2 : 0] << 16
+       | (unsigned)(unsigned char)set[m - 1] << 24;
+}
+#endif
+long __ftl_mismatch16(const char* x, const char* y, long n) { return __ftl_mismatch32(x, y, n); }
 long __ftl_strdiff16(const char* a, const char* b) {
   for (int h = 0; h < 16; h += 8) {
     unsigned long x, y;
@@ -1035,11 +1045,17 @@ static int __ftl_in_set(char c, const char* set, long m) {
   return 0;
 }
 long __ftl_find_any32(const char* h, long pos, long n, const char* set, long m) {
+#if defined(__aarch64__)
+  if (m <= 4) return __ftl_find_any4(h, pos, n, __ftl_set4(set, m));
+#endif
   for (; pos < n; pos++)
     if (__ftl_in_set(h[pos], set, m)) return pos;
   return -1;
 }
 long __ftl_rfind_any32(const char* h, long pos, const char* set, long m) {
+#if defined(__aarch64__)
+  if (m <= 4) return __ftl_rfind_any4(h, pos, __ftl_set4(set, m));
+#endif
   for (; pos >= 0; pos--)
     if (__ftl_in_set(h[pos], set, m)) return pos;
   return -1;
@@ -1047,6 +1063,16 @@ long __ftl_rfind_any32(const char* h, long pos, const char* set, long m) {
 long __ftl_find_linear(const char* h, const char* p, long n, long from, long last);
 long __ftl_find_swar(const char* h, const char* p, long n, long from, long last) {
   long work = 0, i = from;
+#if defined(__aarch64__)
+  if (last >= 15)
+    for (;; i++) {
+      i = i > last ? -1 : __ftl_find_pair(h, i, last, p[0], p[n - 1], h + n - 1);
+      if (i < 0) return -1;
+      long k = n <= 2 ? n : __ftl_mismatch32(h + i, p, n);
+      if (k == n) return i;
+      if ((work += k) > 256 * (i - from) + 1048576 && i < last) return __ftl_find_linear(h, p, n, i + 1, last);
+    }
+#endif
   unsigned long c0 = (unsigned char)p[0] * 0x0101010101010101UL, c1 = (unsigned char)p[n - 1] * 0x0101010101010101UL;
   for (; i + 7 <= last; i += 8) {
     unsigned long m = __ftl_zeros(__ftl_word(h + i) ^ c0) & __ftl_zeros(__ftl_word(h + i + n - 1) ^ c1);

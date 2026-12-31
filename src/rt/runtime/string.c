@@ -270,7 +270,7 @@ void __ftl_str_shrink(struct __ftl_string* s) {
 const char* __ftl_str_cstr(struct __ftl_string* s) { return __ftl_sdata(s); }
 long __ftl_mismatch_words(const char* x, const char* y, long n);
 long __ftl_mismatch(const char* x, const char* y, long n) {
-  if ((__builtin_ftl_isa() & 256) && n >= 32) return __ftl_mismatch32(x, y, n);
+  if (__FTL_WIDE_MEM && n >= 32) return __ftl_mismatch32(x, y, n);
   return __ftl_mismatch_words(x, y, n);
 }
 long __ftl_mismatch_words(const char* x, const char* y, long n) {
@@ -300,12 +300,12 @@ int __ftl_len_diff(long d) { return d > 2147483647L ? 2147483647 : d < -21474836
 __attribute__((noinline)) int __ftl_cmp_bytes_long(const char* ap, long an, const char* p, long n) {
   long m = an < n ? an : n;
   long k = __ftl_mismatch(ap, p, m);
-  if (k < m) return (int)(unsigned char)ap[k] - (int)(unsigned char)p[k];
+  if (k < m) return __FTL_CMP_RESULT((unsigned char)ap[k], (unsigned char)p[k], k, m);
   return __ftl_len_diff(an - n);
 }
 inline int __ftl_cmp_bytes(const char* ap, long an, const char* p, long n) {
   long m = an < n ? an : n;
-  if ((__builtin_ftl_isa() & 256) && m >= 32) return __ftl_cmp_bytes_long(ap, an, p, n);
+  if (__FTL_WIDE_MEM && m >= 32) return __ftl_cmp_bytes_long(ap, an, p, n);
   long k = __ftl_mismatch_words(ap, p, m);
   if (k < m) return __FTL_CMP_RESULT((unsigned char)ap[k], (unsigned char)p[k], k, m);
   return __ftl_len_diff(an - n);
@@ -336,7 +336,7 @@ int __ftl_str_cmp(struct __ftl_string* a, struct __ftl_string* b) {
   if (d) {
     k = __builtin_ctzll(d) >> 3;
     if (k < m) return __FTL_CMP_RESULT(x[k], y[k], k, m);
-  } else if ((__builtin_ftl_isa() & 256) && m >= 40) {
+  } else if (__FTL_WIDE_MEM && m >= 40) {
     return __ftl_cmp_bytes_long((const char*)x + 8, an - 8, (const char*)y + 8, bn - 8);
   } else if (m > 8) {
     long i = 8;
@@ -371,6 +371,9 @@ int __ftl_str_lt(struct __ftl_string* a, struct __ftl_string* b) {
 }
 int __ftl_str_cmp_cstr(struct __ftl_string* a, const char* p) { return __ftl_str_cmp_raw(a, p, strlen(p)); }
 __attribute__((noinline)) int __ftl_memeq_long(const char* x, const char* y, long n) {
+#if defined(__aarch64__)
+  if (n >= 48) return __ftl_mismatch32(x, y, n) == n;
+#endif
   long i = 0;
   for (; i + 8 <= n; i += 8)
     if (*(const long*)(x + i) != *(const long*)(y + i)) return 0;
@@ -389,7 +392,7 @@ __attribute__((noinline)) int __ftl_str_eq_heap(struct __ftl_string* a, struct _
   const char* x = __ftl_sdata(a);
   const char* y = __ftl_sdata(b);
   if (n <= 16) return __ftl_mismatch16(x, y, n) == n;
-  if ((__builtin_ftl_isa() & 256) && n >= 32) return __ftl_memeq32(x, y, n);
+  if (__FTL_WIDE_MEM && n >= 32) return __ftl_memeq32(x, y, n);
   return __ftl_memeq(x, y, n);
 }
 int __ftl_str_eq(struct __ftl_string* a, struct __ftl_string* b) {

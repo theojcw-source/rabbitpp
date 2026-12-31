@@ -486,6 +486,47 @@ void parallel_team_erased(usize threads, u64 work, void (*fn)(void*), void* ctx)
     }
     if (loop_stats_on) note_loop(work, threads, start);
 }
+void parallel_graph_erased(const Vec<u32>& order, const Vec<Vec<u32>>& before, const Vec<u64>& rank, u64 work,
+                           void (*fn)(void*, u32), void* ctx) {
+    usize n = order.size(), t = thread_count(n, work);
+    u64 start = loop_stats_on ? loop_clock() : 0;
+    if (t <= 1) {
+        for (u32 k : order) fn(ctx, k);
+    } else {
+        Vec<Vec<u32>> after(n);
+        Vec<u32> waits(n);
+        Vec<Pair<u64, u32>> ready;
+        for (u32 k : order) {
+            waits[k] = u32(before[k].size());
+            for (u32 b : before[k]) after[b].push_back(k);
+            if (!waits[k]) ready.push_back({rank[k], k});
+        }
+        std::make_heap(ready.begin(), ready.end());
+        Mutex mu;
+        std::condition_variable more;
+        usize left = n;
+        run_on_workers(t - 1, [&] {
+            std::unique_lock<Mutex> lock(mu);
+            while (true) {
+                more.wait(lock, [&] { return !left || !ready.empty(); });
+                if (!left) return;
+                std::pop_heap(ready.begin(), ready.end());
+                u32 k = take_back(ready).second;
+                lock.unlock();
+                catch_worker_fatal([&] { fn(ctx, k); });
+                lock.lock();
+                usize woken = 0;
+                for (u32 a : after[k])
+                    if (!--waits[a]) ready.push_back({rank[a], a}), std::push_heap(ready.begin(), ready.end()), ++woken;
+                if (!--left) more.notify_all();
+                else
+                    for (; woken > 1; --woken) more.notify_one();
+            }
+        });
+        report_worker_fatal();
+    }
+    if (loop_stats_on) note_loop(work, t, start);
+}
 Vec<u32> by_cost(Vec<u64>& c, u64& total) {
     total = 0;
     auto bucket = [](u64 x) -> u32 {
@@ -628,7 +669,7 @@ void append_shown_name(String& out, StringView name) {
 
 String* output_copy = nullptr;
 bool read_regular_file(const String& path, String& out, int open_flags, bool any_kind) {
-    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | open_flags);
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | (any_kind ? 0 : O_NONBLOCK) | open_flags);
     if (fd < 0) return false;
     bool ok = read_fd(fd, out, any_kind);
     ::close(fd);

@@ -80,8 +80,13 @@ static float __ftl_u2f(unsigned u) {
   union { unsigned u; float f; } v = {u};
   return v.f;
 }
+#if defined(__aarch64__)
+float sinf(float x) { return __ftl_u2f((unsigned)__ftl_sincosf_hw(x, 0)); }
+float cosf(float x) { return __ftl_u2f((unsigned)(__ftl_sincosf_hw(x, 1) >> 32)); }
+#else
 float sinf(float x) { return __ftl_u2f((unsigned)__ftl_sincosf2(x)); }
 float cosf(float x) { return __ftl_u2f((unsigned)(__ftl_sincosf2(x) >> 32)); }
+#endif
 void sincosf(float x, float* s, float* c) {
   unsigned long long r = __ftl_sincosf2(x);
   *s = __ftl_u2f((unsigned)r);
@@ -464,8 +469,15 @@ float hypotf(float x, float y) {
   if (x != x || y != y) return x + y;
   return (float)sqrt((double)x * (double)x + (double)y * (double)y);
 }
+#ifdef __aarch64__
+double __builtin_ftl_fminnum(double, double);
+double __builtin_ftl_fmaxnum(double, double);
+float fminf(float x, float y) { return (float)__builtin_ftl_fminnum(x, y); }
+float fmaxf(float x, float y) { return (float)__builtin_ftl_fmaxnum(x, y); }
+#else
 float fminf(float x, float y) { return y != y || (x == x && x <= y) ? x : y; }
 float fmaxf(float x, float y) { return y != y || (x == x && x >= y) ? x : y; }
+#endif
 float copysignf(float x, float y) { return __ftl_u2f((__ftl_f2u(x) & 0x7fffffffu) | (__ftl_f2u(y) & 0x80000000u)); }
 long lroundf(float x) { return (long)round(x); }
 static const double __ftl_erf_coeffs[13] = {

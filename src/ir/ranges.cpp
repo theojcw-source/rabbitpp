@@ -361,6 +361,8 @@ void expand_ovf(Function& f) {
         for (usize k = 0; k < b->insts.size(); ++k) {
             Inst* i = b->insts[k];
             if (i->op != Op::Ovf) continue;
+            bool flags = arch_info.arch == Arch::A64;
+            if (flags && !(i->imm & ovf_unsigned) && (i->imm & 3) != ovf_mul) continue;
             IRBuilder ib = IRBuilder(f).at_index(b, k);
             Inst* x = i->ops[0];
             Inst* y = i->ops[1];
@@ -368,7 +370,18 @@ void expand_ovf(Function& f) {
             bool uns = i->imm & ovf_unsigned;
             Op o = ovf_arith(op);
             usize before = b->insts.size();
-            if (x->ty == Ty::I32) {
+            Inst* same = nullptr;
+            for (usize j = 0; flags && j < k; ++j)
+                if (Inst* r = b->insts[j]; r->op == o && r->ty == x->ty && r->ops[0] == x && r->ops[1] == y) same = r;
+            if (flags && uns && op == ovf_add) {
+                set_form(i, Op::Ult, {same ? same : ib.make(Op::Add, x->ty, {x, y}), x});
+            } else if (flags && uns && op == ovf_sub) {
+                set_opcode(i, Op::Ult);
+                set_operands(i, {x, y});
+            } else if (flags && !uns && x->ty == Ty::I32) {
+                Inst* w = ib.make(Op::Mul, Ty::I64, {ib.make(Op::SExt, Ty::I64, {x}), ib.make(Op::SExt, Ty::I64, {y})});
+                set_form(i, Op::Ne, {w, ib.make(Op::SExt, Ty::I64, {ib.make(Op::Trunc, Ty::I32, {w})})});
+            } else if (x->ty == Ty::I32) {
                 Op ext = uns ? Op::ZExt : Op::SExt;
                 Inst* w = ib.make(o, Ty::I64, {ib.make(ext, Ty::I64, {x}), ib.make(ext, Ty::I64, {y})});
                 if (uns) {
@@ -383,7 +396,7 @@ void expand_ovf(Function& f) {
                 set_opcode(i, Op::Ult);
                 set_operands(i, op == ovf_sub ? OpList{x, y} : OpList{ib.make(Op::Add, Ty::I64, {x, y}), x});
             } else if (op == ovf_mul) {
-                Inst* lo = ib.make(Op::Mul, Ty::I64, {x, y});
+                Inst* lo = same ? same : ib.make(Op::Mul, Ty::I64, {x, y});
                 Inst* hi = ib.make(Op::MulHS, Ty::I64, {x, y});
                 set_form(i, Op::Ne, {hi, ib.make(Op::Sar, Ty::I64, {lo, ib.constant(Ty::I64, 63)})});
             } else {

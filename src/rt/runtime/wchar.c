@@ -41,6 +41,11 @@ unsigned long wcslen(const int* s) { unsigned long n = 0; while (s[n]) n++; retu
 unsigned long wcsnlen(const int* s, unsigned long m) { unsigned long n = 0; while (n < m && s[n]) n++; return n; }
 int* wcschr(const int* s, int c) { for (;; s++) { if (*s == c) return (int*)s; if (!*s) return 0; } }
 int* wmemchr(const int* s, int c, unsigned long n) {
+#if defined(__aarch64__)
+  const unsigned* e = (const unsigned*)s + n;
+  const unsigned* p = __ftl_find_u32((const unsigned*)s, e, (unsigned)c);
+  return p == e ? 0 : (int*)p;
+#endif
   for (unsigned long i = 0; i < n; i++) if (s[i] == c) return (int*)(s + i);
   return 0;
 }

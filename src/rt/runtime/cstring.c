@@ -8,10 +8,16 @@ __attribute__((noinline, pure)) int __ftl_strcmp_rest(const char* a, const char*
 __attribute__((pure)) int strcmp(const char* a, const char* b) {
   int x, y;
 #define __FTL_STRCMP_BYTE(k) if (x = (unsigned char)a[k], y = (unsigned char)b[k], !x || x != y) return x - y;
+#if defined(__aarch64__)
+  __FTL_STRCMP_BYTE(0) __FTL_STRCMP_BYTE(1)
+  return __ftl_strcmp_rest(a, b);
+#else
   __FTL_STRCMP_BYTE(0) __FTL_STRCMP_BYTE(1) __FTL_STRCMP_BYTE(2) __FTL_STRCMP_BYTE(3)
   __FTL_STRCMP_BYTE(4) __FTL_STRCMP_BYTE(5) __FTL_STRCMP_BYTE(6) __FTL_STRCMP_BYTE(7)
   return __ftl_strcmp_rest(a + 8, b + 8);
+#endif
 }
+#if !defined(__aarch64__)
 __attribute__((noinline, pure)) int __ftl_strcmp_rest(const char* a, const char* b) {
   for (;;)
     if ((__builtin_ftl_isa() & 256) && ((unsigned long)a & 4095) <= 4064 && ((unsigned long)b & 4095) <= 4064) {
@@ -50,6 +56,7 @@ __attribute__((noinline, pure)) int strncmp(const char* a, const char* b, unsign
   }
   return 0;
 }
+#endif
 char* stpcpy(char* d, const char* s) {
   unsigned long k = strlen(s);
   memcpy(d, s, k + 1);
@@ -159,7 +166,14 @@ __attribute__((pure)) int memcmp(const void* a, const void* b, unsigned long n) 
   if (n >= 8) {
     unsigned long d = *(const unsigned long*)x ^ *(const unsigned long*)y;
     if (d) return __ftl_cmp_diff(x, y, d);
+#if defined(__aarch64__)
+    if (n >= 48) {
+      unsigned long k = (unsigned long)__ftl_mismatch32((const char*)x, (const char*)y, (long)n);
+      return k == n ? 0 : x[k] < y[k] ? -1 : 1;
+    }
+#else
     if (n >= 64 && (__builtin_ftl_isa() & 256)) return __ftl_cmp_bytes_long((const char*)x, (long)n, (const char*)y, (long)n);
+#endif
     unsigned long i = 8;
     for (; i + 8 < n; i += 8) {
       d = *(const unsigned long*)(x + i) ^ *(const unsigned long*)(y + i);

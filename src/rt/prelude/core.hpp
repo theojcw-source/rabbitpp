@@ -39,6 +39,16 @@ template <class T, class... C> constexpr const T& max(const T& a, const T& b, C.
   else return a < b ? b : a;
 }
 template <class T, class... C> constexpr T max(initializer_list<T> l, C... c) {
+#if defined(__aarch64__)
+  if constexpr (sizeof...(C) == 0 && is_arithmetic_v<T>) {
+    T r = l.b[0];
+    for (long k = 1; k < l.n; k++) {
+      T x = l.b[k];
+      r = r < x ? x : r;
+    }
+    return r;
+  }
+#endif
   const T* m = l.begin();
   for (const T* p = m; ++p < l.end();)
     if constexpr (sizeof...(C) != 0) m = (c(*m, *p), ...) ? p : m;
@@ -50,6 +60,16 @@ template <class T, class... C> constexpr const T& min(const T& a, const T& b, C.
   else return b < a ? b : a;
 }
 template <class T, class... C> constexpr T min(initializer_list<T> l, C... c) {
+#if defined(__aarch64__)
+  if constexpr (sizeof...(C) == 0 && is_arithmetic_v<T>) {
+    T r = l.b[0];
+    for (long k = 1; k < l.n; k++) {
+      T x = l.b[k];
+      r = x < r ? x : r;
+    }
+    return r;
+  }
+#endif
   const T* m = l.begin();
   for (const T* p = m; ++p < l.end();)
     if constexpr (sizeof...(C) != 0) m = (c(*p, *m), ...) ? p : m;

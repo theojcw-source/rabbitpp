@@ -1316,6 +1316,108 @@ bool sroa(Function& f, Sroa how) {
     return (split || how.promote) && promote_allocas(f);
 }
 
+bool widen_local_fields(Function& f) {
+    auto word = [](const Inst* i) { return i->op == Op::Alloca && (i->imm == 4 || i->imm == 8); };
+    if (none_of(f.blocks[0]->insts, word)) return false;
+    auto narrow = [&](const Inst* i) {
+        if (i->op != Op::Store || !is_int_ty(i->mem)) return false;
+        const Inst* a = i->ops[0];
+        while (a->op == Op::Add && a->ops[1]->is_const()) a = a->ops[0];
+        return word(a) && i64(ty_size(i->mem)) < a->imm;
+    };
+    if (none_of(f.blocks, [&](const Block* b) { return any_of(b->insts, narrow); })) return false;
+    LocalScan sc;
+    if (!scan_all_local_accesses(f, 4, sc, false)) return false;
+    enum : u8 { full_load = 1, narrow_store = 2, refused = 4 };
+    Vec<u8> seen(sc.n, 0);
+    for (const LocalScan::Access& x : sc.acc) {
+        u8& s = seen[x.a->id];
+        if (sc.bad[x.a->id] || (x.a->imm != 4 && x.a->imm != 8) || !is_int_ty(x.i->mem)) s |= refused;
+        else if (x.i->op == Op::Load && x.size == x.a->imm) s |= full_load;
+        else if (x.i->op == Op::Store && x.size < x.a->imm) s |= narrow_store;
+    }
+    auto widens = [&](const Inst* a) { return a && seen[a->id] == (full_load | narrow_store); };
+    if (none_of(sc.allocas, widens)) return false;
+    struct Field {
+        i32 at, size;
+        Inst* v;
+    };
+    UnorderedMap<Inst*, Vec<Field>> fields;
+    Vec<Inst*> written, out;
+    Replacer rp(f);
+    for (Block* b : f.blocks) {
+        auto local = [&](const Inst* i) {
+            if ((i->op != Op::Load && i->op != Op::Store) || usize(i->ops[0]->id) >= sc.n) return static_cast<Inst*>(nullptr);
+            Inst* a = sc.slot[i->ops[0]->id];
+            return widens(a) ? a : nullptr;
+        };
+        if (none_of(b->insts, local)) continue;
+        out.clear();
+        auto ob = IRBuilder(f).collect(b, out);
+        auto extended = [&](Inst* v, i32 size, bool sign, Ty ty) {
+            if (v->ty == Ty::I64 && size < 8) v = ob.make(Op::Trunc, Ty::I32, {v});
+            if (size == 1) v = ob.make(sign ? Op::SExt8 : Op::ZExt8, Ty::I32, {v});
+            if (size == 2) v = ob.make(sign ? Op::SExt16 : Op::ZExt16, Ty::I32, {v});
+            return v->ty != ty ? ob.make(sign ? Op::SExt : Op::ZExt, ty, {v}) : v;
+        };
+        auto flush = [&](Inst* a) {
+            Vec<Field>& fs = fields[a];
+            if (fs.empty()) return;
+            Ty w = a->imm == 8 ? Ty::I64 : Ty::I32;
+            u64 kept = a->imm == 8 ? ~0ull : UINT32_MAX;
+            Inst* sum = nullptr;
+            auto join = [&](Inst* v) { sum = sum ? ob.make(Op::Or, w, {sum, v}) : v; };
+            for (const Field& x : fs) {
+                kept &= ~(((1ull << (8 * x.size)) - 1) << (8 * x.at));
+                Inst* v = extended(x.v, x.size, false, w);
+                join(x.at ? ob.make(Op::Shl, w, {v, ob.constant(w, 8 * x.at)}) : v);
+            }
+            if (kept) join(ob.make(Op::And, w, {ob.load(w, w, a), ob.constant(w, i64(kept))}));
+            ob.store(w, a, sum);
+            fs.clear();
+        };
+        for (Inst* i : b->insts) {
+            Inst* a = local(i);
+            if (is_terminator(i->op))
+                for (Inst* x : written) flush(x);
+            if (!a) {
+                out.push_back(i);
+                continue;
+            }
+            Vec<Field>& fs = fields[a];
+            i32 at = i32(sc.off[i->ops[0]->id]), size = i32(ty_size(i->mem));
+            auto same = [&](const Field& x) { return x.at == at && x.size == size; };
+            auto overlaps = [&](const Field& x) { return x.at < at + size && at < x.at + x.size; };
+            if (i->op == Op::Store) {
+                if (size == a->imm) {
+                    fs.clear();
+                    if (size == 4) set_operand(i, 1, extended(i->ops[1], size, false, Ty::I32));
+                    out.push_back(i);
+                    continue;
+                }
+                erase_if(fs, [&](const Field& x) { return x.at >= at && x.at + x.size <= at + size; });
+                if (any_of(fs, overlaps)) flush(a);
+                if (!contains(written, a)) written.push_back(a);
+                fs.push_back({at, size, i->ops[1]});
+                continue;
+            }
+            auto hit = std::find_if(fs.begin(), fs.end(), same);
+            Inst* v = hit != fs.end() ? hit->v : nullptr;
+            if (!v) {
+                if (any_of(fs, overlaps)) flush(a);
+                Ty w = a->imm == 8 ? Ty::I64 : Ty::I32;
+                v = ob.load(w, w, a);
+                if (at) v = ob.make(Op::Shr, w, {v, ob.constant(w, 8 * at)});
+            }
+            rp.set(i, extended(v, size, i->mem_signed, i->ty));
+        }
+        b->set_insts(std::move(out));
+        written.clear();
+    }
+    rp.apply(f);
+    return promote_allocas(f);
+}
+
 static bool local_slot(const Inst* a, Ty mem) {
     if (a->op == Op::Alloca) return true;
     return a->op == Op::Add && a->ops[0]->op == Op::Alloca && a->ops[1]->is_const()
@@ -1602,16 +1704,17 @@ static void join_fwd_make_phi(Block* b, usize k, const Vec<Inst*>& vals) {
     bool back_edge_stores = false, missing = false;
     for (Block* p : b->preds) {
         Inst* v = join_fwd_value_at_end(t, p, b, l, at);
-        if (!v && (!header || p->rpo >= b->rpo || p->succs.size() != 1)) return false;
+        if (!v && (p->rpo >= b->rpo || p->succs.size() != 1)) return false;
+        if (!v && !header && (missing || arch_info.arch != Arch::A64)) return false;
         back_edge_stores |= v && p->rpo >= b->rpo && v->op != Op::Load
             && none_of(t.made, [v](auto& m) { return m.phi == v; });
         missing |= !v;
         vals.push_back(v);
     }
-    if (missing && (!back_edge_stores || join_fwd_traps_before(b, k))) return false;
+    if (missing && ((header && !back_edge_stores) || join_fwd_traps_before(b, k))) return false;
     if (!header)
         for (const Inst* v : vals) {
-            if (v->op != Op::Load || !v->block) continue;
+            if (!v || v->op != Op::Load || !v->block) continue;
             if (b->rpo - v->block->rpo > 64) return false;
             for (i32 r = v->block->rpo; r < b->rpo; ++r) {
                 const Block* x = f.blocks[r];

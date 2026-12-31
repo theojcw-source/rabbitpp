@@ -3313,6 +3313,8 @@ struct Preprocessor {
         else if (found && S_ISCHR(st.st_mode) && limit < 0)
             fatal(loc, "cannot #embed the device '{}' without limit(N)", path);
         if (FILE* f = found ? std::fopen(path.c_str(), "rb") : nullptr) {
+            struct stat opened;
+            String stamp = Track::on() && fstat(fileno(f), &opened) == 0 ? Track::read_stamp(opened) : String();
             char buf[65536];
             usize want = limit >= 0 && (!S_ISREG(st.st_mode) || !Track::on()) ? usize(limit) : ~usize{0};
             if (S_ISREG(st.st_mode) && st.st_size > 0)
@@ -3322,7 +3324,7 @@ struct Preprocessor {
                  && (n = std::fread(buf, 1, min(sizeof buf, want - bytes.size()), f)) > 0;)
                 bytes.append(buf, n);
             std::fclose(f);
-            Track::read(path, bytes);
+            Track::read(path, bytes, stamp);
         } else {
             fatal(loc, "'{}' file not found", path);
         }

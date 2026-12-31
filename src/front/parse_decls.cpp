@@ -5683,6 +5683,7 @@ void Parser::file_scope_asm() {
             if (fd < 0 || ::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
                 fatal(loc, "asm .incbin: cannot read '{}': {}", path,
                       fd < 0 ? std::strerror(errno) : S_ISDIR(st.st_mode) ? "it is a directory" : "not a regular file");
+            String stamp = Track::read_stamp(st);
             usize from = bytes.size(), n = from;
             bytes.resize(from + usize(st.st_size));
             for (ssize_t k; n < bytes.size() && (k = ::read(fd, bytes.data() + n, bytes.size() - n)) != 0;)
@@ -5691,7 +5692,7 @@ void Parser::file_scope_asm() {
             ::close(fd);
             bytes.resize(n);
             if (Track::on())
-                Track::read(path, StringView(reinterpret_cast<const char*>(bytes.data()) + from, n - from));
+                Track::read(path, StringView(reinterpret_cast<const char*>(bytes.data()) + from, n - from), stamp);
             Vec<StringView> sc = asm_split(trim(arg), ',');
             u64 skip = sc.size() > 1 ? number(sc[1]) : 0, count = sc.size() > 2 ? number(sc[2]) : 0;
             if (skip <= n - from && count == 0) count = n - from - skip;

@@ -66,7 +66,11 @@ template <class It> using __ftl_rev_it = reverse_iterator<It>;
 template <class T> constexpr __ftl_rev<T> __ftl_make_rev(T* p) { return __ftl_rev<T>(p); }
 inline bool __ftl_sv_eq(const char* a, long an, const char* b, long bn) {
   if (an != bn) return false;
+#if defined(__aarch64__)
+  if (bn >= 32) return __ftl_memeq32(a, b, bn);
+#else
   if ((__builtin_ftl_isa() & 256) && bn >= 32) return __ftl_memeq32(a, b, bn);
+#endif
   if (bn >= 8) {
     if (bn > 16) return __ftl_memeq_long(a, b, bn);
     unsigned long a0, b0, a1, b1;
@@ -80,6 +84,17 @@ inline long __ftl_sv_rfind(const char* h, long n, const char* t, long m, long po
   if (m > n) return -1;
   if (pos < 0 || pos > n - m) pos = n - m;
   if (m == 0) return pos;
+#if defined(__aarch64__)
+  if (!__builtin_is_constant_evaluated()) {
+    for (long i = pos; i >= 0; i--) {
+      const char* r = (const char*)memrchr(h, (unsigned char)t[0], (unsigned long)(i + 1));
+      if (!r) return -1;
+      i = r - h;
+      if (__ftl_memeq(r, t, m)) return i;
+    }
+    return -1;
+  }
+#endif
   for (long i = pos; i >= 0; i--)
     if (h[i] == t[0] && __ftl_memeq(h + i, t, m)) return i;
   return -1;
@@ -116,9 +131,18 @@ long __ftl_sv_find_bits(const char* h, long n, const char* set, long m, long pos
   return -1;
 }
 long __ftl_sv_find_of(const char* h, long n, const char* set, long m, long pos, bool in, bool fwd) {
-  if ((__builtin_ftl_isa() & 256) && in && m >= 1 && m <= 4) {
+#if defined(__aarch64__)
+  if (in && m >= 1 && m <= 4)
+#else
+  if ((__builtin_ftl_isa() & 256) && in && m >= 1 && m <= 4)
+#endif
+  {
     if (fwd) return pos < 0 || pos >= n ? -1 : __ftl_find_any32(h, pos, n, set, m);
+#if defined(__aarch64__)
+    return n < 1 ? -1 : __ftl_rfind_any32(h, pos < 0 || pos >= n ? n - 1 : pos, set, m);
+#else
     if (n >= 128 && (pos < 0 || pos >= 127)) return __ftl_rfind_any32(h, pos < 0 || pos >= n ? n - 1 : pos, set, m);
+#endif
   }
   if (in && !fwd && m >= 1 && m <= 4) {
     char a = set[0], b = set[m > 1 ? 1 : 0], c = set[m > 2 ? 2 : 0], d = set[m - 1];

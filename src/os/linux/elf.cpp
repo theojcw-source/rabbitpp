@@ -175,6 +175,7 @@ struct SymbolData {
     for (auto& r : img.relocs) {
         if (r.kind != RelocKind::Abs32 && r.kind != RelocKind::Rel32 && r.kind != RelocKind::TpOff32
             && r.kind != RelocKind::A64MovAbs32 && r.kind != RelocKind::ImageOff32
+            && r.kind != RelocKind::A64Adr21 && r.kind != RelocKind::A64Literal19
             && r.kind != RelocKind::A64MovTpOff32 && r.kind != RelocKind::A64AdrPage21
             && r.kind != RelocKind::A64TpSub12)
             continue;
@@ -428,6 +429,14 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                 if (r.kind == RelocKind::A64MovAbs32 && addr > 0xffffffff) fatal("data segment too large for absolute addressing");
                 patch_or(r.at, (v & 0xFFFF) << 5);
                 patch_or(r.at + 4, (v >> 16) << 5);
+                break;
+            }
+            case RelocKind::A64Adr21:
+            case RelocKind::A64Literal19: {
+                i64 off = i64((r.is_string ? str_addr[r.index] : glob_addr[r.index]) + u64(r.addend)) - i64(image_base + text_off + r.at);
+                if (off >= (i64{1} << 20) || off < -(i64{1} << 20)) fatal("internal: data too far for adr");
+                if (r.kind == RelocKind::A64Literal19 && (off & 3)) fatal("internal: a misaligned literal");
+                patch_or(r.at, u32(off & 3) << 29 | (u32(off >> 2) & 0x7FFFF) << 5);
                 break;
             }
             case RelocKind::A64TpSub12: {

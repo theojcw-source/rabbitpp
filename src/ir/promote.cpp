@@ -138,12 +138,14 @@ class Promoter {
                 }
                 auto on_every_trip = [&](const Inst* x) { return dominates_all(x->block, latches); };
                 bool hot = any_of(group, on_every_trip);
+                bool reread = target_has_neon && !stored && dom_access && hot && !in_local_slot && group.size() >= 2;
                 if (!ok || (early_ && loaded) || (in_local_slot && (!one_entry || !loaded))
                     || (!hot && group.size() < 4)
                     || (group.size() < 2 && !(hot && !loaded) && !(hot && in_local_slot && !stored))
-                    || (!in_local_slot && (!stored || (loaded && !dom_access) || !dom_store)))
+                    || (!in_local_slot && !reread && (!stored || (loaded && !dom_access) || !dom_store)))
                     continue;
                 for (Inst* x : mem) {
+                    if (reread && x->op == Op::Load) continue;
                     if (!same(x) && may_clobber(x, a, ty_size(i->mem), tb, sinks)) {
                         if (x->op == Op::Load) {
                             through = true;
@@ -410,6 +412,7 @@ class Promoter {
             bool in_elem =
                 within(fa.off, i64(w), 0, S) && within(fb.off, i64(wb), 0, S);
             if (in_elem && (distinct_index(fa.idx, fb.idx) || distinct_index(fb.idx, fa.idx))) return false;
+            if (target_has_neon && in_elem && (fa.off + i64(w) <= fb.off || fb.off + i64(wb) <= fa.off)) return false;
             if (fa.idx == fb.idx && !(fa.off < fb.off + i64(wb) && fb.off < fa.off + i64(w)))
                 return false;
         }

@@ -96,6 +96,14 @@ class Asm {
     usize last_abs_disp = SIZE_MAX;
     bool rip_rel = false;
     bool last_abs_rip = false;
+    bool keep_flags = false;
+    usize moves_from = 0, moves_to = SIZE_MAX;
+    void note_move(u8 op, usize at) {
+        if ((op & 0xFC) != 0x88 && op != 0x8D) return;
+        if (moves_to != at) moves_from = at;
+        moves_to = here();
+    }
+    [[nodiscard]] bool flags_held(usize end) const { return end == here() || (moves_to == here() && moves_from <= end); }
     Mem stored;
     usize stored_end = SIZE_MAX;
     Mem xstored;
@@ -138,11 +146,14 @@ class Asm {
         for (u8 o : opcode) out[n++] = o;
         out[n++] = u8(0xC0 | ((reg & 7) << 3) | (rm & 7));
         code.commit(n);
+        note_move(*opcode.begin(), here() - n);
     }
     void rm(InitList<u8> opcode, int reg, const Mem& m, bool w, bool byte_reg = false, int prefix = -1) {
         if (opcode.size() == 1 && (*opcode.begin() | 1) == 0x87) [[unlikely]]
             fatal("internal: xchg with a memory operand outside an atomic");
+        usize at = here();
         rm_any(opcode, reg, m, w, byte_reg, prefix);
+        note_move(*opcode.begin(), at);
     }
     void atomic_xchg(int reg, const Mem& m, int size) {
         rm_any({u8(size == 1 ? 0x86 : 0x87)}, reg, m, size == 8, size == 1, size == 2 ? 0x66 : -1);
@@ -193,6 +204,7 @@ class Asm {
         n += 2 + sib;
         std::memcpy(out + n, &m.disp, 4);
         code.commit(n + (mod == 2 ? 4 : mod));
+        note_move(op, here() - n - (mod == 2 ? 4 : mod));
     }
     void modrm_mem(int reg, const Mem& m) {
         int b = m.base, x = m.index;
@@ -273,7 +285,7 @@ class Asm {
     }
     void mov_ri(Reg d, i64 imm, bool w) {
         if (!w || (imm >= 0 && imm <= 0xffffffffLL)) {
-            if (imm == 0) {
+            if (imm == 0 && !keep_flags) {
                 rr({0x31}, d, d, false);
                 return;
             }

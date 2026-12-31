@@ -10,7 +10,7 @@
 
 namespace Ftl::Track {
 
-enum Kind : char { Read = 'R', Probe = 'P', Canon = 'C', Dir = 'D' };
+enum Kind : char { Read = 'R', Probe = 'P', Canon = 'C', Dir = 'D', File = 'F' };
 
 struct Entry {
     Kind kind;
@@ -18,9 +18,8 @@ struct Entry {
     String value;
 };
 
-inline String stat_sig(const char* path, bool settled) {
-    struct stat st;
-    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return "";
+inline String stat_sig(const struct stat& st, bool settled) {
+    if (!S_ISREG(st.st_mode)) return "";
     i64 m = i64(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
     i64 c = i64(st.st_ctim.tv_sec) * 1000000000 + st.st_ctim.tv_nsec;
     if (settled) {
@@ -31,6 +30,11 @@ inline String stat_sig(const char* path, bool settled) {
     }
     return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":"
         + std::to_string(m) + ":" + std::to_string(c);
+}
+
+inline String stat_sig(const char* path, bool settled) {
+    struct stat st;
+    return stat(path, &st) == 0 ? stat_sig(st, settled) : String();
 }
 
 struct Recorder {
@@ -54,6 +58,17 @@ inline void add(Kind k, StringView path, String value) {
     if (fresh) r->entries.push_back({k, String(path), std::move(value)});
     else if (r->entries[it->second].value != value && !r->uncacheable)
         r->uncacheable = "an input changed while it was read";
+}
+
+inline String file_identity(const struct stat& st, String* observed = nullptr) {
+    if (S_ISDIR(st.st_mode)) return {};
+    String id = std::to_string(st.st_dev) + ':' + std::to_string(st.st_ino);
+    if (observed) *observed = st.st_nlink > 1 ? id : String("f");
+    return id;
+}
+inline String file_identity(const char* path, String* observed = nullptr) {
+    struct stat st;
+    return stat(path, &st) == 0 ? file_identity(st, observed) : String();
 }
 
 inline String probe_value(const char* path) {
@@ -82,13 +97,14 @@ inline String dir_value(const char* path) {
 }
 
 inline bool on() { return recorder != nullptr; }
-inline String read_value(StringView path, StringView bytes) {
-    String v = hash128(bytes).hex(), sig = stat_sig(String(path).c_str(), true);
-    if (!sig.empty()) v += "@" + sig;
+inline String read_stamp(const struct stat& st) { return on() ? stat_sig(st, true) : String(); }
+inline String read_value(StringView bytes, StringView stamp) {
+    String v = hash128(bytes).hex();
+    if (!stamp.empty()) v += '@', v += stamp;
     return v;
 }
-inline void read(StringView path, StringView bytes) {
-    if (on()) add(Read, path, read_value(path, bytes));
+inline void read(StringView path, StringView bytes, StringView stamp = {}) {
+    if (on()) add(Read, path, read_value(bytes, stamp));
 }
 inline void probe(const String& path) {
     if (on()) add(Probe, path, probe_value(path.c_str()));

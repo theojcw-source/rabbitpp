@@ -27,12 +27,12 @@ constexpr Ty ptr_mem_ty = target_ptr_size == 4 ? Ty::I32 : Ty::I64;
     X(MulHS) X(MulHU) X(Rotl) X(Bswap) X(Clz) X(Ctz) X(Popcnt)                                     \
     X(Neg) X(Not)                                                                                 \
     X(Eq) X(Ne) X(Slt) X(Sle) X(Sgt) X(Sge) X(Ult) X(Ule) X(Ugt) X(Uge)                           \
-    X(FAdd) X(FSub) X(FMul) X(FDiv) X(FNeg) X(FSqrt) X(FFma) X(FMin) X(FMax) X(FRound) X(FAbs) X(FCopySign) \
+    X(FAdd) X(FSub) X(FMul) X(FDiv) X(FNeg) X(FSqrt) X(FFma) X(FMin) X(FMax) X(FRound) X(FAbs) X(FCopySign) X(FMinNum) X(FMaxNum) \
     X(FEq) X(FNe) X(FLt) X(FLe) X(FGt) X(FGe)                                                     \
     X(SExt) X(ZExt) X(Trunc) X(SExt8) X(ZExt8) X(SExt16) X(ZExt16) X(SIToF) X(UIToF) X(FToSI)     \
     X(FRound32) X(FExt) X(FTrunc) X(Bitcast)                                                      \
     X(Select) X(Call) X(Syscall) X(Phi) X(MemCopy) X(Splat) X(VSad) X(VPack) X(VLane) X(VOp) X(VToInt) X(VMem) \
-    X(VConst) X(GOp) X(Ovf) X(CallHi)                                                                  \
+    X(VConst) X(GOp) X(Ovf) X(CallHi) X(AddC) X(SubB) X(Carry)                                                                  \
     X(Br) X(CondBr) X(Switch) X(Ret) X(Unreachable)
 
 enum class Op : u8 {
@@ -43,10 +43,11 @@ enum class Op : u8 {
 
 const char* op_name(Op op);
 constexpr i64 ovf_add = 0, ovf_sub = 1, ovf_mul = 2, ovf_unsigned = 4;
+constexpr i64 carry_looped = 1, carry_seed = 2;
 constexpr Op ovf_arith(i64 imm) { return (imm & 3) == ovf_add ? Op::Add : (imm & 3) == ovf_sub ? Op::Sub : Op::Mul; }
 
 enum class VToIntKind : u8 {MoveMaskB, MoveMaskPs, MoveMaskPd, Low64, Low32, LowF32, LowF64, CvtSs32, CvtSs64,
-    CvtSd32, CvtSd64, Extract, PTestZ, PTestC, PTestNzc};
+    CvtSd32, CvtSd64, Extract, PTestZ, PTestC, PTestNzc, SumLanes32, SumLanes32To64};
 constexpr i64 vtest_ps = 32, vtest_pd = 64, vtest_lane_mask = vtest_ps | vtest_pd;
 enum class GOpKind : u8 { Crc32, Pdep, Pext, Bzhi, Bextr, Lzcnt };
 constexpr i64 splat_low_zero = 1, splat_low_any = 2;
@@ -256,6 +257,7 @@ struct alignas(64) Block {
     bool hint_cold : 1 = false;
     bool vector_loop : 1 = false;
     bool in_handler : 1 = false;
+    bool short_tail : 1 = false;
     bool lane_rest : 1 = false;
     bool likely_case : 1 = false;
     i16 loop_depth = 0;
@@ -471,6 +473,7 @@ struct Function {
     GlobalUses global_uses;
     Vec<Function*> lowered_callees;
     ThinVec<Inst*> calls;
+    ThinVec<const Function*> codegen_after;
     ThinVec<u8> no_capture;
     void* code = nullptr;
     void* memo = nullptr;
@@ -529,6 +532,7 @@ struct Function {
     bool always_inline = false;
     bool raises_isa = false;
     bool byte_loop = false;
+    bool may_hang = true;
     u32 inline_id = ~0u;
     bool o0_vector = false;
     bool calls_setjmp = false;
@@ -609,7 +613,7 @@ struct Function {
     }
 };
 #ifndef FTL_CHECKED
-static_assert(sizeof(void*) != 8 || sizeof(Function) == 480 + sizeof(String), "Function: 504 bytes (ftlc)");
+static_assert(sizeof(void*) != 8 || sizeof(Function) == 496 + sizeof(String), "Function: 520 bytes (ftlc)");
 #endif
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Inst*) { return usize(f.next_id); }
 [[nodiscard, gnu::always_inline]] inline usize id_count(const Function& f, const Block*) { return f.blocks.size(); }

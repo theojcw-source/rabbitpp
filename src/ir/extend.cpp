@@ -950,11 +950,14 @@ bool split_chain_sign_loads(Function& f) {
 }
 
 bool drop_undemanded_extensions(Function& f) {
+    auto extends = [](const Inst* o) {
+        return o->op == Op::ZExt8 || o->op == Op::ZExt16 || (target_has_neon && (o->op == Op::SExt8 || o->op == Op::SExt16));
+    };
     bool any = false;
     for (const Inst* u : insts_of(f))
         if (u->op == Op::Phi || u->op == Op::Shl || u->op == Op::Shr || u->op == Op::Sar || u->op == Op::Xor
             || u->op == Op::Or || u->op == Op::Add || u->op == Op::Sub || u->op == Op::Mul)
-            for (const Inst* o : u->ops) any |= o->op == Op::ZExt8 || o->op == Op::ZExt16;
+            for (const Inst* o : u->ops) any |= extends(o);
     if (!any) return false;
     usize n = usize(f.next_id);
     Vec<u64> dem(n, 0);
@@ -972,6 +975,8 @@ bool drop_undemanded_extensions(Function& f) {
             case Op::Add: case Op::Sub: case Op::Mul: case Op::Neg: return below(d) & F;
             case Op::ZExt8: return d & 0xff;
             case Op::ZExt16: return d & 0xffff;
+            case Op::SExt8: return !target_has_neon ? F : d ? 0xff : 0;
+            case Op::SExt16: return !target_has_neon ? F : d & ~0xffffull ? 0xffff : d;
             case Op::ZExt: return d & 0xffffffffull;
             case Op::Select: return j == 0 ? F : d & F;
             case Op::Shl: {
@@ -1003,7 +1008,7 @@ bool drop_undemanded_extensions(Function& f) {
             Inst* o = u->ops[j];
             usize id = usize(o->id);
             if (id >= n || (o->ty != Ty::I32 && o->ty != Ty::I64)) continue;
-            if (first && (o->op == Op::ZExt8 || o->op == Op::ZExt16)) cand.push_back({u, j});
+            if (first && extends(o)) cand.push_back({u, j});
             u64 r = reads(u, j, d);
             if ((dem[id] | r) == dem[id]) continue;
             dem[id] |= r;
@@ -1026,13 +1031,16 @@ bool drop_undemanded_extensions(Function& f) {
     bool changed = false;
     for (auto [u, j] : cand) {
         Inst* e = u->ops[j];
-        if ((e->op != Op::ZExt8 && e->op != Op::ZExt16) || e->ops[0]->ty != e->ty) continue;
-        u64 keep = e->op == Op::ZExt8 ? 0xff : 0xffff;
+        if (!extends(e) || e->ops[0]->ty != e->ty) continue;
+        u64 keep = e->op == Op::ZExt8 || e->op == Op::SExt8 ? 0xff : 0xffff;
         if (reads(u, j, dem[u->id]) & ~keep) continue;
         u->nsw = false;
         set_operand(u, j, e->ops[0]);
         changed = true;
     }
+    if (changed && target_has_neon)
+        for (Inst* i : insts_of(f))
+            if (i->nsw && usize(i->id) < n && dem[i->id] <= 0xffff) i->nsw = false, touch(i);
     if (changed) eliminate_dead_code(f);
     return changed;
 }

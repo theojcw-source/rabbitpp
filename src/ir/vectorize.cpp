@@ -14,6 +14,68 @@ namespace {
 
 constexpr int unroll = 2;
 
+struct RestLoop {
+    Block *body, *trip, *apart, *full;
+};
+static bool shares_checks(const Function& f, const CountedLoop& c, const RestLoop* r) {
+    if (!r || c.pre->succs.size() != 1 || !contains(c.pre->preds, r->trip) || !contains(c.pre->preds, r->full)
+        || (r->apart && !contains(c.pre->preds, r->apart)))
+        return false;
+    for (const Block* b : f.blocks)
+        for (const Inst* i : b->insts)
+            for (const Inst* o : i->ops)
+                if (o->op == Op::Phi && o->block == c.pre && (i->op != Op::Phi || b != c.body)) return false;
+    return true;
+}
+static void add_scalar_entry(Block* b, Block* from, usize like) {
+    b->preds.push_back(from);
+    for (Inst* phi : b->phis()) add_operand(phi, phi->ops[like]);
+}
+static void skip_rest(const CountedLoop& c, Block* from) {
+    usize k = pred_index(c.pre, from);
+    c.body->preds.push_back(from);
+    for (Inst* phi : c.body->phis()) {
+        Inst* o = phi->ops[c.pre_idx];
+        add_operand(phi, o->op == Op::Phi && o->block == c.pre ? o->ops[k] : o);
+    }
+    remove_pred(c.pre, from);
+    from->succs.replace(c.pre, c.body);
+}
+
+static void enter_rest(Function& f, const CountedLoop& c, Block* full, Block* g, Block* v, Block* m, i64 least) {
+    Block *h = c.pre, *b = c.body;
+    usize from = pred_index(h, full), like = pred_index(b, g);
+    Inst* t = h->terminator();
+    IRBuilder hb = IRBuilder(f).before_terminator(h);
+    Inst* left = hb.make(Op::Sub, Ty::I64, {c.bound, c.start});
+    Inst* enough = hb.make(Op::Sge, Ty::I32, {left, hb.entry_const(Ty::I64, least)});
+    set_form(t, Op::CondBr, {enough});
+    h->succs = {g, b};
+    add_scalar_entry(b, h, like);
+    remove_pred(b, g);
+    set_form(g->terminator(), Op::Br, {});
+    g->succs = {v};
+    Vec<Pair<Inst*, Inst*>> at;
+    for (Inst* p : h->phis()) {
+        Inst* x = f.new_inst(Op::Phi, p->ty);
+        x->mem = p->mem;
+        x->ops.push_back(p), x->ops.push_back(p->ops[from]);
+        at.push_back({p, x});
+    }
+    for (Block* k : {g, v, m})
+        for (Inst* i : k->insts)
+            for (usize n = 0; n < i->ops.size(); ++n)
+                for (auto [p, x] : at)
+                    if (i->ops[n] == p) {
+                        set_operand(i, n, x);
+                        break;
+                    }
+    for (usize n = 0; n < at.size(); ++n) g->insert_at(n, at[n].second);
+    g->preds.push_back(full);
+    full->succs.replace(h, g);
+    remove_pred(h, full);
+}
+
 static void pair_vector_accesses(Block* v) {
     auto place = [](const Inst* i) -> Pair<const Inst*, i64> {
         const Inst* a = i->ops[0];
@@ -69,13 +131,15 @@ static Inst* guard_walk(Function& f, Block* g, const CountedLoop& c, Inst* ok) {
     return address ? ok : guard_trip_wrap(f, g, ok, c.bound, c.start);
 }
 
+i64 extension_bytes(const Inst* i) { return i->op == Op::ZExt8 || i->op == Op::SExt8 ? 1 : i->op == Op::ZExt16 || i->op == Op::SExt16 ? 2 : 0; }
+
 class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     friend LoopDriver<FloatVectorizer>;
     static constexpr const char* facts_name = "float lanes";
 
    public:
-    FloatVectorizer(Function& f, bool wide, bool zmm, bool fma, Vec<Block*>* rest = nullptr, bool single = false)
-        : f_(f), wide_(wide), zmm_(zmm), fma_(fma), single_(single), rest_(rest) {}
+    FloatVectorizer(Function& f, bool wide, bool zmm, bool fma, Vec<RestLoop>* rest = nullptr, const RestLoop* whole = nullptr)
+        : f_(f), wide_(wide), zmm_(zmm), fma_(fma), single_(whole), rest_(rest), whole_(whole) {}
 
    private:
     static i64 cmppd_pred(Op op, bool negated) {
@@ -95,9 +159,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     int unroll_ = unroll;
     i64 shift_ = 3;
     bool wide_, zmm_, fma_, single_;
-    Vec<Block*>* rest_;
+    Vec<RestLoop>* rest_;
+    const RestLoop* whole_;
     Ty vt_ = Ty::None;
-    bool f32_ = false;
+    bool f32_ = false, mixed_ = false;
     bool unsigned_ = false;
     bool walk_ = false;
     bool rev_ = false;
@@ -138,6 +203,9 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     static bool is_small(const Inst* i) {
         return target_has_neon && i->op == Op::Load && i->ty == Ty::I32 && (i->mem == Ty::I8 || i->mem == Ty::I16);
     }
+    static bool unsigned_source(const Inst* i) {
+        return target_has_neon && i->op == Op::ZExt && i->ty == Ty::I64 && i->ops[0]->op == Op::Load && i->ops[0]->mem == Ty::I32;
+    }
     static bool small_source(const Inst* i) {
         bool ext = (i->op == Op::ZExt || i->op == Op::SExt) && i->ty == Ty::I64;
         return ext ? is_small(i->ops[0]) && (i->op == Op::SExt || !i->ops[0]->mem_signed) : is_small(i);
@@ -146,12 +214,56 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         IndexAddr d = decompose(a, iv, body);
         return target_has_neon && f32_ && !walk_ && !rev_ && d.take(d.fwd(shift), base);
     }
+    static bool is_choice(Op op) { return op == Op::FMin || op == Op::FMax || op == Op::FMinNum || op == Op::FMaxNum; }
+    struct ShortStore {
+        const Inst *store, *ext, *conv;
+        Inst* x;
+        bool cut, uns;
+        const Inst *low = nullptr, *high = nullptr;
+    };
+    Vec<ShortStore> shorts_;
+    void find_short_stores(const Block* b) {
+        shorts_.clear();
+        if constexpr (!target_has_neon) return;
+        for (const Inst* i : b->insts) {
+            if (i->op != Op::Store || (i->mem != Ty::I8 && i->mem != Ty::I16)) continue;
+            const Inst *v = i->ops[1], *e = nullptr;
+            if (extension_bytes(v) >= i64(ty_size(i->mem))) e = v, v = v->ops[0];
+            if (v->op != Op::FToSI || v->ty != Ty::I32 || v->block != b || uses_in(b, v) != 1 || (e && (e->block != b || uses_in(b, e) != 1))) continue;
+            ShortStore n{i, e, v, v->ops[0], false, false};
+            const Inst *p = n.x, *q = p->ops.size() == 2 ? p->ops[1] : nullptr;
+            if (q && ((p->op == Op::FMax && q->op == Op::FMin) || (p->op == Op::FMin && q->op == Op::FMax)) && p->ops[0]->op == Op::FConst
+                && q->ops[0]->op == Op::FConst && p->block == b && q->block == b && uses_in(b, p) == 1 && uses_in(b, q) == 1) {
+                f64 lo = p->ops[0]->fimm, hi = q->ops[0]->fimm, half = f64(i64{1} << (8 * ty_size(i->mem) - 1));
+                if (p->op == Op::FMin) std::swap(lo, hi);
+                n.uns = lo == 0 && hi == 2 * half - 1;
+                if (n.uns || (lo == -half && hi == half - 1)) n.cut = true, n.low = p, n.high = q, n.x = q->ops[1];
+            }
+            shorts_.push_back(n);
+        }
+    }
+    const ShortStore* short_part(const Inst* i) const {
+        for (const ShortStore& n : shorts_)
+            if (i == n.ext || i == n.conv || i == n.low || i == n.high) return &n;
+        return nullptr;
+    }
+    const ShortStore* short_store(const Inst* i) const {
+        for (const ShortStore& n : shorts_)
+            if (i == n.store) return &n;
+        return nullptr;
+    }
     bool int_lanes() const { return target_has_neon && !f32_ && !walk_ && !rev_; }
+    static bool extreme(Op op) { return target_has_neon && (op == Op::FMinNum || op == Op::FMaxNum); }
+    bool is_ramp(const Inst* i, const Inst* iv) const {
+        if (i->op == Op::Add && i->ops[1]->is_const()) i = i->ops[0];
+        return i->op == Op::Trunc && i->ty == Ty::I32 && i->ops[0] == iv && vt_ == Ty::V256 && !walk_ && !rev_ && !arms_.arm
+            && any_of(iv->block->insts, [](const Inst* x) { return x->ty == Ty::F32 || x->ty == Ty::F64; });
+    }
     bool match_sum(Inst* phi, Block* b, const CountedLoop& c) {
         Inst* u = phi->ops[c.back_idx];
         Inst* a = f32_ && u->op == Op::FRound32 ? u->ops[0] : u;
-        if (arms_.arm || zmm_ || phi->ty != Ty::F64 || u->block != b || a->block != b || a->op != Op::FAdd
-            || (a != u) != f32_ || (a->ops[0] == phi) == (a->ops[1] == phi))
+        if (arms_.arm || zmm_ || phi->ty != Ty::F64 || u->block != b || a->block != b || (a->op != Op::FAdd && !extreme(a->op))
+            || ((a != u) != f32_ && !extreme(a->op)) || (extreme(a->op) && unroll_ != unroll) || (a->ops[0] == phi) == (a->ops[1] == phi))
             return false;
         sums_.push_back({phi, a, u, a->ops[a->ops[0] == phi ? 1 : 0]});
         return true;
@@ -237,8 +349,16 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
    private:
     bool match(Block* b, CountedLoop& c) {
         clear_offsets();
+        mixed_ = false;
         bool ok = match_offsets(b, c);
         if (!ok) undo_offsets(b);
+        if (!ok && target_has_neon && !arms_.arm && !single_
+            && any_of(b->insts, [](const Inst* i) { return (i->op == Op::Load || i->op == Op::Store) && i->mem == Ty::F32; })) {
+            const char* why = refused_;
+            const Inst* at = refused_at_;
+            mixed_ = true;
+            if (!(ok = match_offsets(b, c))) undo_offsets(b), refused_ = why, refused_at_ = at;
+        }
         return ok;
     }
     bool match_offsets(Block* b, CountedLoop& c) {
@@ -253,7 +373,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         bool floats = false, f32 = false;
         for (Inst* i : b->insts)
             if ((i->op == Op::Load || i->op == Op::Store) && (i->mem == Ty::F32 || i->mem == Ty::F64)) {
-                floats = true, f32 = i->mem == Ty::F32;
+                floats = true, f32 = i->mem == Ty::F32 && !mixed_;
                 break;
             }
         if (!arms_.arm && floats) offset_addresses(b, c);
@@ -269,6 +389,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 for (Inst* l : b->insts) rmw |= l->op == Op::Load && l->ops[0] == i->ops[0];
         }
         if (rmw && !carried && !target_has_neon) unroll_ = 1;
+        if (target_has_neon && std::ranges::count(b->insts, Op::Load, &Inst::op) > 12) unroll_ = 1;
         set_lanes(f32);
         bool short_trip = c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < steps_;
         if (short_trip && unroll_ > 1) unroll_ = 1, set_lanes(f32);
@@ -286,8 +407,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
         refused_ = "an operation or access without a float lane form (accesses: a[i] of the lane type)";
         Ty mem = f32 ? Ty::F32 : Ty::F64;
         auto indexed = [&](Inst* a, Inst** base) { return address(a, c.iv, b, base); };
+        find_short_stores(b);
+        if (!shorts_.empty() && (!f32 || walk_ || rev_ || unroll_ != unroll || arms_.arm)) return false;
         InstMap<u8> rounded_to_float(f_);
-        InstMap<u8> int32_lane(f_);
+        InstMap<u8> int32_lane(f_), int64_lane(f_), narrowed(f_);
         InstMap<u8> abs_piece(f_), uses(f_);
         bool any_abs = false;
         for (Inst* i : b->insts) {
@@ -305,21 +428,40 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 if (abs_piece[i] && uses[i] != 1) return false;
         }
         if constexpr (!target_has_x86_vector_ops)
-            if ((!target_has_neon && (rev_ || any_abs)) || arms_.arm || !counts_.empty() || (!target_has_neon && !sums_.empty())) return false;
+            if ((!target_has_neon && (rev_ || any_abs)) || (arms_.arm && (!target_has_neon || arms_.both)) || !counts_.empty()
+                || (!target_has_neon && !sums_.empty()))
+                return false;
         auto vec_or_invariant = [&](Inst* v) {
             return vec[v] || ((!local[v] || is_uni(v)) && v->ty == Ty::F64 && (!f32 || is_float_exact(v)));
         };
         for (Inst* i : b->insts) {
             if (i == c.iv || i == c.next || i == cmp || i == t || arm_of(i) == 4) continue;
             refused_at_ = i;
+            if (short_part(i)) continue;
+            if (const ShortStore* n = short_store(i)) {
+                Inst *base, *from;
+                if (!vec[n->x] || !small_address(i->ops[0], c.iv, b, i->mem == Ty::I16, &base)) return false;
+                for (usize k = b->index_of(i); k < b->insts.size(); ++k)
+                    if (Inst* l = b->insts[k]; l->op == Op::Load
+                        && (is_small(l) ? small_address(l->ops[0], c.iv, b, l->mem == Ty::I16, &from) : indexed(l->ops[0], &from)) && from == base)
+                        return false;
+                stores_.push_back(i);
+                continue;
+            }
+            if (target_has_neon && arm_of(i) && (i->op == Op::Load || i->op == Op::Store)) return false;
             if constexpr (!target_has_x86_vector_ops)
                 if ((i->op != Op::Shl && i->op != Op::Add && i->op != Op::Sub && !(f32 && i->op == Op::FRound32) && !sum_part(i)
-                     && !(int_lanes() && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::SIToF))
-                     && !abs_piece[i] && !(any_abs && (i->op == Op::Bitcast || i->op == Op::FExt))
-                     && !(f32 && target_has_neon && (i->op == Op::FExt || i->op == Op::FTrunc || i->op == Op::SIToF || i->op == Op::FToSI || small_source(i)))
-                     && !target_vector_op(i->op, f32 ? Ty::V128 : Ty::V2F64, mem))
-                    || (i->op == Op::Load && (i->ty != Ty::F64 || i->mem != mem) && !(target_has_neon && (i->mem == Ty::I32 || (f32 && small_source(i)))))
-                    || (i->op == Op::Store && i->mem != mem && !(target_has_neon && f32 && i->mem == Ty::I32)))
+                        && !(int_lanes() && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::SIToF || (mixed_ && i->op == Op::FRound32)))
+                        && !(f32 && target_has_neon && i->op == Op::Trunc) && !(arms_.arm && (is_fcompare(i->op) || i->op == Op::Select))
+                        && !abs_piece[i] && !(any_abs && (i->op == Op::Bitcast || i->op == Op::FExt))
+                        && !(f32 && target_has_neon
+                            && (i->op == Op::FExt || i->op == Op::FTrunc || i->op == Op::SIToF || i->op == Op::FToSI || small_source(i)
+                                || unsigned_source(i)))
+                        && !target_vector_op(i->op, f32 ? Ty::V128 : Ty::V2F64, mem))
+                    || (i->op == Op::Load && (i->ty != Ty::F64 || i->mem != mem)
+                        && !(
+                            target_has_neon && (i->mem == Ty::I32 || i->mem == Ty::I64 || (mixed_ && i->mem == Ty::F32) || (f32 && small_source(i)))))
+                    || (i->op == Op::Store && i->mem != mem && !(target_has_neon && ((f32 && i->mem == Ty::I32) || (mixed_ && i->mem == Ty::F32)))))
                     return false;
             if (count_part(i)) {
                 if (i->op >= Op::FEq && i->op <= Op::FGe
@@ -345,8 +487,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     return false;
                 continue;
             }
-            if (int_lanes() && (int_lane_op(i) || (i->op == Op::Trunc && i->ops[0] == c.iv && i->ty == Ty::I32))) {
-                if (i->op != Op::Trunc) {
+            if (is_ramp(i, c.iv) || (int_lanes() && (int_lane_op(i) || (i->op == Op::Trunc && i->ops[0] == c.iv && i->ty == Ty::I32)))) {
+                if (int_lanes() && i->op != Op::Trunc) {
                     bool any = false;
                     for (usize k = 0; k < 2; ++k) {
                         const Inst* o = i->ops[k];
@@ -384,10 +526,18 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     continue;
                 case Op::ZExt:
                 case Op::SExt:
-                    if (!f32 || !small_source(i) || !int32_lane[i->ops[0]]) return false;
+                    if (!f32 || !(small_source(i) || unsigned_source(i)) || !int32_lane[i->ops[0]]) return false;
                     int32_lane[i] = 1;
                     continue;
                 case Op::SIToF:
+                    if (int_lanes() && int64_lane[i->ops[0]] && i->ty == Ty::F64) {
+                        vec[i] = 1;
+                        continue;
+                    }
+                    if (int_lanes() && i->ops[0] == c.iv && i->ty == Ty::F64) {
+                        vec[i] = 1;
+                        continue;
+                    }
                     if (!f32 && i->ty == Ty::F64 && int32_lane[i->ops[0]]) {
                         vec[i] = 1;
                         continue;
@@ -396,6 +546,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     (small_source(i->ops[0]) ? vec : rounded_to_float)[i] = 1;
                     continue;
                 case Op::Trunc:
+                    if (f32 && target_has_neon && !walk_ && !rev_ && i->ops[0] == c.iv && i->ty == Ty::I32) {
+                        int32_lane[i] = 1;
+                        continue;
+                    }
                     if (i->ty != Ty::I32 || i->ops[0]->op != Op::FToSI || !int32_lane[i->ops[0]]) return false;
                     int32_lane[i] = 1;
                     continue;
@@ -426,6 +580,15 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::Load:
+                    if (int_lanes() && i->ty == Ty::I64 && i->mem == Ty::I64 && indexed(i->ops[0], &base)) {
+                        int64_lane[i] = 1;
+                        continue;
+                    }
+                    if (mixed_ && i->mem == Ty::F32) {
+                        if (unroll_ != unroll || i->ty != Ty::F64 || !half_address(i->ops[0], c.iv, b, &base)) return false;
+                        vec[i] = 1;
+                        continue;
+                    }
                     if (f32 && i->ty == Ty::I32 && i->mem == Ty::I32 && !arm_of(i) && indexed(i->ops[0], &base)) {
                         int32_lane[i] = 1;
                         continue;
@@ -455,6 +618,16 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     vec[i] = 1;
                     continue;
                 case Op::Store:
+                    if (mixed_ && i->mem == Ty::F32) {
+                        Inst *x = i->ops[1], *from;
+                        if (unroll_ != unroll || !half_address(i->ops[0], c.iv, b, &base)
+                            || !(narrowed[x] || (x->block == b && x->op == Op::Load && x->mem == Ty::F32)))
+                            return false;
+                        for (usize k = b->index_of(i); k < b->insts.size(); ++k)
+                            if (Inst* l = b->insts[k]; l->op == Op::Load && half_address(l->ops[0], c.iv, b, &from) && from == base) return false;
+                        stores_.push_back(i);
+                        continue;
+                    }
                     if (f32 && i->mem == Ty::I32 && int32_lane[i->ops[1]] && !arm_of(i) && indexed(i->ops[0], &base)) {
                         stores_.push_back(i);
                         continue;
@@ -477,6 +650,10 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     }
                     vec[i] = 1;
                     continue;
+                case Op::FRound:
+                    if (!target_has_neon || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
+                    vec[i] = 1;
+                    continue;
                 case Op::FNeg:
                     if (!(wide_ || zmm_ || target_has_neon) || i->ty != Ty::F64 || !vec[i->ops[0]]) return false;
                     vec[i] = 1;
@@ -487,14 +664,21 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 case Op::FDiv:
                 case Op::FMin:
                 case Op::FMax:
+                case Op::FMinNum:
+                case Op::FMaxNum:
                     if (i->ty != Ty::F64 || !vec_or_invariant(i->ops[0]) || !vec_or_invariant(i->ops[1])) return false;
-                    if (f32 && i->op != Op::FMin && i->op != Op::FMax) {
+                    if (f32 && !is_choice(i->op)) {
                         rounded_to_float[i] = 1;
                         continue;
                     }
                     vec[i] = 1;
                     continue;
                 case Op::FRound32:
+                    if (mixed_) {
+                        if (!vec[i->ops[0]] || any_of(b->insts, [&](const Inst* u) { return contains(u->ops, i) && u->op != Op::Store; })) return false;
+                        narrowed[i] = 1;
+                        continue;
+                    }
                     if (!f32 || !(rounded_to_float[i->ops[0]] || vec[i->ops[0]])) return false;
                     vec[i] = 1;
                     continue;
@@ -502,10 +686,16 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             }
         }
         refused_ = "a sum of a value without lanes or of plain loads";
-        bool heavy = !target_has_neon;
-        for (const Inst* i : b->insts) heavy |= i->op == Op::FDiv || i->op == Op::FSqrt || i->op == Op::SIToF;
+        bool heavy = !target_has_neon || (any_abs && target_has_neon)
+            || (mixed_ && any_of(b->insts, [](const Inst* i) { return i->op == Op::FMul || i->op == Op::FSub; }));
+        usize work = 0;
+        for (const Inst* i : b->insts) {
+            heavy |= i->op == Op::FDiv || i->op == Op::FSqrt || i->op == Op::SIToF;
+            work += i->op == Op::FAdd || i->op == Op::FSub || i->op == Op::FMul;
+        }
+        heavy |= work >= 2 * sums_.size();
         for (const Sum& k : sums_)
-            if (!heavy || !vec[k.x] || k.x->op == Op::Load) return false;
+            if (!vec[k.x] || (!extreme(k.add->op) && (!heavy || k.x->op == Op::Load))) return false;
         refused_ = "nothing stored, counted or summed", refused_at_ = nullptr;
         if (stores_.empty() && counts_.empty() && sums_.empty()) return false;
         refused_ = "a float operation's unrounded value or a mask used where lanes cannot take it";
@@ -532,14 +722,17 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             for (Inst* o : i->ops)
                 if (o == c.iv && i != c.next
                     && !(walk_ ? ((i->op == Op::Load || (i->op == Op::Store && i->ops[1] != o)) && i->ops[0] == o)
-                                   || (i->op == Op::Add && indexed(i, &base))
-                               : i->op == Op::Shl || (i->op == Op::Add && small_address(i, c.iv, b, 0, &base)) || (int_lanes() && i->op == Op::Trunc && int32_lane[i])))
+                                || (i->op == Op::Add && indexed(i, &base))
+                               : i->op == Op::Shl || (i->op == Op::Add && small_address(i, c.iv, b, 0, &base))
+                                || (i->op == Op::Trunc && int32_lane[i]) || (int_lanes() && i->op == Op::SIToF) || (f32 && i->op == Op::Trunc)))
                     return false;
         if (rest_ && !single_ && unroll_ == unroll && widens_unroll(b, c)) unroll_ = 4, set_lanes(f32);
         return true;
     }
     bool widens_unroll(const Block* b, const CountedLoop& c) {
-        if (!sums_.empty() || !counts_.empty() || b->insts.size() > 18) return false;
+        if (!sums_.empty() || !counts_.empty() || !shorts_.empty() || b->insts.size() > 18 || mixed_
+            || any_of(b->insts, [](const Inst* i) { return i->op == Op::Load && i->mem == Ty::I64; }))
+            return false;
         if (c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < 8 * lanes_) return false;
         return stores_once(c)
             && (f32_ || (std::ranges::all_of(b->insts, [&](const Inst* i) { return i->ty != Ty::I32 || i == c.cmp; })
@@ -582,21 +775,38 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
     void transform(const CountedLoop& c) {
         Block* b = c.body;
         auto [g, v, m, gb, vb, mb] = VectorFrame(f_);
-        enter_guard(c, g);
-        Inst* trip = gb.make(Op::Sub, Ty::I64, {c.bound, c.start});
+        const bool shared = shares_checks(f_, c, whole_), split = unroll_ == 4 && rest_;
+        const bool counted = target_has_neon
+            && any_of(b->insts, [&](const Inst* i) { return i != c.next && (i->op == Op::SIToF || i->op == Op::Trunc) && i->ops[0] == c.iv; });
+        const bool early = !split && !shared && target_has_neon
+            && (mixed_ || arms_.arm || counted || any_of(b->insts, [](const Inst* i) { return i->op == Op::FToSI || (i->op == Op::Load && i->mem == Ty::I64); })
+                || (rest_ && usize(std::ranges::count(b->insts, Op::Load, &Inst::op)) * stores_.size() > 3));
+        Block* tg = split || early ? f_.new_block() : g;
+        auto tgb = ib_.before_terminator(tg);
+        enter_guard(c, tg);
+        Inst* trip = tgb.make(Op::Sub, Ty::I64, {c.bound, c.start});
         Inst* ok;
-        if (walk_) {
-            ok = guard_walk(f_, g, c, guard_walk_trip(f_, g, trip, i64{1} << shift_, steps_));
+        const i64 least = split && !counted ? lanes_ : split ? 2 * lanes_ : steps_;
+        if (shared) {
+            ok = gb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, walk_ ? steps_ << shift_ : steps_)});
+        } else if (walk_) {
+            ok = guard_walk(f_, tg, c, guard_walk_trip(f_, tg, trip, i64{1} << shift_, least, &trip));
         } else {
             ok = guard_trip_wrap(
-                f_, g, gb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, steps_)}), c.bound, c.start
+                f_, tg, tgb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, least)}), c.bound, c.start
             );
         }
-        if (unsigned_) ok = and_nonnegative(f_, g, ok, c);
+        if (unsigned_ && !shared) ok = and_nonnegative(f_, tg, ok, c);
+        if (split || early) {
+            tgb.end(ok, g, b);
+            g->preds = {tg};
+            ok = nullptr;
+        }
+        auto require = [&](Inst* x) { ok = ok ? gb.make(Op::And, Ty::I32, {ok, x}) : x; };
         Vec<Inst*> bases, store_bases, half_bases, half_store_bases;
-        Vec<Pair<Inst*, u32>> small_bases;
-        auto is_half = [&](const Inst* i) { return !f32_ && i->op == Op::Load && i->ty == Ty::I32; };
-        auto is_half_store = [&](const Inst* i) { return !f32_ && i->op == Op::Store && i->mem == Ty::I32; };
+        Vec<Pair<Inst*, u32>> small_bases, short_bases;
+        auto is_half = [&](const Inst* i) { return !f32_ && i->op == Op::Load && (i->ty == Ty::I32 || i->mem == Ty::F32); };
+        auto is_half_store = [&](const Inst* i) { return !f32_ && i->op == Op::Store && (i->mem == Ty::I32 || i->mem == Ty::F32); };
         for (Inst* i : b->insts) {
             if ((i->op != Op::Load && i->op != Op::Store) || is_uni(i)) continue;
             Inst* base = nullptr;
@@ -605,16 +815,23 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 add_once(is_half(i) ? half_bases : half_store_bases, base);
                 continue;
             }
-            if (is_small(i)) {
+            if (is_small(i) || short_store(i)) {
                 small_address(i->ops[0], c.iv, b, i->mem == Ty::I16, &base);
-                small_bases.push_back({base, ty_size(i->mem)});
+                (i->op == Op::Store ? short_bases : small_bases).push_back({base, ty_size(i->mem)});
                 continue;
             }
             address(i->ops[0], c.iv, b, &base);
             add_once(bases, base);
             if (i->op == Op::Store) add_once(store_bases, base);
         }
+        if (shared) store_bases.clear(), half_store_bases.clear(), uni_bases_.clear();
         SpanPairs pairs;
+        for (auto [s, bytes] : short_bases) {
+            for (auto [x, size] : small_bases) ok = and_disjoint(f_, g, ok, x, size, s, bytes, c);
+            for (Inst* x : bases) ok = and_disjoint(f_, g, ok, x, 4, s, bytes, c);
+            for (auto [x, size] : short_bases)
+                if (x != s) ok = and_disjoint(f_, g, ok, x, size, s, bytes, c);
+        }
         for (Inst* s : store_bases) {
             for (auto [x, size] : small_bases) ok = and_disjoint(f_, g, ok, x, size, s, 4, c);
             for (Inst* x : bases) {
@@ -627,7 +844,7 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 });
                 if (Inst* d = rev_ && ahead ? pairs.check(f_, g, s, x, steps_ << shift_, true)
                                             : pairs.check(f_, g, x, s, steps_ << shift_, ahead))
-                    ok = gb.make(Op::And, Ty::I32, {ok, d});
+                    require(d);
             }
             for (Inst* x : half_bases)
                 ok = and_disjoint(f_, g, ok, x, 4, s, 8, c);
@@ -657,14 +874,18 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 Inst* ap = ranges_apart(
                     gb, [&] { return p; }, [&] { return end; }, [&] { return at(c.start); }, [&] { return at(c.bound); }
                 );
-                ok = gb.make(Op::And, Ty::I32, {ok, ap});
+                require(ap);
             };
             for (Inst* s : store_bases) check(s, i64{1} << shift_);
             for (Inst* s : half_store_bases) check(s, 4);
+            for (auto [s, bytes] : short_bases) check(s, bytes);
         }
-        gb.end(ok, v, b);
+        Block* full = split && ok ? f_.new_block() : g;
+        if (full != g) gb.end(ok, full, b), full->preds = {g};
+        if (split) ok = ib_.before_terminator(full).make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, steps_)});
+        ib_.before_terminator(full).end(ok ? ok : ib_.entry_const(Ty::I32, 1), v, b);
         Inst* jv = ib_.at_end(v).make(Op::Phi, Ty::I64);
-        v->preds = {g, v};
+        v->preds = {full, v};
         Vec<Vec<Inst*>> cacc(counts_.size());
         Inst* zero = counts_.empty() ? nullptr : gb.make(Op::Splat, Ty::V256, {ib_.entry_const(Ty::I64, 0)});
         if (zero) zero->mem = Ty::I64;
@@ -675,7 +896,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 cacc[k].push_back(p);
             }
         Vec<Inst*> sacc, scur;
-        for (const Sum& k : sums_) sacc.push_back(ib_.at_end(v).make(Op::Phi, Ty::F64, {k.phi->ops[c.pre_idx]}));
+        Vec<Vec<Inst*>> peaks(sums_.size());
+        for (const Sum& k : sums_) sacc.push_back(extreme(k.add->op) ? nullptr : ib_.at_end(v).make(Op::Phi, Ty::F64, {k.phi->ops[c.pre_idx]}));
         scur = sacc;
         ValueMap splats;
         auto vec_of = [&](Inst* x) -> Inst* {
@@ -704,8 +926,35 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             }
             return neg_zero;
         };
-        Inst* int32_offset = nullptr;
+        Inst *int32_offset = nullptr, *counter = nullptr, *limit = nullptr, *least_int = nullptr;
+        UnorderedMap<const Inst*, Inst*> ramps;
         ValueMap ints;
+        auto on = [](IRBuilder& at, Ty lane, Op op, InitList<Inst*> ops, i64 enc = 0) {
+            Inst* x = at.make(op, Ty::V128, ops);
+            x->mem = lane, x->imm = enc;
+            return x;
+        };
+        auto counted_lanes = [&](Ty lane, int u) {
+            if (!counter) {
+                const i32 narrow[4] = {0, 1, 2, 3};
+                const i64 wide[2] = {0, 1};
+                bool w = lane == Ty::I64;
+                Inst* start = on(gb, lane, Op::Splat, {w ? c.start : gb.make(Op::Trunc, Ty::I32, {c.start})});
+                Inst* steps = local_vconst(f_, g, w ? reinterpret_cast<const u8*>(wide) : reinterpret_cast<const u8*>(narrow), 16, Ty::V128, lane);
+                auto top = ib_.at_index(v, 1);
+                counter = on(top, lane, Op::Phi, {on(gb, lane, Op::Add, {start, steps})});
+            }
+            return u ? on(vb, lane, Op::Add, {counter, on(gb, lane, Op::Splat, {ib_.entry_const(lane, lanes_ * u)})}) : counter;
+        };
+        auto to_ints = [&](Inst* x) {
+            if (!limit) {
+                Inst* k = IRBuilder(f_).at_index(f_.blocks[0], 0).make(Op::FConst, Ty::F32);
+                k->fimm = 0x1p31;
+                limit = on(gb, Ty::F32, Op::Splat, {k}), least_int = on(gb, Ty::I32, Op::Splat, {ib_.entry_const(Ty::I32, INT32_MIN)});
+            }
+            Inst* in = on(vb, Ty::F32, Op::VOp, {limit, x}, neon_vop_float_compare(2, false, false));
+            return on(vb, Ty::I32, Op::VOp, {least_int, on(vb, Ty::I32, Op::VOp, {x}, neon_vop_f32_to_i32), in}, x86_vop_blendv_xmm(false));
+        };
         for (int u = 0; u < unroll_; ++u) {
             auto addr_of = [&](Inst* a) {
                 Inst* base = nullptr;
@@ -746,6 +995,19 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     if (i->op == Op::Select) {
                         Inst* x = get(i->ops[2]);
                         Inst* y = get(i->ops[1]);
+                        if (target_has_neon) {
+                            Op o = arms_.cond->op;
+                            Inst *p = get(arms_.cond->ops[0]), *q = get(arms_.cond->ops[1]);
+                            if (o == Op::FLt || o == Op::FLe) std::swap(p, q);
+                            if (o == Op::FNe) std::swap(x, y);
+                            if (!arm_masks[0])
+                                arm_masks[0] = vec(v, Op::VOp, {p, q}),
+                                arm_masks[0]->imm = neon_vop_float_compare(f32_ ? 2 : 3, o == Op::FLe || o == Op::FGe, o == Op::FEq || o == Op::FNe);
+                            Inst* bl = vec(v, Op::VOp, {x, y, arm_masks[0]});
+                            bl->imm = x86_vop_blendv_xmm(!f32_);
+                            put(i, bl);
+                            continue;
+                        }
                         Inst* bl = vec(v, Op::VOp, {x, y, arm_mask(1)});
                         bl->imm = (f32_ ? 0x4A : 0x4B) | 2 << vop_map_shift | vop_is4 | ymm3;
                         put(i, bl);
@@ -760,6 +1022,29 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     }
                     continue;
                 }
+                if (short_part(i)) continue;
+                if (const ShortStore* n = short_store(i)) {
+                    Inst *x = get(n->x), *w = n->cut ? on(vb, Ty::I32, Op::VOp, {x}, neon_vop_f32_to_i32) : to_ints(x);
+                    if (!u) {
+                        ints.set(i, w);
+                        continue;
+                    }
+                    bool bytes = i->mem == Ty::I8;
+                    i64 narrow = !n->cut ? neon_vop_even_lanes(1) : n->uns && !bytes ? 0x2B | 1 << vop_map_shift : 0x6B;
+                    w = on(vb, Ty::I16, Op::VOp, {ints.find(i), w}, narrow);
+                    Inst* base = nullptr;
+                    small_address(i->ops[0], c.iv, b, !bytes, &base);
+                    Inst* p = vb.make(Op::Add, Ty::I64, {base, bytes ? jv : vb.make(Op::Shl, Ty::I64, {jv, ib_.entry_const(Ty::I64, 1)})});
+                    if (!bytes) {
+                        vb.store(Ty::V128, p, w);
+                        continue;
+                    }
+                    w = n->cut ? on(vb, Ty::I8, Op::VOp, {w, w}, n->uns ? 0x67 : 0x63) : on(vb, Ty::I8, Op::VOp, {w}, x86_vop_narrow(1, 0));
+                    Inst* q = vb.make(Op::VToInt, Ty::F64, {w});
+                    q->imm = i64(VToIntKind::LowF64);
+                    vb.store(Ty::F64, p, q);
+                    continue;
+                }
                 if (int_lanes() && i->ty == Ty::I32 && (int_lane_op(i) || i->op == Op::Trunc || i->op == Op::Load)) {
                     if (u) continue;
                     auto lane = [&](Inst* x) -> Inst* {
@@ -769,31 +1054,71 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         ints.set(x, s);
                         return s;
                     };
-                    auto on = [&](IRBuilder& at, Op op, InitList<Inst*> ops) {
-                        Inst* x = at.make(op, Ty::V128, ops);
-                        x->mem = Ty::I32;
-                        return x;
-                    };
                     Inst* r;
                     if (i->op == Op::Trunc) {
                         const i32 steps[4] = {0, 1, 2, 3};
-                        Inst* first = on(gb, Op::Add, {lane(gb.make(Op::Trunc, Ty::I32, {c.start})),
+                        Inst* first = on(gb, Ty::I32, Op::Add, {lane(gb.make(Op::Trunc, Ty::I32, {c.start})),
                                                        local_vconst(f_, g, reinterpret_cast<const u8*>(steps), 16, Ty::V128, Ty::I32)});
                         r = ib_.at_index(v, 1).make(Op::Phi, Ty::V128, {first});
                         r->mem = Ty::I32;
-                        add_operand(r, on(vb, Op::Add, {r, lane(ib_.entry_const(Ty::I32, steps_))}));
+                        add_operand(r, on(vb, Ty::I32, Op::Add, {r, lane(ib_.entry_const(Ty::I32, steps_))}));
                     } else if (i->op == Op::Load) {
                         Inst* base = nullptr;
                         half_address(i->ops[0], c.iv, b, &base);
                         r = vb.load(Ty::V128, Ty::V128, vb.make(Op::Add, Ty::I64, {base, vb.make(Op::Shl, Ty::I64, {jv, ib_.entry_const(Ty::I64, 2)})}));
                     } else if (i->op == Op::Mul) {
-                        r = on(vb, Op::VOp, {lane(i->ops[0]), lane(i->ops[1])});
-                        r->imm = x86_vop_pmull(false, false);
+                        r = on(vb, Ty::I32, Op::VOp, {lane(i->ops[0]), lane(i->ops[1])}, x86_vop_pmull(false, false));
                     } else {
                         bool shift = i->op == Op::Shl || i->op == Op::Shr || i->op == Op::Sar;
-                        r = on(vb, i->op, {lane(i->ops[0]), shift ? i->ops[1] : lane(i->ops[1])});
+                        r = on(vb, Ty::I32, i->op, {lane(i->ops[0]), shift ? i->ops[1] : lane(i->ops[1])});
                     }
                     ints.set(i, r);
+                    continue;
+                }
+                if (mixed_ && i->mem == Ty::F32 && (i->op == Op::Load || i->op == Op::Store)) {
+                    Inst* base = nullptr;
+                    half_address(i->ops[0], c.iv, b, &base);
+                    auto at = [&] { return vb.make(Op::Add, Ty::I64, {base, vb.make(Op::Shl, Ty::I64, {jv, ib_.entry_const(Ty::I64, 2)})}); };
+                    if (i->op == Op::Load) {
+                        if (!u) ints.set(i, vb.load(Ty::V128, Ty::V128, at()));
+                        Inst* w = vb.make(Op::VOp, vt_, {ints.find(i)});
+                        w->imm = neon_vop_widen_float(u);
+                        put(i, w);
+                        continue;
+                    }
+                    Inst* x = i->ops[1]->op == Op::FRound32 ? i->ops[1]->ops[0] : i->ops[1];
+                    if (!u) {
+                        ints.set(i, get(x));
+                        continue;
+                    }
+                    Inst* n = vb.make(Op::VOp, Ty::V128, {ints.find(i), get(x)});
+                    n->mem = Ty::F32, n->imm = neon_vop_narrow_floats;
+                    vb.store(Ty::V128, at(), n);
+                    continue;
+                }
+                if (mixed_ && i->op == Op::FRound32) continue;
+                if (int_lanes() && i->op == Op::Load && i->ty == Ty::I64) {
+                    put(i, vb.load(Ty::V128, Ty::V128, addr_of(i->ops[0])));
+                    continue;
+                }
+                if (int_lanes() && i->op == Op::SIToF && copy.find(i->ops[0])) {
+                    Inst* cv = vb.make(Op::VOp, vt_, {get(i->ops[0])});
+                    cv->imm = neon_vop_from_i64;
+                    put(i, cv);
+                    continue;
+                }
+                if (f32_ && target_has_neon && i->op == Op::Trunc && i->ops[0] == c.iv) {
+                    put(i, counted_lanes(Ty::I32, u));
+                    continue;
+                }
+                if (unsigned_source(i)) {
+                    put(i, get(i->ops[0]));
+                    continue;
+                }
+                if (int_lanes() && i->op == Op::SIToF && i->ops[0] == c.iv) {
+                    Inst* cv = vb.make(Op::VOp, vt_, {counted_lanes(Ty::I64, u)});
+                    cv->imm = neon_vop_from_i64;
+                    put(i, cv);
                     continue;
                 }
                 if (int_lanes() && i->op == Op::SIToF) {
@@ -802,6 +1127,26 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     Inst* cv = vb.make(Op::VOp, vt_, {w});
                     cv->imm = neon_vop_from_i64;
                     put(i, cv);
+                    continue;
+                }
+                if (is_ramp(i, c.iv)) {
+                    const Ty rt = f32_ ? Ty::V256 : Ty::V128;
+                    const i32 lane[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+                    auto add = [&](IRBuilder& at, Inst* x, Inst* n) {
+                        Inst* all = gb.make(Op::Splat, rt, {n});
+                        Inst* sum = at.make(Op::Add, rt, {x, all});
+                        return all->mem = sum->mem = Ty::I32, sum;
+                    };
+                    Inst*& phi = ramps[i];
+                    if (!u) {
+                        Inst* from = gb.make(Op::Trunc, Ty::I32, {c.start});
+                        if (i->op == Op::Add) from = gb.make(Op::Add, Ty::I32, {from, i->ops[1]});
+                        Inst* first = add(gb, local_vconst(f_, g, reinterpret_cast<const u8*>(lane), 4 * lanes_, rt, Ty::I32), from);
+                        phi = ib_.at_index(v, 1).make(Op::Phi, rt, {first});
+                        phi->mem = Ty::I32;
+                        add_operand(phi, add(vb, phi, ib_.entry_const(Ty::I32, steps_)));
+                    }
+                    put(i, u ? add(vb, phi, ib_.entry_const(Ty::I32, lanes_ * u)) : phi);
                     continue;
                 }
                 if (is_half(i) || is_half_store(i)) {
@@ -842,7 +1187,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     put(i, cv);
                 } else if ((i->op == Op::FRound32 || i->op == Op::FExt) && i->ops[0]->op == Op::SIToF) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0]->ops[0])});
-                    cv->imm = 0x5B | 3 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
+                    cv->imm = unsigned_source(i->ops[0]->ops[0]) ? neon_vop_from_int(true, 2)
+                                                                 : 0x5B | 3 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
                     put(i, cv);
                 } else if (i->op == Op::Trunc && i->ops[0]->op == Op::FToSI) {
                     put(i, get(i->ops[0]));
@@ -851,6 +1197,8 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                     cv->mem = Ty::I32;
                     cv->imm = 0xE6 | vop_unary | vop_l256 | vop_x256;
                     put(i, cv);
+                } else if (i->op == Op::FToSI && target_has_neon) {
+                    put(i, to_ints(get(i->ops[0])));
                 } else if (i->op == Op::FToSI) {
                     Inst* cv = vec(v, Op::VOp, {get(i->ops[0])});
                     cv->imm = 0x5B | 2 << vop_prefix_shift | vop_unary | (vt_ == Ty::V256 ? ymm3 : 0);
@@ -868,17 +1216,21 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                         cv = both;
                     }
                     put(i, cv);
+                } else if (i->op == Op::FRound) {
+                    Inst* r = vec(v, Op::FRound, {get(i->ops[0])});
+                    r->imm = i->imm;
+                    put(i, r);
                 } else if (i->op == Op::FRound32) {
                     Inst* x = i->ops[0];
                     if (x->op == Op::FSqrt) put(i, vec(v, Op::FSqrt, {get(x->ops[0])}));
-                    else if (x->ops.size() == 2 && x->block == b && x->op != Op::FMin && x->op != Op::FMax)
+                    else if (x->ops.size() == 2 && x->block == b && !is_choice(x->op))
                         put(i, vec(v, x->op, {get(x->ops[0]), get(x->ops[1])}));
                     else put(i, get(x));
                 } else if (f32_
                            && (i->op == Op::FAdd || i->op == Op::FSub || i->op == Op::FMul || i->op == Op::FDiv)) {
                     continue;
                 } else if (i->op == Op::FAdd || i->op == Op::FSub || i->op == Op::FMul || i->op == Op::FDiv
-                           || i->op == Op::FMin || i->op == Op::FMax) {
+                           || is_choice(i->op)) {
                     Inst* a = get(i->ops[0]);
                     Inst* bb = get(i->ops[1]);
                     put(i, vec(v, i->op, {a, bb}));
@@ -927,6 +1279,12 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
             }
             for (usize k = 0; k < sums_.size(); ++k) {
                 Inst* x = get(sums_[k].x);
+                if (Op op = sums_[k].add->op; extreme(op)) {
+                    Inst* p = ib_.at_index(v, 1).make(Op::Phi, vt_, {vec_of(sums_[k].phi->ops[c.pre_idx])});
+                    p->mem = f32_ ? Ty::F32 : Ty::F64;
+                    peaks[k].push_back(vec(v, op, {p, x})), add_operand(p, peaks[k].back());
+                    continue;
+                }
                 Inst* halves[2] = {x, nullptr};
                 if (vt_ == Ty::V256) {
                     halves[1] = vb.make(Op::VOp, Ty::V128, {x});
@@ -957,8 +1315,13 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 }
             }
         }
-        if (unroll_ == 4 && rest_) rest_->push_back(b), pair_vector_accesses(v);
-        for (usize k = 0; k < sums_.size(); ++k) add_operand(sacc[k], scur[k]);
+        if (counter) {
+            Inst* by = on(gb, counter->mem, Op::Splat, {ib_.entry_const(counter->mem, steps_)});
+            add_operand(counter, on(vb, counter->mem, Op::Add, {counter, by}));
+        }
+        if (split) rest_->push_back({b, tg, full == g ? nullptr : g, full}), pair_vector_accesses(v);
+        for (usize k = 0; k < sums_.size(); ++k)
+            if (sacc[k]) add_operand(sacc[k], scur[k]);
         Inst* jv2 = vector_latch(f_, c, g, v, m, jv, walk_ ? steps_ << shift_ : steps_, c.bound, steps_ - 1, walk_);
         Vec<Inst*> upd, folded;
         if (!counts_.empty()) {
@@ -973,10 +1336,36 @@ class FloatVectorizer : public LoopDriver<FloatVectorizer> {
                 folded.push_back(r);
             }
         }
+        for (usize k = 0; k < sums_.size(); ++k) {
+            if (peaks[k].empty()) continue;
+            Op op = sums_[k].add->op;
+            Inst* p = peaks[k][0];
+            for (usize u = 1; u < peaks[k].size(); ++u) p = vec(m, op, {p, peaks[k][u]});
+            if (f32_) {
+                for (i64 how : {0x4E, 0x55}) {
+                    Inst* q = vec(m, Op::VOp, {p, p});
+                    q->imm = x86_vop_shufps(how), p = vec(m, op, {p, q});
+                }
+                Inst* e = mb.make(Op::VToInt, Ty::F32, {p});
+                e->imm = i64(VToIntKind::LowF32), scur[k] = mb.make(Op::FExt, Ty::F64, {e});
+                continue;
+            }
+            Inst* l[2];
+            for (int j : {0, 1}) l[j] = mb.make(Op::VLane, Ty::F64, {p}), l[j]->imm = j;
+            scur[k] = mb.make(op, Ty::F64, {l[0], l[1]});
+        }
         for (usize k = 0; k < sums_.size(); ++k) upd.push_back(sums_[k].upd), folded.push_back(scur[k]);
-        continue_scalar(f_, c, g, m, jv2, walk_ ? Op::Ne : Op::Slt, c.bound);
+        continue_scalar(f_, c, full, m, jv2, walk_ ? Op::Ne : Op::Slt, c.bound);
         for (usize k = 0; k < counts_.size(); ++k) add_operand(counts_[k].phi, folded[k]);
         for (usize k = 0; k < sums_.size(); ++k) add_operand(sums_[k].phi, scur[k]);
+        if (split || early) add_scalar_entry(b, tg, c.pre_idx);
+        if (full != g) add_scalar_entry(b, g, c.pre_idx);
+        if (shared) {
+            skip_rest(c, whole_->trip);
+            if (whole_->apart) skip_rest(c, whole_->apart);
+            enter_rest(f_, c, whole_->full, g, v, m, walk_ ? steps_ << shift_ : steps_);
+            b->short_tail = true;
+        }
         join_exit(f_, c, m, upd, folded);
     }
 };
@@ -1019,16 +1408,31 @@ static bool is_abs(const Inst* w, const Inst* d, Vec<const Inst*>& parts) {
     return true;
 }
 
+bool caps(const Inst* i, const Inst*& of, i64& at, bool& top) {
+    if (i->op != Op::Select || i->ops[0]->ops.size() != 2) return false;
+    const Inst* c = i->ops[0];
+    if ((c->op != Op::Sgt && c->op != Op::Slt) || !c->ops[1]->is_const() || !i->ops[1]->is_const(c->ops[1]->imm)) return false;
+    return of = c->ops[0], at = i32(c->ops[1]->imm), top = c->op == Op::Sgt, true;
+}
+bool limits(const Inst* i, const Inst*& x, i64& lo, i64& hi) {
+    const Inst* y;
+    bool top, low;
+    if (!caps(i, x, hi, top) || !caps(i->ops[2], y, lo, low) || x != y || low == top || i->ops[2]->ops[2] != x) return false;
+    if (!top) std::swap(lo, hi);
+    return lo <= hi;
+}
+
 class IntVectorizer : public LoopDriver<IntVectorizer> {
     friend class ByteReducer;
-    Vec<Block*>* rest_;
+    Vec<RestLoop>* rest_;
+    const RestLoop* whole_;
     bool single_, native64_;
     static constexpr const char* facts_name = "integer lanes";
     friend LoopDriver<IntVectorizer>;
 
    public:
-    IntVectorizer(Function& f, int wide, bool size = false, Vec<Block*>* rest = nullptr, bool single = false)
-        : rest_(rest), single_(single), native64_(wide > 1), f_(f), vector_bytes_(wide ? 32 : 16), vt_(wide ? Ty::V256 : Ty::V128), full_(wide || target_has_neon), size_(size) {}
+    IntVectorizer(Function& f, int wide, bool size = false, Vec<RestLoop>* rest = nullptr, const RestLoop* whole = nullptr)
+        : rest_(rest), whole_(whole), single_(whole), native64_(wide > 1), f_(f), vector_bytes_(wide ? 32 : 16), vt_(wide ? Ty::V256 : Ty::V128), full_(wide || target_has_neon), size_(size) {}
 
     bool* put_off = nullptr;
 
@@ -1662,7 +2066,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         const Inst *low, *shift, *mul, *ext;
         Inst* x;
         i64 factor, count;
-        bool uns;
+        bool uns, more = false;
     };
     Vec<HighProduct> highs_;
     const HighProduct* high_of(const Inst* t) const {
@@ -1679,6 +2083,17 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         for (const Inst* t : b->insts) {
             if (t->op != Op::Trunc || t->ty != Ty::I32) continue;
             const Inst* s = t->ops[0];
+            if (s->op == Op::MulHU && s->block == b && s->ops[1]->is_const() && s->ops[0]->op == Op::ZExt && s->ops[0]->block == b
+                && s->ops[0]->ops[0]->ty == Ty::I32 && uses_in(f_, s) == 1 && uses_in(f_, s->ops[0]) == 1 && s->ops[1]->imm) {
+                u64 m = u64(s->ops[1]->imm), d = ~u64{0} / m;
+                for (int k = 0; k < 2; ++k, ++d) {
+                    if (d < 3 || d > u64{1} << 31 || !(d & (d - 1)) || ~u64{0} / d + 1 != m) continue;
+                    int l = 64 - __builtin_clzll(d - 1);
+                    highs_.push_back({t, s, s, s->ops[0], s->ops[0]->ops[0], i64((((u64{1} << l) - d) << 32) / d + 1), l - 1, true, true});
+                    break;
+                }
+                continue;
+            }
             if ((s->op != Op::Shr && s->op != Op::Sar) || s->block != b || !s->ops[1]->is_const() || s->ops[1]->imm < 32 || s->ops[1]->imm > 63) continue;
             const Inst* m = s->ops[0];
             if (m->op != Op::Mul || m->ty != Ty::I64 || m->block != b || !m->ops[1]->is_const()) continue;
@@ -1686,10 +2101,10 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             i64 c = m->ops[1]->imm;
             bool uns = e->op == Op::ZExt;
             if ((!uns && e->op != Op::SExt) || e->block != b || e->ops[0]->ty != Ty::I32 || uns != (s->op == Op::Shr)
-                || (uns ? c < 0 || c > i64{0xFFFFFFFF} : c != i32(c)))
+                || (uns ? c < 0 || c > i64{0xFFFFFFFF} : c != i32(c) && c != i64(u32(c))))
                 continue;
             if (uses_in(f_, s) == 1 && uses_in(f_, m) == 1 && uses_in(f_, e) == 1)
-                highs_.push_back({t, s, m, e, e->ops[0], c, s->ops[1]->imm - 32, uns});
+                highs_.push_back({t, s, m, e, e->ops[0], c, s->ops[1]->imm - 32, uns, !uns && c != i32(c)});
         }
     }
     static bool sums_wide(const Inst* ld, const Block* b) {
@@ -2735,9 +3150,10 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             copies = 4;
         if (single_) copies = 1;
         const i64 step = lanes * copies;
-        if (rest_ && !size_ && !live_out_ && copies > 1 && (lanes >= 8 || copies == 4)
-            && (!known || const_span(c.start, c.bound) % step >= lanes))
-            rest_->push_back(b);
+        const bool shared = shares_checks(f_, c, whole_);
+        const bool split = rest_ && !size_ && !live_out_ && tri_.empty() && copies > 1 && (lanes >= 8 || copies == 4)
+            && (!known || const_span(c.start, c.bound) % step >= lanes);
+        const i64 least = split ? lanes : step;
         Vec<Inst*> bases, store_bases;
         Vec<Pair<Inst*, Ty>> widened;
         Vec<Inst*> tri_bases;
@@ -2755,25 +3171,28 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             for (Inst* x : bases) overlap_checks |= x != s && (walk_ || !distinct_objects(f_, x, s));
             for (Inst* i : b->insts) overlap_checks |= is_uni(i) && !distinct_objects(f_, i->ops[0], s);
         }
-        Block* tg = overlap_checks ? f_.new_block() : g;
+        if (shared) store_bases.clear(), overlap_checks = false;
+        Block* tg = overlap_checks || split ? f_.new_block() : g;
         auto tgb = ib_.before_terminator(tg);
         enter_guard(c, tg);
         Inst* trip = tgb.make(Op::Sub, Ty::I64, {c.bound, c.start});
         Inst* ok;
         const i64 esize = i64(ty_size(lane_));
         const i64 walk_elem_size = i64{1} << walk_load_shift_;
-        if (walk_) {
-            ok = guard_walk(f_, tg, c, guard_walk_trip(f_, tg, trip, walk_elem_size, step, &trip));
+        if (shared) {
+            ok = tgb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, walk_ ? step * walk_elem_size : step)});
+        } else if (walk_) {
+            ok = guard_walk(f_, tg, c, guard_walk_trip(f_, tg, trip, walk_elem_size, least, &trip));
         } else {
             ok = guard_trip_wrap(
-                f_, tg, tgb.make(live_out_ ? Op::Sgt : Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, step + (tri_.empty() ? 0 : tri_room))}),
+                f_, tg, tgb.make(live_out_ ? Op::Sgt : Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, least + (tri_.empty() ? 0 : tri_room))}),
                 c.bound, c.start
             );
         }
-        if (unsigned_) ok = and_nonnegative(f_, tg, ok, c);
+        if (unsigned_ && !shared) ok = and_nonnegative(f_, tg, ok, c);
         bool count32_in_64 = false;
         for (const Reduction& r : reds_) count32_in_64 |= r.zext != nullptr && lane_ == Ty::I32;
-        if (count32_in_64)
+        if (count32_in_64 && !shared)
             ok = tgb.make(
                 Op::And, Ty::I32, {ok, tgb.make(Op::Slt, Ty::I32, {trip, ib_.entry_const(Ty::I64, 1LL << 33)})}
             );
@@ -2875,9 +3294,13 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
         Vec<Pair<Inst*, Inst*>> kbases;
         for (auto [rb, k] : rkey_)
             kbases.push_back({rb, gb.make(Op::Add, Ty::I64, {rb, gb.make(Op::Shl, Ty::I64, {k, ib_.entry_const(Ty::I64, shift_)})})});
-        gb.end(ok, v, b);
+        Block* full = split && ok ? f_.new_block() : g;
+        if (full != g) gb.end(ok, full, b), full->preds = {g};
+        if (split) ok = ib_.before_terminator(full).make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, step)});
+        ib_.before_terminator(full).end(ok, v, b);
         Inst* jv = ib_.at_end(v).make(Op::Phi, Ty::I64);
-        v->preds = {g, v};
+        v->preds = {full, v};
+        if (split) rest_->push_back({b, tg, full == g ? nullptr : g, full});
         Vec<Vec<Inst*>> acc(reds_.size());
         for (usize r = 0; r < reds_.size(); ++r) {
             i64 ident = reds_[r].op == Op::And ? -1 : reds_[r].op == Op::Mul ? 1 : 0;
@@ -3095,6 +3518,11 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 if (const HighProduct* h = high_of(i)) {
                     Inst* p = vmake(v, Op::VOp, {get(h->x), get(ib_.entry_const(Ty::I32, i32(h->factor)))});
                     p->imm = neon_vop_misc(h->uns, 2, 13);
+                    if (h->more) {
+                        Inst* x = get(h->x);
+                        if (h->uns) x = vmake(v, Op::Shr, {vmake(v, Op::Sub, {x, p}), ib_.entry_const(Ty::I32, 1)});
+                        p = vmake(v, Op::Add, {p, x});
+                    }
                     put(i, h->count ? vmake(v, h->uns ? Op::Shr : Op::Sar, {p, ib_.entry_const(Ty::I32, h->count)}) : p);
                     continue;
                 }
@@ -3154,6 +3582,7 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     acc_next[ri].push_back(nv);
                     continue;
                 }
+                i64 lo = 0, hi = 0;
                 if (grouped && i->op == Op::Load && i->mem != lane_) {
                     int ls = shift_of(i->mem), by = shift_ - ls, group = by == 2 && copies == 4 ? 4 : 2;
                     bool uns = !ext_signed(i, ext_user(i, b));
@@ -3186,15 +3615,39 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                 if (grouped && i->op == Op::Store && i->mem != lane_) {
                     int to = shift_of(i->mem), by = shift_ - to, group = by == 2 && copies == 4 ? 4 : 2;
                     Vec<Inst*>& p = parts[i];
-                    p.push_back(truncated_source(get(i->ops[1]), (u64{1} << (8 * ty_size(i->mem))) - 1));
+                    const Inst* x = nullptr;
+                    i64 half = i64{1} << (8 * ty_size(i->mem) - 1), pack = 0;
+                    const Inst* kept = i->ops[1];
+                    if (i64 size = target_has_neon ? extension_bytes(kept) : 0; size >= i64(ty_size(i->mem))) kept = kept->ops[0];
+                    if (lane_ == Ty::I32 && group == by * 2 && !arms_.both && limits(kept, x, lo, hi))
+                        pack = lo == -half && hi == half - 1 ? to ? 0x6B : 0x63 : lo == 0 && hi == 2 * half - 1 ? to ? 0x2B | 1 << vop_map_shift : 0x67 : 0;
+                    p.push_back(pack ? get(const_cast<Inst*>(x)) : truncated_source(get(i->ops[1]), (u64{1} << (8 * ty_size(i->mem))) - 1));
                     if (int(p.size()) < group) continue;
                     auto evens = [&](Inst* x, Inst* y, int lane) {
-                        Inst* n = vmake(v, Op::VOp, {x, y});
-                        n->imm = neon_vop_even_lanes(lane);
+                        bool shift = (x->op == Op::Shr || x->op == Op::Sar) && (y->op == Op::Shr || y->op == Op::Sar) && x->ops[1]->is_const()
+                            && y->ops[1]->is_const(x->ops[1]->imm);
+                        i64 k = shift ? x->ops[1]->imm : 0;
+                        shift = k > 0 && k <= 8 << lane;
+                        Inst* n = vmake(v, Op::VOp, {shift ? x->ops[0] : x, shift ? y->ops[0] : y});
+                        n->imm = shift ? neon_vop_shift_narrow(lane, k) : neon_vop_even_lanes(lane);
                         return n;
                     };
-                    Inst* w = evens(p[0], p[1], shift_ - 1);
-                    if (group == 4) w = evens(w, evens(p[2], p[3], shift_ - 1), to);
+                    auto swapped = [&](const Inst* x) {
+                        return x->op == Op::Shr && x->ops[1]->is_const(16) && x->ops[0]->op == Op::VOp && x->ops[0]->imm == neon_vop_swap_bytes(2)
+                            ? x->ops[0]->ops[0]
+                            : nullptr;
+                    };
+                    Inst *w, *l = swapped(p[0]), *h = swapped(p[1]);
+                    if (pack) {
+                        w = qop(v, group == 4 ? 0x6B : pack, p[0], p[1]);
+                        if (group == 4) w = qop(v, pack, w, qop(v, 0x6B, p[2], p[3]));
+                    } else if (to == 1 && l && h && l->op == Op::VOp && h->op == Op::VOp && l->ops[0] == h->ops[0]
+                        && l->imm == x86_vop_pmovx_xmm(false, 3) && h->imm == neon_vop_extend_high(true, 1)) {
+                        w = vmake(v, Op::VOp, {l->ops[0]}), w->imm = neon_vop_swap_bytes(1);
+                    } else {
+                        w = evens(p[0], p[1], shift_ - 1);
+                    }
+                    if (group == 4 && !pack) w = evens(w, evens(p[2], p[3], shift_ - 1), to);
                     p.clear();
                     u -= group - 1;
                     Inst* a = addr_of(i->ops[0], to);
@@ -3536,6 +3989,10 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     Inst* r = vmake(v, Op::VOp, {get(i->ops[1]), get(i->ops[2])});
                     r->imm = lane_enc(d == 2 || d == -2 ? x86_vop_pmaxminud(d > 0, vt_ == Ty::V256) : x86_vop_pmaxminsd(d > 0, vt_ == Ty::V256));
                     put(i, r);
+                } else if (const Inst* x; target_has_neon && full_ && lane_ == Ty::I32 && !arms_.both && limits(i, x, lo, hi)) {
+                    Inst* r = vmake(v, Op::VOp, {get(i->ops[2]), get(i->ops[1])});
+                    r->imm = x86_vop_pmaxminsd(i->ops[1]->is_const(lo), false);
+                    put(i, r);
                 } else if (Inst *a = i->op == Op::Select ? i->ops[1] : nullptr, *z = a ? i->ops[2] : nullptr;
                            a && narrow_ && vector_bytes_ == 32 && select_minmax(i)
                            && ((lane_unsigned(a) && lane_unsigned(z)) || (lane_signed(a) && lane_signed(z)))) {
@@ -3684,6 +4141,15 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
                     reds_[r].minmax ? minmax(m, reds_[r].minmax, lo, hi, Ty::V128) : vmake(m, op, {lo, hi}, Ty::V128);
                 n_lanes = lanes / 2;
             }
+            if (target_has_neon && op == Op::Add && !reds_[r].minmax && lane_ == Ty::I32 && vt_ == Ty::V128) {
+                bool wide = !shuffle;
+                Inst* e = mb.make(Op::VToInt, wide ? Ty::I64 : Ty::I32, {vsum});
+                e->imm = i64(wide ? VToIntKind::SumLanes32To64 : VToIntKind::SumLanes32);
+                Inst* s = fold_lane(e, reds_[r].phi->ops[c.pre_idx]);
+                if (Inst* x = reds_[r].ext) s = mb.make(x->op, Ty::I32, {s});
+                folded.push_back(s);
+                continue;
+            }
             if (shuffle) {
                 for (i64 sh : {i64{0x4E}, i64{0xB1}}) {
                     if (sh == 0xB1 && lane_ != Ty::I32) break;
@@ -3714,13 +4180,17 @@ class IntVectorizer : public LoopDriver<IntVectorizer> {
             if (Inst* x = reds_[r].ext) s = mb.make(x->op, Ty::I32, {s});
             folded.push_back(s);
         }
-        continue_scalar(f_, c, g, m, jv2, walk_ ? Op::Ne : Op::Slt, c.bound, live_out_);
+        continue_scalar(f_, c, full, m, jv2, walk_ ? Op::Ne : Op::Slt, c.bound, live_out_);
         for (usize r = 0; r < reds_.size(); ++r) add_operand(reds_[r].phi, folded[r]);
         for (usize k = 0, s = 0; k < inds_.size(); ++k)
             if (ind_s[k]) add_operand(inds_[k].val, ind_next[s++]);
-        if (tg != g) {
-            b->preds.push_back(tg);
-            for (Inst* phi : b->phis()) add_operand(phi, phi->ops[c.pre_idx]);
+        if (tg != g) add_scalar_entry(b, tg, c.pre_idx);
+        if (full != g) add_scalar_entry(b, g, c.pre_idx);
+        if (shared) {
+            skip_rest(c, whole_->trip);
+            if (whole_->apart) skip_rest(c, whole_->apart);
+            enter_rest(f_, c, whole_->full, g, v, m, walk_ ? step * walk_elem_size : step);
+            b->short_tail = lanes <= 4;
         }
         if (live_out_) return;
         Vec<Inst*> upd;
@@ -3989,27 +4459,68 @@ static bool select_index_loads(Function& f) {
 
 static bool choose_addends(Function& f) {
     bool any = false;
+    UseTable ut;
     for (Block* b : f.blocks) {
         if (b->preds.size() != 2 || (b->preds[0] == b) == (b->preds[1] == b)) continue;
         usize back = b->preds[0] == b ? 0 : 1;
         for (usize k = 0; k < b->insts.size() && b->insts[k]->op == Op::Phi; ++k) {
             Inst* p = b->insts[k];
             Inst* u = p->ops[back];
-            if (p->ty != Ty::I64 || u->op != Op::Select || u->block != b || (u->ops[1] == p) == (u->ops[2] == p))
-                continue;
-            bool on_true = u->ops[2] == p;
-            Inst* a = u->ops[on_true ? 1 : 2];
-            if (a->op != Op::Add || a->block != b || (a->ops[0] == p) == (a->ops[1] == p)) continue;
-            Inst* x = a->ops[a->ops[0] == p ? 1 : 0];
+            if (p->ty != Ty::I64 && p->ty != Ty::I32) continue;
+            auto adds = [](const Inst* o) { return o->op == Op::Add || o->op == Op::Sub; };
+            Inst *v = u, *sum[2] = {};
+            Vec<Pair<Inst*, bool>> terms;
+            while (adds(v) && v->block == b && (v == u || ut.uses(f, v) == 1)) {
+                const Inst* o = v->ops[0];
+                usize side = v->op == Op::Add && o != p && !(adds(o) && ut.uses(f, o) == 1);
+                terms.push_back({v->ops[1 - side], v->op == Op::Sub});
+                v = v->ops[side];
+            }
+            if (v == p && ut.uses(f, p) == 1 && terms.size() > 1 && any_of(terms, [](const auto& t) { return t.second; })) {
+                auto ib = IRBuilder(f).before(u);
+                for (auto [x, minus] : terms) sum[minus] = sum[minus] ? ib.make(Op::Add, p->ty, {sum[minus], x}) : x;
+                u->drop_ub_flags(), u->set_op(sum[0] ? Op::Add : Op::Sub);
+                set_operands(u, {p, sum[0] ? ib.make(Op::Sub, p->ty, {sum[0], sum[1]}) : sum[1]});
+                any = true;
+            }
+            if (u->op != Op::Select || u->block != b || u->ops[1] == u->ops[2]) continue;
+            if (u->ops[0]->op == Op::And && u->ops[0]->block == b) {
+                auto ib = IRBuilder(f).before(u);
+                set_operand(u, 0, ib.make(Op::Ne, Ty::I32, {u->ops[0], ib.entry_const(u->ops[0]->ty, 0)}));
+                any = true;
+            }
             Inst* c = u->ops[0];
-            if (x->block != b || c->block != b || !is_int_compare(c->op) || uses_in(f, a) != 1 || uses_in(f, p) != 2)
+            bool on_true = u->ops[2] == p, sets = on_true && u->ops[1]->is_const(1);
+            if (c->block != b || !is_int_compare(c->op) || ut.uses(f, p) != 2 - sets) continue;
+            if (sets && p->ty == Ty::I32 && (p->ops[1 - back]->is_const(0) || p->ops[1 - back]->is_const(1))) {
+                u->set_op(Op::Or);
+                set_operands(u, {p, c});
+                any = true;
                 continue;
-            bool ext = (x->op == Op::SExt || x->op == Op::ZExt) && x->ops[0]->ty == Ty::I32;
-            Inst* v = ext ? x->ops[0] : x;
-            Inst* zero = IRBuilder(f).entry_const(v->ty, 0);
-            auto ib = IRBuilder(f).at_index(b, b->index_of(u));
-            Inst* s = ib.make(Op::Select, v->ty, on_true ? InitList<Inst*>{c, v, zero} : InitList<Inst*>{c, zero, v});
-            if (ext) s = ib.make(x->op, Ty::I64, {s});
+            }
+            auto ib = IRBuilder(f).before(u);
+            auto step = [&](Inst* o) -> Inst* {
+                if (o == p) return ib.entry_const(Ty::I32, 0);
+                bool steps = o->op == Op::Add && o->block == b && (o->ops[0] == p) != (o->ops[1] == p) && ut.uses(f, o) == 1;
+                return steps ? o->ops[o->ops[0] == p] : nullptr;
+            };
+            v = step(u->ops[1]);
+            Inst *w = step(u->ops[2]), *s = c;
+            if (!v || !w) continue;
+            if (v->is_const() && w->is_const()) {
+                if (!fits_i32(v->imm) || !fits_i32(w->imm)) continue;
+                bool one = v->imm == 1 && w->imm == 0;
+                if (!one) s = ib.select(c, ib.entry_const(Ty::I32, v->imm), ib.entry_const(Ty::I32, w->imm));
+                if (p->ty == Ty::I64) s = ib.make(one ? Op::ZExt : Op::SExt, Ty::I64, {s});
+            } else {
+                Inst* x = on_true ? v : w;
+                if (x->block != b || p->ty != Ty::I64 || (u->ops[1] != p && !on_true)) continue;
+                bool ext = (x->op == Op::SExt || x->op == Op::ZExt) && x->ops[0]->ty == Ty::I32;
+                Inst* y = ext ? x->ops[0] : x;
+                Inst* zero = ib.entry_const(y->ty, 0);
+                s = ib.select(c, on_true ? y : zero, on_true ? zero : y);
+                if (ext) s = ib.make(x->op, Ty::I64, {s});
+            }
             u->set_op(Op::Add);
             set_operands(u, {p, s});
             any = true;
@@ -4353,33 +4864,6 @@ struct LoopRewriteUndo {
     }
 };
 
-struct CallsInLoops {
-    int known = -1;
-    bool operator()(const Function& f) {
-        if (known >= 0) return known != 0;
-        known = 0;
-        Vec<Block*> blocks;
-        i32 ids = 0;
-        for (Block* b : f.blocks) {
-            ids = max(ids, b->id + 1);
-            if (any_of(b->insts, [](const Inst* i) { return i->op == Op::Call; }))
-                blocks.push_back(b);
-        }
-        Vec<u8> seen(usize(ids), 0);
-        for (Block* c : blocks) {
-            std::fill(seen.begin(), seen.end(), 0);
-            Vec<Block*> work(c->succs.begin(), c->succs.end());
-            while (!work.empty()) {
-                Block* x = take_back(work);
-                if (x == c) return known = 1, true;
-                if (!exchange(seen[x->id], 1))
-                    work.insert(work.end(), x->succs.begin(), x->succs.end());
-            }
-        }
-        return false;
-    }
-};
-
 struct SelfCounter {
     Inst *t, *cmp, *i, *i1;
     Block* pre;
@@ -4512,7 +4996,7 @@ static bool capped_short(const Inst* n, const Inst* s0, bool sgn) {
 }
 
 static bool widen_constant_counter(
-    Function& f, Block* b, const SelfCounter& sc, LoopRewriteUndo& dl, CallsInLoops& calls_in_loops
+    Function& f, Block* b, const SelfCounter& sc, LoopRewriteUndo& dl
 ) {
     if (sc.step != 1 || (sc.cmp->op != Op::Ult && sc.cmp->op != Op::Slt)) return false;
     Inst *t = sc.t, *cmp = sc.cmp, *i = sc.i, *i1 = sc.i1;
@@ -4540,7 +5024,6 @@ static bool widen_constant_counter(
             for (Inst* o : u->ops)
                 if ((o == cmp && u != t) || (x != b && contains(exts, o)))
                     return false;
-    if (!vals.empty() && calls_in_loops(f)) return false;
     dl.reset(b, sc.pre, t, cmp);
     Vec<Inst*> keep;
     for (Inst* x : b->insts)
@@ -4567,7 +5050,7 @@ static bool widen_constant_counter(
 }
 
 static bool index_counted_loop(
-    Function& f, Block* b, const SelfCounter& sc, LoopRewriteUndo& dl, CallsInLoops& calls_in_loops, UseTable& ut
+    Function& f, Block* b, const SelfCounter& sc, LoopRewriteUndo& dl, UseTable& ut
 ) {
     if (sc.step != 1 || (sc.cmp->op != Op::Ult && sc.cmp->op != Op::Slt)) return false;
     Inst *t = sc.t, *cmp = sc.cmp, *i = sc.i, *i1 = sc.i1;
@@ -4581,7 +5064,7 @@ static bool index_counted_loop(
     if (capped_short(n, s0, sgn)) return false;
     if (ut.uses(f, i1) != 2 || ut.outside(f, i1) || ut.uses(f, cmp) != 1 || ut.outside(f, i)) return false;
     bool valued = ut.uses(f, i) >= 2;
-    if (!valued || (s0->is_const() && calls_in_loops(f))) return false;
+    if (!valued) return false;
     dl.reset(b, sc.pre, t, cmp);
     b->erase_inst(cmp);
     IRBuilder ib(f);
@@ -4927,7 +5410,7 @@ class SearchVectorizer {
             || !i1->ops[1]->is_const(1))
             return false;
         Inst* lc = lt->ops[0];
-        if (lc->op != Op::Slt || lc->block != l || lc->ops[0] != i1 || lc->ops[1]->block == l || lc->ops[1]->block == b
+        if ((lc->op != Op::Slt && lc->op != Op::Ult) || lc->block != l || lc->ops[0] != i1 || lc->ops[1]->block == l || lc->ops[1]->block == b
             || lc->ops[1]->ty != Ty::I64)
             return false;
         if (l->insts.size() != 3) return false;
@@ -4945,7 +5428,8 @@ class SearchVectorizer {
         stop_eq_ = to_latch_true ? !eq : eq;
         iv_ = i;
         bound_ = lc->ops[1];
-        return only(b, {i, load_, c, t}, load_->ops[0]);
+        auto low = find_if(b->insts, [&](const Inst* x) { return x->op == Op::Trunc && x->ops[0] == i; });
+        return only(b, {i, load_, c, t, low != b->insts.end() ? *low : i}, load_->ops[0]);
     }
 
     void transform() {
@@ -4961,6 +5445,7 @@ class SearchVectorizer {
         auto pb = ib_.before_terminator(pre_);
         i64 P = prologue_bytes / es;
         Inst* room = pb.make(Op::Slt, Ty::I32, {pb.make(Op::Add, Ty::I64, {S, c64(P + vb_ / es - 1)}), bound_});
+        if (lcmp_->op == Op::Ult) room = pb.make(Op::And, Ty::I32, {room, pb.make(Op::Ult, Ty::I32, {S, c64(max_elements)})});
         Inst* stop_at = pb.make(Op::Select, Ty::I64, {room, pb.make(Op::Add, Ty::I64, {S, c64(P)}), bound_});
         usize top = 0;
         Inst* limit = ib_.at(h_, top).make(Op::Phi, Ty::I64);
@@ -4979,7 +5464,7 @@ class SearchVectorizer {
         l2->preds = {latch_};
         IRBuilder lb(f_, l2);
         S = lcmp_->ops[0];
-        lb.end(lb.make(Op::Slt, Ty::I32, {S, bound_}), l3, exit_);
+        lb.end(lb.make(lcmp_->op, Ty::I32, {S, bound_}), l3, exit_);
         l3->preds = {l2};
         IRBuilder cb(f_, l3);
         Inst* rest = cb.make(Op::Sub, Ty::I64, {cb.make(Op::Sub, Ty::I64, {bound_, S}), c64(vb_ / es)});
@@ -5569,6 +6054,748 @@ class InterleaveVectorizer {
 };
 }
 
+namespace {
+class RecordVectorizer {
+   public:
+    explicit RecordVectorizer(Function& f) : f_(f) {}
+    bool run() {
+        return each_loop_block(f_, [&](Block* b) {
+            CountedLoop c;
+            if (!match(b, c)) return false;
+            if (Facts::on) [[unlikely]] Facts::vectorized(f_, b, "records");
+            return transform(c), uses_.invalidate(), true;
+        });
+    }
+
+   private:
+    struct Place {
+        Vec<Pair<Inst*, i64>> terms;
+        Inst* by = nullptr;
+        i64 scale = 0, stride = 0, off = 0;
+        bool like(const Place& o) const { return terms == o.terms && by == o.by && scale == o.scale && stride == o.stride; }
+    };
+    struct Access {
+        Inst* i;
+        Place at;
+        usize pos;
+    };
+    struct Group {
+        Place at;
+        Inst* addr;
+        i64 size = 0, end = 0;
+        Vec<Pair<Inst*, i64>> in;
+        Inst* out[4] = {};
+        usize last_load = 0, first_store = ~usize{0};
+        usize read[4] = {}, written[4] = {};
+        bool stored() const { return out[0]; }
+        bool fixed() const { return !at.by && !at.stride; }
+        Inst *base = nullptr, *step = nullptr, *lo = nullptr, *hi = nullptr;
+        i64 width() const { return ty_size(in.empty() ? out[0]->mem : in[0].first->mem); }
+    };
+    UseTable uses_;
+    Function& f_;
+    IRBuilder ib_{f_};
+    Vec<Group> groups_;
+    const Block* b_ = nullptr;
+
+    bool place(Inst* x, i64 k, const CountedLoop& c, Place& p, int depth) const {
+        if (x->is_const()) return p.off = i64(u64(p.off) + u64(x->imm) * u64(k)), true;
+        if (x == c.iv) return p.stride += k, true;
+        if (depth == 0 || x->ty != Ty::I64) return false;
+        if (x->block != b_) {
+            if (x->op == Op::Add && x->ops[1]->is_const()) return place(x->ops[1], k, c, p, 0) && place(x->ops[0], k, c, p, depth - 1);
+            return p.terms.push_back({x, k}), true;
+        }
+        if (x->op == Op::Add) return place(x->ops[0], k, c, p, depth - 1) && place(x->ops[1], k, c, p, depth - 1);
+        if (x->op == Op::Sub) return place(x->ops[0], k, c, p, depth - 1) && place(x->ops[1], -k, c, p, depth - 1);
+        if (k > 1 << 20 || k < -(1 << 20) || (x->op != Op::Shl && x->op != Op::Mul)) return false;
+        if (Inst* y = x->ops[1]; y->is_const())
+            return y->imm >= 0 && y->imm <= (x->op == Op::Shl ? 20 : 1 << 20) && place(x->ops[0], x->op == Op::Shl ? k << y->imm : k * y->imm, c, p, depth - 1);
+        if (x->op == Op::Shl || p.by) return false;
+        int s = x->ops[1]->block == b_;
+        Place q;
+        if (x->ops[s ? 0 : 1]->block == b_ || !place(x->ops[s], 1, c, q, depth - 1) || !q.terms.empty() || q.by || !q.stride) return false;
+        p.by = x->ops[s ? 0 : 1], p.scale = k * q.stride;
+        if (q.off) p.terms.push_back({p.by, k * q.off});
+        return true;
+    }
+    static void settle(Place& p) {
+        std::ranges::sort(p.terms, [](const auto& a, const auto& b) { return a.first->id < b.first->id; });
+        usize n = 0;
+        for (auto t : p.terms) {
+            if (n && p.terms[n - 1].first == t.first) p.terms[n - 1].second += t.second;
+            else p.terms[n++] = t;
+        }
+        p.terms.resize(n);
+    }
+    static bool contiguous(const Group& g) { return !g.at.by && g.at.stride > 0 && g.end <= g.at.stride; }
+    bool checked(usize k, usize s) const {
+        const Group &a = groups_[k], &d = groups_[s];
+        return k != s && d.stored() && !(a.stored() && k < s) && !a.at.like(d.at) && !distinct_objects(f_, a.addr, d.addr);
+    }
+    void bounds(Block* at_, Group& g, const CountedLoop& c) {
+        if (g.lo) return;
+        auto gb = ib_.before_terminator(at_);
+        auto at = [&](Inst* j) { return gb.make(Op::Add, Ty::I64, {g.base, gb.make(Op::Mul, Ty::I64, {j, g.step})}); };
+        g.lo = at(c.start), g.hi = at(gb.make(Op::Sub, Ty::I64, {c.bound, ib_.entry_const(Ty::I64, 1)}));
+        if (g.at.by || g.at.stride < 0) {
+            Inst* down = gb.make(Op::Slt, Ty::I32, {g.step, ib_.entry_const(Ty::I64, 0)});
+            Inst* lo = gb.select(down, g.hi, g.lo);
+            g.hi = gb.select(down, g.lo, g.hi), g.lo = lo;
+        }
+        g.hi = gb.make(Op::Add, Ty::I64, {g.hi, ib_.entry_const(Ty::I64, g.end)});
+    }
+
+    Inst* guard(Block* g, const CountedLoop& c, i64 turn) {
+        auto gb = ib_.before_terminator(g);
+        Inst* ok = nullptr;
+        for (Group& x : groups_) {
+            for (auto [o, k] : x.at.terms) {
+                Inst* y = k == 1 ? o : gb.make(Op::Mul, Ty::I64, {o, ib_.entry_const(Ty::I64, k)});
+                x.base = x.base ? gb.make(Op::Add, Ty::I64, {x.base, y}) : y;
+            }
+            x.base = gb.offset(x.base ? x.base : ib_.entry_const(Ty::I64, 0), x.at.off);
+            x.step = !x.at.by ? ib_.entry_const(Ty::I64, x.at.stride) : gb.make(Op::Mul, Ty::I64, {x.at.by, ib_.entry_const(Ty::I64, x.at.scale)});
+        }
+        for (usize s = 0; s < groups_.size(); ++s)
+            for (usize k = 0; k < groups_.size(); ++k) {
+                Group &a = groups_[k], &d = groups_[s];
+                if (!checked(k, s)) continue;
+                Inst* apart;
+                if (contiguous(a) && a.at.stride == d.at.stride) {
+                    bool each = a.width() == d.width() && std::ranges::equal(a.read, d.written, std::less_equal{});
+                    bool first = !a.stored() && (each || a.last_load < d.first_store);
+                    apart = same_or_span_apart(f_, g, a.base, d.base, turn * a.at.stride);
+                    if (!first) apart = gb.make(Op::And, Ty::I32, {apart, gb.make(Op::Ne, Ty::I32, {a.base, d.base})});
+                } else {
+                    bounds(g, a, c), bounds(g, d, c);
+                    apart = ranges_apart(gb, [&] { return a.lo; }, [&] { return a.hi; }, [&] { return d.lo; }, [&] { return d.hi; });
+                }
+                ok = ok ? gb.make(Op::And, Ty::I32, {ok, apart}) : apart;
+            }
+        return ok;
+    }
+    using Parts = Vec<Inst*>;
+    struct Range {
+        i64 lo = INT32_MIN, hi = INT32_MAX;
+        bool in(Range o) const { return lo >= o.lo && hi <= o.hi; }
+    };
+    static Range numbers(i64 w, bool sign) { return sign ? Range{-(i64{1} << (8 * w - 1)), (i64{1} << (8 * w - 1)) - 1} : Range{0, (i64{1} << (8 * w)) - 1}; }
+    Vec<Range> range_;
+    Vec<Parts> parts_;
+    Vec<Pair<Group*, i64>> field_;
+    i64 vf_ = 16, w_ = 1, cost_ = 0;
+    bool dry_ = true, over_ = false, fp_ = false, f32_ = false;
+    Inst *jv_ = nullptr, *none_ = nullptr;
+    Block *g_ = nullptr, *v_ = nullptr;
+
+    Range range_of(const Inst* x) const {
+        if (x->is_const()) return {i64(i32(x->imm)), i64(i32(x->imm))};
+        return x->block == b_ ? range_[x->id] : Range{};
+    }
+    struct Sum {
+        Inst *phi, *upd;
+        Vec<Inst*> of;
+        Inst *start, *total = nullptr;
+    };
+    Vec<Sum> sums_;
+    bool find_sums(Block* b, const CountedLoop& c, Vec<u8>& part) {
+        sums_.clear();
+        for (Inst* p : b->phis()) {
+            if (p == c.iv) continue;
+            Inst* u = p->ops[c.back_idx];
+            bool fp = p->ty == Ty::F64;
+            if ((p->ty != Ty::I32 && p->ty != Ty::I64 && !fp) || u->block != b || uses_in(b, p) != 1 || uses_.outside(f_, p) || sums_.size() == 4) return false;
+            Sum n{p, u, {}, p->ops[c.pre_idx]};
+            if (fp) {
+                Inst* a = u->op == Op::FRound32 ? u->ops[0] : nullptr;
+                if (!a || a->block != b || a->op != Op::FAdd || uses_.uses(f_, a) != 1 || uses_in(b, u) != 1 || (a->ops[0] != p && a->ops[1] != p))
+                    return false;
+                part[u->id] = part[a->id] = part[p->id] = 1, n.of.push_back(a->ops[a->ops[0] == p]);
+                sums_.push_back(std::move(n));
+                continue;
+            }
+            auto reaches = [&](auto&& self, const Inst* x, int depth) -> bool {
+                return x == p
+                    || (depth && x->block == b && x->op == Op::Add && uses_in(b, x) == 1
+                        && (self(self, x->ops[0], depth - 1) || self(self, x->ops[1], depth - 1)));
+            };
+            for (Inst* x = u; x != p;) {
+                if (!reaches(reaches, x, 4) || (x != u && uses_.outside(f_, x))) return false;
+                usize k = reaches(reaches, x->ops[0], 3) ? 0 : 1;
+                part[x->id] = 1, n.of.push_back(x->ops[1 - k]), x = x->ops[k];
+            }
+            for (usize k = 0; k < n.of.size() && p->ty == Ty::I64;) {
+                Inst* x = n.of[k];
+                if (x->block != b || x->op != Op::Add || uses_.uses(f_, x) != 1) ++k;
+                else part[x->id] = 1, n.of[k] = x->ops[0], n.of.push_back(x->ops[1]);
+            }
+            part[p->id] = 1;
+            sums_.push_back(std::move(n));
+        }
+        return true;
+    }
+    static bool fits(Range r, i64 w) { return r.in(numbers(w, r.lo < 0)); }
+    static bool widens(const Inst* x) { return x->ty == Ty::I64 && (x->op == Op::SExt || x->op == Op::ZExt); }
+    static int log2_of(i64 w) { return std::countr_zero(u64(w)); }
+    Ty lane_of(i64 w) const { return fp_ ? w == 4 ? Ty::F32 : Ty::F64 : w == 1 ? Ty::I8 : w == 2 ? Ty::I16 : Ty::I32; }
+
+    struct Saturated {
+        const Inst* sum = nullptr;
+        i64 size = 0;
+        bool uns = false;
+    };
+    Saturated saturated(const Inst* i) const {
+        const Inst* x;
+        i64 a = 0, b = 0;
+        bool top;
+        if (!caps(i, x, a, top) || (x->op != Op::Add && x->op != Op::Sub) || x->ty != Ty::I32 || x->block != b_) return {};
+        Range p = range_of(x->ops[0]), q = range_of(x->ops[1]);
+        auto within = [&](Range r) { return p.in(r) && q.in(r); };
+        if (i->ops[2] == x) {
+            for (i64 w : {1, 2})
+                if (Range all = numbers(w, false); within(all) && (x->op == Op::Add ? top && a == all.hi : !top && a == 0 && (w == 2 || !within({0, 0}))))
+                    return {x, w, true};
+            return {};
+        }
+        if (!limits(i, x, b, a)) return {};
+        for (i64 w : {1, 2})
+            if (Range all = numbers(w, true); a == all.hi && b == all.lo && within(all)) return {x, w, false};
+        return {};
+    }
+    struct Gap {
+        const Inst* of = nullptr;
+        i64 w = 0;
+        bool uns = false;
+    };
+    Gap gap(const Inst* i) const {
+        if (i->op != Op::Select || i->ty != Ty::I32 || i->ops[0]->block != b_) return {};
+        const Inst *c = i->ops[0], *d = i->ops[1], *e = i->ops[2], *of = c->ops[0];
+        Vec<const Inst*> ok;
+        if (d->op == Op::Sub && e->op == Op::Sub && d->ops[0] == e->ops[1] && d->ops[1] == e->ops[0]) {
+            const Inst* more = c->op == Op::Sgt || c->op == Op::Sge ? d : c->op == Op::Slt || c->op == Op::Sle ? e : nullptr;
+            if (!more || more->ops[0] != of || more->ops[1] != c->ops[1]) return {};
+            of = d;
+        } else if (of->op != Op::Sub || !is_abs(i, of, ok)) {
+            return {};
+        }
+        if (of->block != b_) return {};
+        for (i64 w : {1, 2})
+            for (bool uns : {true, false})
+                if (range_of(of->ops[0]).in(numbers(w, !uns)) && range_of(of->ops[1]).in(numbers(w, !uns))) return {of, w, uns};
+        return {};
+    }
+    struct Test {
+        i64 w = 0;
+        bool uns = false;
+    };
+    Test test(const Inst* c) const {
+        if (c->block != b_ || !is_int_compare(c->op) || c->ops[0]->ty != Ty::I32) return {};
+        Range a = range_of(c->ops[0]), b = range_of(c->ops[1]);
+        for (i64 w : {1, 2, 4}) {
+            i64 all = i64{1} << (8 * w);
+            bool plain = a.in(numbers(w, false)) && b.in(numbers(w, false)), sign = a.in(numbers(w, true)) && b.in(numbers(w, true));
+            if (c->op == Op::Eq || c->op == Op::Ne) {
+                if (max(a.hi, b.hi) - min(a.lo, b.lo) < all) return {w, true};
+            } else if (c->op >= Op::Ult) {
+                bool below = c->op == Op::Ult || c->op == Op::Uge;
+                if (plain || w == 4 || (b.lo == b.hi && b.lo >= 0 && b.hi + !below < all && a.lo >= b.hi + !below - all && a.hi < all)) return {w, true};
+            } else if (plain || sign || w == 4) {
+                return {w, !sign};
+            }
+        }
+        return {};
+    }
+    const Inst* clamped(const Inst* i, i64 to) const {
+        const Inst* x;
+        i64 a, b;
+        if (i->block != b_ || i->op != Op::Select || i->ops[2]->block != b_ || !limits(i, x, b, a)) return nullptr;
+        Range all = numbers(to, true);
+        return (a == all.hi && b == all.lo) || (to == 1 && a == 255 && b == 0) ? x : nullptr;
+    }
+    const Group* joined(const Inst* x, bool& swap) const {
+        if (w_ != 2 || (x->op != Op::Or && x->op != Op::Add && x->op != Op::Xor) || x->block != b_) return nullptr;
+        for (int k : {0, 1}) {
+            const Inst *h = x->ops[k], *l = x->ops[1 - k];
+            if (h->op != Op::Shl || h->block != b_ || !h->ops[1]->is_const(8)) continue;
+            h = h->ops[0];
+            if (h->op != Op::Load || l->op != Op::Load || h->block != b_ || l->block != b_ || h->mem != Ty::I8 || l->mem != Ty::I8 || l->mem_signed) continue;
+            auto [g, at] = field_[h->id];
+            auto [g2, at2] = field_[l->id];
+            if (!g || g != g2 || g->size != 2 || at == at2) continue;
+            return swap = at < at2, g;
+        }
+        return nullptr;
+    }
+    bool chosen(const Inst* i) const { return i->op == Op::Select && i->ty == Ty::I32 && test(i->ops[0]).w && !saturated(i).sum; }
+    static i64 extends(const Inst* i) { return i->ty == Ty::I32 ? extension_bytes(i) : 0; }
+    bool measure(Inst* i) {
+        Range a = range_of(i->ops[0]), b = i->ops.size() > 1 ? range_of(i->ops[1]) : Range{}, r;
+        const Inst* y = i->ops.size() > 1 ? i->ops[1] : nullptr;
+        switch (i->op) {
+            case Op::Add: r = {a.lo + b.lo, a.hi + b.hi}; break;
+            case Op::Sub: r = {a.lo - b.hi, a.hi - b.lo}; break;
+            case Op::Mul: {
+                i64 p[4] = {a.lo * b.lo, a.lo * b.hi, a.hi * b.lo, a.hi * b.hi};
+                r = {*std::min_element(p, p + 4), *std::max_element(p, p + 4)};
+                break;
+            }
+            case Op::And: r = b.lo >= 0 ? Range{0, b.hi} : a.lo >= 0 ? Range{0, a.hi} : Range{}; break;
+            case Op::Or:
+            case Op::Xor: r = a.lo >= 0 && b.lo >= 0 ? Range{0, i64(std::bit_ceil(u64(max(a.hi, b.hi)) + 1)) - 1} : Range{}; break;
+            case Op::Shl:
+                if (!y->is_const() || y->imm < 0 || y->imm > 31) return false;
+                r = {a.lo * (i64{1} << y->imm), a.hi * (i64{1} << y->imm)};
+                break;
+            case Op::Shr:
+            case Op::Sar: {
+                if (!y->is_const() || y->imm < 1 || y->imm > 31) return false;
+                if (i->op == Op::Shr && a.lo < 0) return false;
+                r = {a.lo >> y->imm, a.hi >> y->imm};
+                i64 w = 1;
+                while (w < 4 && !(fits(a, w) && y->imm < 8 * w)) w *= 2;
+                w_ = max(w_, w);
+                break;
+            }
+            default: return false;
+        }
+        if (r.lo < INT32_MIN || r.hi > INT32_MAX) r = {};
+        range_[i->id] = r;
+        return true;
+    }
+
+    bool match(Block* b, CountedLoop& c) {
+        if (!counted_loop(b, c) || c.cmp->op != Op::Slt || c.step != 1 || c.iv->ty != Ty::I64 || c.bound->ty != Ty::I64 || b->insts.size() > 160
+            || tiny_trip(c.start, c.bound) || (c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < 8))
+            return false;
+        b_ = b;
+        usize ids = usize(f_.next_id);
+        range_.assign(ids, {}), field_.assign(ids, {nullptr, 0});
+        Vec<u8> known(ids, 0);
+        Vec<Access> all;
+        i64 work = 0, least = 8;
+        Vec<i64> sats;
+        bool narrow = false, cut = false;
+        Vec<const Inst*> picks;
+        w_ = 1, fp_ = f32_ = false;
+        Vec<u8> part(ids, 0);
+        if (!find_sums(b, c, part)) return false;
+        for (const Inst* i : b->insts)
+            if (i->op == Op::Load || i->op == Op::Store) fp_ |= i->mem == Ty::F32 || i->mem == Ty::F64, f32_ |= i->mem == Ty::F32;
+        if (!fp_ && c.start->is_const() && c.bound->is_const() && const_span(c.start, c.bound) < 32) return false;
+        if (!sums_.empty()) w_ = 4;
+        for (const Sum& k : sums_) {
+            work += i64(k.of.size());
+            for (const Inst* x : k.of) narrow |= x->ty == Ty::I64 && (!widens(x) || x->ops[0]->op == Op::Mul);
+        }
+        cut = narrow;
+        auto value = [&](const Inst* x) {
+            if (fp_) return x->block == b ? known[x->id] == 1 : x->ty == Ty::F64 && (!f32_ || is_float_exact(x));
+            return x->ty == Ty::I32 && !(x->block == b && part[x->id]) && (x->block != b || x->is_const() || known[x->id]);
+        };
+        auto narrow_value = [&](const Inst* x) { return x->is_const() ? x->imm == i32(x->imm) : x->block == b && known[x->id]; };
+        for (usize n = 0; n < b->insts.size(); ++n) {
+            Inst* i = b->insts[n];
+            if (part[i->id]) continue;
+            if (uses_.outside(f_, i)) return false;
+            if (i == c.iv || i == c.next || i == c.cmp || i == b->terminator() || i->is_const()) continue;
+            if (i->op == Op::Load || i->op == Op::Store) {
+                if (fp_ ? i->mem != (f32_ ? Ty::F32 : Ty::F64) : i->mem != Ty::I8 && i->mem != Ty::I16 && i->mem != Ty::I32) return false;
+                if (i->op == Op::Load ? i->ty != (fp_ ? Ty::F64 : Ty::I32) : !value(i->ops[1])) return false;
+                i64 size = ty_size(i->mem);
+                Access a{i, {}, n};
+                if (!place(i->ops[0], 1, c, a.at, 8) || (a.at.by ? a.at.stride : !a.at.stride && i->op == Op::Store)) return false;
+                settle(a.at), all.push_back(std::move(a));
+                least = min(least, size), w_ = max(w_, size), ++work;
+                if (fp_) {
+                    known[i->id] = i->op == Op::Load;
+                } else if (i->op == Op::Load) {
+                    known[i->id] = 1;
+                    if (size < 4) range_[i->id] = numbers(size, i->mem_signed);
+                }
+            } else if (fp_ && i->ty == Ty::F64) {
+                bool cut = i->op == Op::FRound32;
+                if (cut ? !f32_ || i->ops[0]->block != b || !known[i->ops[0]->id]
+                        : !computes(i->op) || (f32_ && uses_.uses(f_, i) != 1) || !std::ranges::all_of(i->ops, value))
+                    return false;
+                known[i->id] = f32_ && !cut && i->op != Op::FNeg ? 2 : 1, work += !cut;
+            } else if (is_int_compare(i->op) && i->ops[0]->ty == Ty::I32 && (i->op == Op::Sgt || i->op == Op::Slt || (value(i->ops[0]) && value(i->ops[1])))) {
+                if (any_of(b->insts, [&](const Inst* u) { return contains(u->ops, i) && (u->op != Op::Select || u->ops[1] == i || u->ops[2] == i); }))
+                    return false;
+                ++work;
+            } else if (i->op == Op::Select) {
+                const Inst* of;
+                i64 at;
+                bool top;
+                ++work;
+                if (Gap t = gap(i); t.of && value(t.of->ops[0]) && value(t.of->ops[1])) {
+                    w_ = max(w_, t.w), range_[i->id] = numbers(t.w, false), known[i->id] = 1, narrow = cut = true;
+                } else if (Saturated t = saturated(i); t.sum) {
+                    sats.push_back(t.size), narrow |= !t.uns;
+                    range_[i->id] = numbers(t.size, !t.uns), known[i->id] = 1;
+                } else if (chosen(i) && value(i->ops[0]->ops[0]) && value(i->ops[0]->ops[1]) && value(i->ops[1]) && value(i->ops[2])) {
+                    Range x = range_of(i->ops[1]), y = range_of(i->ops[2]);
+                    range_[i->id] = {min(x.lo, y.lo), max(x.hi, y.hi)}, known[i->id] = 1;
+                    picks.push_back(i);
+                } else if (!caps(i, of, at, top)) {
+                    return false;
+                }
+            } else if (i64 size = extends(i)) {
+                if (!value(i->ops[0])) return false;
+                Range x = range_of(i->ops[0]);
+                if (!x.in(numbers(size, i->op == Op::SExt8 || i->op == Op::SExt16))
+                    && any_of(b->insts, [&](const Inst* u) { return contains(u->ops, i) && (u->op != Op::Store || i64(ty_size(u->mem)) > size); }))
+                    return false;
+                range_[i->id] = x, known[i->id] = 1;
+            } else if (i->ty == Ty::I32) {
+                if (fp_ || i->ops.empty() || !std::ranges::all_of(i->ops, [&](const Inst* o) { return value(o); }) || !measure(i)) return false;
+                known[i->id] = 1, ++work;
+            } else if (widens(i)) {
+                if (!value(i->ops[0])) return false;
+                range_[i->id] = range_of(i->ops[0]), known[i->id] = i->op == Op::SExt || range_[i->id].lo >= 0;
+            } else if (i->ty != Ty::I64 || (i->op != Op::Add && i->op != Op::Sub && i->op != Op::Shl && i->op != Op::Mul)) {
+                return false;
+            } else if (std::ranges::all_of(i->ops, narrow_value) && measure(i)) {
+                known[i->id] = range_[i->id].lo != INT32_MIN || range_[i->id].hi != INT32_MAX, ++work;
+            }
+        }
+        bool other = false;
+        for (const Inst* p : picks) {
+            if (any_of(b->insts, [&](const Inst* u) { return contains(u->ops, p) && u->op == Op::Select && saturated(u).sum; })) continue;
+            auto saves = [&](const Inst* v) {
+                return std::ranges::all_of(b->insts,
+                    [&](const Inst* u) { return !contains(u->ops, v) || (u->op == Op::Store && u->mem != Ty::I32 && clamped(v, ty_size(u->mem))); });
+            };
+            if (saves(p)) {
+                const Inst* v = p->ops[2]->ops[2];
+                w_ = max(w_, fits(range_of(v), 2) && range_of(v).hi < 32768 ? i64{2} : i64{4}), narrow = cut = true;
+                continue;
+            }
+            if (any_of(picks, [&](const Inst* u) { return contains(u->ops, p) && u->ops[2] == p && saves(u); })) continue;
+            const Inst* q = p->ops[0];
+            w_ = max(w_, test(q).w), narrow = true;
+            other |= !((q->ops[0] == p->ops[1] && q->ops[1] == p->ops[2]) || (q->ops[0] == p->ops[2] && q->ops[1] == p->ops[1]));
+        }
+        auto moves = [&](Op op, Ty t) { return any_of(all, [&](const Access& x) { return x.i->op == op && x.i->mem == t; }); };
+        if (w_ == 2 && moves(Op::Store, Ty::I8)) {
+            for (const Access& a : all) {
+                if (a.i->op != Op::Store || a.i->mem != Ty::I8) continue;
+                const Inst* x = a.i->ops[1];
+                while (x->block == b_ && extends(x) && uses_.uses(f_, x) == 1) x = x->ops[0];
+                if (const Inst* v = clamped(x, 1); v && !range_of(v).in(numbers(2, true))) return false;
+            }
+        }
+        if (w_ == 2 && moves(Op::Load, Ty::I16) && moves(Op::Store, Ty::I8)) narrow = cut = true;
+        if (narrow && !cut && sats.empty() && (!other || w_ > 2)) return false;
+        if (fp_ && !f32_ && !sums_.empty()) return false;
+        vf_ = 16 / least;
+        auto term = [&](const Inst* x) { return x->block == b && (known[x->id] == 1 || (widens(x) && known[x->ops[0]->id])); };
+        for (const Sum& k : sums_)
+            if (!std::ranges::all_of(k.of, term)) return false;
+        if (all.empty() || !group(all, narrow) || any_of(sats, [&](i64 size) { return size != w_; })) return false;
+        dry_ = true, cost_ = 0, none_ = c.iv, g_ = nullptr, v_ = b;
+        build();
+        return (cost_ + 4) * 10 < 8 * (work * vf_ + 4);
+    }
+    static bool computes(Op op) { return op == Op::FAdd || op == Op::FSub || op == Op::FMul || op == Op::FDiv || op == Op::FNeg || op == Op::FSqrt; }
+    bool group(Vec<Access>& all, bool wide) {
+        groups_.clear(), over_ = false;
+        std::ranges::stable_sort(all, [](const Access& a, const Access& b) { return a.at.off < b.at.off; });
+        for (const Access& a : all) {
+            Group* g = nullptr;
+            i64 w = ty_size(a.i->mem), span = a.at.by ? 4 * w : a.at.stride ? std::abs(a.at.stride) : 128;
+            for (Group& x : groups_)
+                if (x.at.like(a.at) && a.at.off - x.at.off < span && x.width() == w) g = &x;
+            if (!g) g = &groups_.emplace_back(Group{a.at, a.i->ops[0]});
+            i64 at = a.at.off - g->at.off, n = at / w;
+            if (at % w || (n >= 4 && a.i->op == Op::Store)) return false;
+            g->end = max(g->end, at + w);
+            if (a.i->op == Op::Load) {
+                g->in.push_back({a.i, at}), g->last_load = max(g->last_load, a.pos);
+                if (n < 4) g->read[n] = max(g->read[n], a.pos);
+                continue;
+            }
+            if (g->out[n]) return false;
+            g->out[n] = a.i, g->written[n] = a.pos, g->first_store = min(g->first_store, a.pos);
+        }
+        bool stores = false;
+        usize fixed = 0;
+        for (Group& g : groups_) {
+            i64 w = g.width();
+            for (auto [i, at] : g.in) field_[i->id] = {&g, at / w};
+            if (g.fixed()) {
+                if ((fixed += g.in.size()) > 16) return false;
+                continue;
+            }
+            if (contiguous(g) && g.at.stride % w == 0 && g.at.stride <= 4 * w) g.size = g.at.stride / w;
+            bool any = g.out[0] || g.out[1] || g.out[2] || g.out[3];
+            if (!g.size && (any || !fp_ || f32_)) return false;
+            wide |= g.size != 1, stores |= any;
+            over_ |= !g.in.empty() && g.size && g.end < g.at.stride;
+            for (i64 k = 0; k < g.size && any; ++k)
+                if (!g.out[k] || (!g.in.empty() && g.read[k] > g.written[k])) return false;
+        }
+        for (const Group& s : groups_)
+            for (const Group& x : groups_)
+                if (s.stored() && &x != &s && x.at.like(s.at))
+                    if (i64 d = x.at.off - s.at.off; d < vf_ * s.at.stride && -d < vf_ * s.at.stride) return false;
+        return wide && (stores || !sums_.empty());
+    }
+
+    Inst* vector(Block* at, i64 w, Op op, InitList<Inst*> ops, i64 enc = 0) {
+        if (dry_) return cost_ += at == v_, none_;
+        Inst* x = ib_.before_terminator(at).make(op, lane_of(w) == Ty::F64 ? Ty::V2F64 : Ty::V128, ops);
+        x->mem = lane_of(w), x->imm = enc;
+        return x;
+    }
+    Inst* permute(i64 w, u32 opc, Inst* x, Inst* y) { return vector(v_, w, Op::VOp, {x, y}, neon_vop_permute(log2_of(w), opc)); }
+    Inst* address(const Group& g, i64 off, bool next = false) {
+        auto vb = ib_.before_terminator(v_);
+        Inst* a = vb.make(Op::Add, Ty::I64, {g.base, vb.make(Op::Mul, Ty::I64, {jv_, g.step})});
+        if (next && g.at.by) a = vb.make(Op::Add, Ty::I64, {a, g.step});
+        else if (next) off += g.at.stride;
+        return off ? vb.make(Op::Add, Ty::I64, {a, ib_.entry_const(Ty::I64, off)}) : a;
+    }
+    Inst* fetch(const Group& g, i64 off, Ty t = Ty::V128, bool next = false) {
+        if (fp_ && t == Ty::V128 && !f32_) t = Ty::V2F64;
+        return dry_ ? none_ : ib_.before_terminator(v_).load(t, t, address(g, off, next));
+    }
+    Inst* structure(Ty t, InitList<Inst*> ops, i64 w, i64 n, i64 k = 0) {
+        Inst* x = ib_.before_terminator(v_).make(Op::VMem, t, ops);
+        x->mem = w == 1 ? Ty::I8 : w == 2 ? Ty::I16 : w == 4 ? Ty::I32 : Ty::I64, x->imm = neon_vmem_fields(n, log2_of(w), k);
+        return x;
+    }
+    Parts widened(Inst* x, i64 from, bool sign) {
+        Parts r{x};
+        for (i64 w = from; w < w_; w *= 2) {
+            Parts next;
+            for (Inst* y : r) {
+                next.push_back(vector(v_, 2 * w, Op::VOp, {y}, x86_vop_pmovx_xmm(sign, w == 1 ? 0 : 3)));
+                next.push_back(vector(v_, 2 * w, Op::VOp, {y}, neon_vop_extend_high(!sign, log2_of(w))));
+            }
+            r = std::move(next);
+        }
+        return r;
+    }
+    void load(const Group& g) {
+        i64 w = g.width(), n = g.size;
+        auto used = [&](i64 k) { return any_of(g.in, [&](const auto& p) { return p.second == k * w; }); };
+        auto give = [&](i64 k, Inst* x) {
+            for (auto [i, at] : g.in)
+                if (at == k * w)
+                    for (Inst* y : widened(x, w, i->mem_signed)) parts_[i->id].push_back(y);
+        };
+        for (i64 k = 0; !n && k * w < g.end; ++k) {
+            if (!used(k)) continue;
+            cost_ += 2;
+            if (used(k + 1)) {
+                Inst *x = fetch(g, k * w), *y = fetch(g, k * w, Ty::V128, true);
+                give(k, permute(w, 3, x, y)), give(k + 1, permute(w, 7, x, y)), ++k;
+            } else {
+                give(k, vector(v_, w, Op::VPack, {fetch(g, k * w, Ty::F64), fetch(g, k * w, Ty::F64, true)}));
+            }
+        }
+        bool whole = n == 3 || (n > 1 && used(0) && used(1) && (n == 2 || (used(2) && used(3))));
+        for (i64 off = 0; off < vf_ * w * n; off += 16 * n) {
+            cost_ += n;
+            Inst *x[4], *at = dry_ || !whole ? none_ : address(g, off);
+            for (i64 k = 0; k < n; ++k) {
+                if (!whole) x[k] = fetch(g, off + 16 * k);
+                else x[k] = dry_ ? none_ : structure(lane_of(w) == Ty::F64 ? Ty::V2F64 : Ty::V128, {at, at}, w, n, k);
+            }
+            for (i64 k = 0; k < n && (whole || n == 1); ++k) give(k, x[k]);
+            for (i64 k = 0; k < 2 && n > 1 && !whole; ++k) {
+                u32 half = k ? 5 : 1;
+                if (n == 2) {
+                    if (used(k)) give(k, permute(w, half, x[0], x[1]));
+                } else if (used(k) || used(k + 2)) {
+                    Inst *l = permute(w, half, x[0], x[1]), *h = permute(w, half, x[2], x[3]);
+                    if (used(k)) give(k, permute(w, 1, l, h));
+                    if (used(k + 2)) give(k + 2, permute(w, 5, l, h));
+                }
+            }
+        }
+    }
+    Inst* scalar(Inst* x) {
+        if (x->is_const()) return ib_.entry_const(Ty::I32, x->imm);
+        if (!f32_) return x;
+        if (x->op != Op::FConst) return ib_.before_terminator(g_).make(Op::FTrunc, Ty::F32, {x});
+        Inst* s = IRBuilder(f_).at_index(f_.blocks[0], 0).make(Op::FConst, Ty::F32);
+        return s->fimm = x->fimm, s;
+    }
+    const Parts& parts(Inst* x) {
+        Parts& r = parts_[x->id];
+        if (!r.empty()) return r;
+        i64 n = vf_ * w_ / 16;
+        const Group* from = x->block == b_ && x->op == Op::Load ? field_[x->id].first : nullptr;
+        if (x->block != b_ || x->is_const()) {
+            r.assign(usize(n), dry_ ? none_ : vector(g_, w_, Op::Splat, {scalar(x)}));
+        } else if (from && from->fixed()) {
+            if (dry_) return r.assign(usize(n), none_), r;
+            auto gb = ib_.before_terminator(g_);
+            Inst* y = gb.load(fp_ ? x->mem : x->ty, x->mem, gb.offset(from->base, field_[x->id].second * from->width()));
+            y->mem_signed = x->mem_signed, r.assign(usize(n), vector(g_, w_, Op::Splat, {y}));
+        } else if (from) {
+            load(*field_[x->id].first);
+        } else if (fp_) {
+            Parts a = parts(x->ops[0]);
+            if (x->op == Op::FRound32) r = std::move(a);
+            else r = {x->ops.size() == 1 ? vector(v_, w_, x->op, {a[0]}) : vector(v_, w_, x->op, {a[0], parts(x->ops[1])[0]})};
+        } else if (bool swap = false; const Group* g = joined(x, swap)) {
+            cost_ += (n + 1) / 2;
+            for (i64 k = 0; k < n; ++k) {
+                Inst* y = fetch(*g, 16 * k);
+                parts_[x->id].push_back(swap ? vector(v_, 2, Op::VOp, {y}, neon_vop_swap_bytes(1)) : y);
+            }
+        } else if (Gap t = gap(x); t.of) {
+            Parts a = parts(t.of->ops[0]), y = parts(t.of->ops[1]);
+            for (i64 k = 0; k < n; ++k) parts_[x->id].push_back(vector(v_, w_, Op::VOp, {a[k], y[k]}, neon_vop(t.uns, log2_of(w_), neon_abs_diff)));
+        } else if (x->op == Op::Select && !saturated(x).sum) {
+            const Inst* c = x->ops[0];
+            bool uns = test(c).uns, equal = c->op == Op::Eq || c->op == Op::Ne,
+                 back = c->op == Op::Slt || c->op == Op::Sle || c->op == Op::Ult || c->op == Op::Ule;
+            bool least = c->op == Op::Sge || c->op == Op::Sle || c->op == Op::Uge || c->op == Op::Ule;
+            Parts a = parts(c->ops[back]), y = parts(c->ops[!back]), yes = parts(x->ops[1]), no = parts(x->ops[2]), z;
+            if (c->op == Op::Ne) std::swap(yes, no);
+            for (i64 k = 0; k < n; ++k) {
+                Inst* mask = vector(v_, w_, Op::VOp, {a[k], y[k]}, neon_vop(uns || equal, log2_of(w_), equal ? 17 : least ? 7 : 6));
+                z.push_back(vector(v_, w_, Op::VOp, {no[k], yes[k], mask}, x86_vop_blendv_xmm(false)));
+            }
+            parts_[x->id] = std::move(z);
+        } else if (x->op == Op::Select) {
+            Saturated t = saturated(x);
+            Parts a = parts(t.sum->ops[0]), y = parts(t.sum->ops[1]);
+            for (i64 k = 0; k < n; ++k)
+                parts_[x->id].push_back(vector(v_, w_, Op::VOp, {a[k], y[k]}, neon_vop(t.uns, log2_of(w_), t.sum->op == Op::Add ? 1 : 5)));
+        } else if (extends(x) || widens(x)) {
+            Parts a = parts(x->ops[0]);
+            parts_[x->id] = std::move(a);
+        } else {
+            bool shift = x->op == Op::Shl || x->op == Op::Shr || x->op == Op::Sar;
+            Parts a = parts(x->ops[0]), y;
+            if (!shift) y = parts(x->ops[1]);
+            Op op = shift && x->op != Op::Shl ? range_of(x->ops[0]).lo >= 0 ? Op::Shr : Op::Sar : x->op;
+            for (i64 k = 0; k < n; ++k) {
+                Inst* z;
+                if (shift && x->op == Op::Shl && x->ops[1]->imm >= 8 * w_) z = vector(g_, w_, Op::Splat, {ib_.entry_const(Ty::I32, 0)});
+                else if (shift) z = vector(v_, w_, op, {a[k], x->ops[1]});
+                else if (op == Op::Mul) z = vector(v_, w_, Op::VOp, {a[k], y[k]}, w_ == 1 ? neon_vop(false, 0, 19) : x86_vop_pmull(w_ == 2, false));
+                else z = vector(v_, w_, op, {a[k], y[k]});
+                parts_[x->id].push_back(z);
+            }
+        }
+        return parts_[x->id];
+    }
+    Parts narrowed(Inst* x, i64 to) {
+        bool high = false;
+        while (x->block == b_ && extends(x) && uses_.uses(f_, x) == 1) x = x->ops[0];
+        if (const Inst* v = to < w_ ? clamped(x, to) : nullptr) {
+            Parts r = parts(const_cast<Inst*>(v));
+            for (i64 w = w_; w > to; w /= 2) {
+                Parts next;
+                i64 pack = w == 4 ? 0x6B : x->ops[1]->imm == 0 || x->ops[2]->ops[1]->imm == 0 ? 0x67 : 0x63;
+                for (usize k = 0; k < r.size(); k += 2) next.push_back(vector(v_, w / 2, Op::VOp, {r[k], r[k + 1]}, pack));
+                r = std::move(next);
+            }
+            return r;
+        }
+        if (x->block == b_ && (x->op == Op::Shr || x->op == Op::Sar) && x->ops[1]->imm == 8 * to && w_ == 2 * to && uses_.uses(f_, x) == 1)
+            x = x->ops[0], high = true;
+        Parts r = parts(x);
+        for (i64 w = w_; w > to; w /= 2) {
+            Parts next;
+            for (usize k = 0; k < r.size(); k += 2) next.push_back(permute(w / 2, high ? 5 : 1, r[k], r[k + 1]));
+            r = std::move(next);
+        }
+        return r;
+    }
+    void build() {
+        parts_.assign(usize(f_.next_id), {});
+        Vec<Parts> values;
+        for (const Group& g : groups_)
+            for (i64 k = 0; k < g.size && g.stored(); ++k) values.push_back(narrowed(g.out[k]->ops[1], g.width()));
+        for (Sum& k : sums_) {
+            Inst *acc = none_, *next = none_;
+            if (fp_) {
+                Inst *x = parts(k.of[0])[0], *l[4];
+                cost_ += 7;
+                if (dry_) continue;
+                acc = ib_.at_index(v_, 1).make(Op::Phi, Ty::F64, {k.start}), k.total = acc;
+                auto vb = ib_.before_terminator(v_);
+                for (int j = 0; j < 4; ++j) {
+                    l[j] = vb.make(Op::VToInt, Ty::F32, {j ? vector(v_, 4, Op::VOp, {x, x}, x86_vop_shufps(j * 0x55)) : x});
+                    l[j]->imm = i64(VToIntKind::LowF32);
+                }
+                for (Inst* y : l) k.total = vb.make(Op::FRound32, Ty::F64, {vb.make(Op::FAdd, Ty::F64, {k.total, vb.make(Op::FExt, Ty::F64, {y})})});
+                add_operand(acc, k.total);
+                continue;
+            }
+            if (!dry_) {
+                Inst* zero = ib_.before_terminator(g_).make(Op::Splat, Ty::V128, {ib_.entry_const(Ty::I32, 0)});
+                acc = ib_.at_index(v_, 1).make(Op::Phi, Ty::V128, {zero});
+                zero->mem = acc->mem = k.phi->ty, next = acc;
+            }
+            for (Inst* x : k.of)
+                for (Inst* y : parts(x))
+                    next = x->ty == Ty::I64 ? vector(v_, 4, Op::VOp, {next, y}, neon_vop_add_pairs(x->op == Op::ZExt, 2)) : vector(v_, 4, Op::Add, {next, y});
+            if (!dry_) add_operand(acc, next), k.total = next;
+        }
+        const Parts* x = values.data();
+        for (const Group& g : groups_) {
+            i64 w = g.width(), n = g.size;
+            if (!g.stored()) continue;
+            for (usize q = 0; q < x[0].size(); ++q) {
+                i64 off = 16 * n * i64(q);
+                cost_ += n;
+                if (dry_) continue;
+                if (n == 1) {
+                    ib_.before_terminator(v_).store(x[0][q]->ty, address(g, off), x[0][q]);
+                    continue;
+                }
+                Inst* st = structure(Ty::None, {address(g, off), x[0][q], x[1][q]}, w, n);
+                for (i64 k = 2; k < n; ++k) add_operand(st, x[k][q]);
+            }
+            x += n;
+        }
+    }
+
+    void transform(const CountedLoop& c) {
+        auto [g, v, m, gb, vb, mb] = VectorFrame(f_);
+        g_ = g, v_ = v, dry_ = false;
+        i64 room = vf_ + over_;
+        Block* t = f_.new_block();
+        auto tb = ib_.before_terminator(t);
+        enter_guard(c, t);
+        Inst* trip = tb.make(Op::Sub, Ty::I64, {c.bound, c.start});
+        tb.end(guard_trip_wrap(f_, t, tb.make(Op::Sge, Ty::I32, {trip, ib_.entry_const(Ty::I64, max(room, i64{4}))}), c.bound, c.start), g, c.body);
+        g->preds = {t};
+        Inst* ok = guard(g, c, vf_);
+        gb.end(ok ? ok : ib_.entry_const(Ty::I32, 1), v, c.body);
+        jv_ = ib_.at_end(v).make(Op::Phi, Ty::I64);
+        v->preds = {g, v};
+        build();
+        Inst* jv2 = vector_latch(f_, c, g, v, m, jv_, vf_, c.bound, room - 1);
+        Vec<Inst*> upd, folded;
+        for (const Sum& k : sums_) {
+            upd.push_back(k.upd), folded.push_back(k.total);
+            if (fp_) continue;
+            Inst*& sum = folded.back();
+            if (k.phi->ty == Ty::I64) {
+                Inst* high = vector(m, 4, Op::VOp, {sum}, 0x70 | vop_unary | vop_has_imm | i64{0x4E} << vop_imm_shift);
+                sum = vector(m, 4, Op::Add, {sum, high}), sum->mem = Ty::I64;
+            }
+            sum = mb.make(Op::VToInt, k.phi->ty, {sum}), sum->imm = i64(k.phi->ty == Ty::I64 ? VToIntKind::Low64 : VToIntKind::SumLanes32);
+            sum = mb.make(Op::Add, k.phi->ty, {k.start, sum});
+        }
+        continue_scalar(f_, c, g, m, jv2, Op::Slt, c.bound);
+        for (usize k = 0; k < sums_.size(); ++k) add_operand(sums_[k].phi, folded[k]);
+        add_scalar_entry(c.body, t, c.pre_idx);
+        join_exit(f_, c, m, upd, folded);
+        pair_vector_accesses(v);
+    }
+};
+}
+
 struct Narrowed {
     Block* b;
     usize preds;
@@ -5834,9 +7061,41 @@ Inst* abs_source(Inst* i, bool f32) {
     return FloatVectorizer::abs_source(i, f32, pieces);
 }
 int select_minmax(const Inst* i) { return IntVectorizer::select_minmax(i); }
+bool vectorize_records(Function& f) { return RecordVectorizer(f).run(); }
 
 [[gnu::noinline]] static bool vectorize_wide_sums(Function& f) {
     return IntVectorizer::any_wide_sum(f) && IntVectorizer(f, true).run_wide_sums();
+}
+
+static bool copy_floats_as_ints(Function& f) {
+    auto fp = [](Ty t) { return t == Ty::F32 || t == Ty::F64; };
+    UseTable uses;
+    bool changed = false;
+    for (Block* b : f.blocks) {
+        if (!contains(b->succs, b)) continue;
+        bool any = false, only = true;
+        for (const Inst* i : b->insts) {
+            if (i->op == Op::Load && fp(i->mem))
+                any = true, only &= !uses.outside(f, i) && none_of(b->insts, [&](const Inst* u) {
+                    return contains(u->ops, i) && !(u->op == Op::Store && u->mem == i->mem && u->ops[1] == i && u->ops[0] != i);
+                });
+            else if (i->op == Op::Store && fp(i->mem)) only &= i->ops[1]->op == Op::Load && i->ops[1]->block == b && i->ops[1]->mem == i->mem;
+            else only &= !fp(i->ty);
+        }
+        CountedLoop c;
+        if (!any || !only || !counted_loop(b, c) || none_of(b->insts, [&](const Inst* i) {
+                return (i->op == Op::Load || i->op == Op::Store) && !decompose(i->ops[0], c.iv, b).fwd(i->mem == Ty::F32 ? 2 : 3);
+            }))
+            continue;
+        changed = true;
+        for (Inst* i : b->insts)
+            if ((i->op == Op::Load || i->op == Op::Store) && fp(i->mem)) {
+                i->mem = i->mem == Ty::F32 ? Ty::I32 : Ty::I64;
+                if (i->op == Op::Load) i->ty = i->mem;
+                touch(i);
+            }
+    }
+    return changed;
 }
 
 static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, bool size, const Module* m) {
@@ -5858,17 +7117,14 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
     i32 id0 = f.next_id;
     Vec<Narrowed> narrowed;
     narrow_truncated_arith(f, narrowed);
-    CallsInLoops calls_in_loops;
     if (avx2 && !zmm) {
         usize calls = 0;
         bool ymm = false;
         for (const Inst* i : insts_of(f)) calls += i->op == Op::Call, ymm |= i->ty == Ty::V256;
         if (!ymm && calls > 64) avx2 = false;
-        if (!avx2 || ymm || !calls) calls_in_loops.known = 0;
-    } else {
-        calls_in_loops.known = 0;
     }
 
+    bool retyped = target_has_neon && copy_floats_as_ints(f);
     bool merged = merge_duplicate_phis(f);
     const Vec<Pair<Inst*, Inst*>> pointer_tests = pointer_latch_tests(f);
     merged |= !pointer_tests.empty();
@@ -5877,16 +7133,18 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
     merged |= select_index_loads(f);
     if (avx2) merged |= choose_addends(f);
     if (merged) eliminate_dead_code(f);
-    Vec<Block*> rest, byte_rest, float_rest;
+    Vec<Block*> byte_rest;
+    Vec<RestLoop> rest, float_rest;
     bool float_changed = FloatVectorizer(f, avx2, zmm, fma, target_has_neon && !size ? &float_rest : nullptr).run();
     bool pattern_changed = SadVectorizer(f, avx2).run();
     if (avx2 && !size) pattern_changed |= vectorize_permutations(f);
-    if (avx2 || (target_has_neon && !size)) pattern_changed |= InterleaveVectorizer(f).run();
+    if (target_has_neon && !size) pattern_changed |= RecordVectorizer(f).run();
+    if (avx2) pattern_changed |= InterleaveVectorizer(f).run();
     if (avx2 && !size) pattern_changed |= vectorize_wide_sums(f);
     const int lanes = avx2 && !size ? lane_candidates(f) : 0;
     if (lanes & 1) pattern_changed |= vectorize_lanes(f, m, true);
     if (avx2 && !size && pattern_changed) IntVectorizer(f, true).run_reduction_rests();
-    Vec<Block*>* rests = target_has_neon && !size ? &rest : nullptr;
+    Vec<RestLoop>* rests = target_has_neon && !size ? &rest : nullptr;
 #if defined(FTL_ARCH_A64)
     pattern_changed |= ByteReducer(f, size ? nullptr : &byte_rest).run();
 #endif
@@ -5908,14 +7166,32 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
                 || any_of(x->insts, [](const Inst* i) { return i->op == Op::Call; }))
                 continue;
             LoopRewriteUndo dl;
-            if (!down_counted_loop(f, x, sc, dl) && !widen_constant_counter(f, x, sc, dl, calls_in_loops)
-                && !index_counted_loop(f, x, sc, dl, calls_in_loops, ut))
+            Inst* ahead = nullptr;
+            Vec<Pair<Inst*, usize>> read;
+            for (Inst* u : x->insts)
+                for (usize k = 0; target_has_neon && k < u->ops.size(); ++k)
+                    if (u->ops[k] == sc.i1 && u != sc.cmp && u != sc.i) read.push_back({u, k});
+            if (!read.empty()) {
+                ahead = IRBuilder(f).before(sc.i1).make(Op::Add, Ty::I32, {sc.i, sc.i1->ops[1]});
+                for (auto [u, k] : read) set_operand(u, k, ahead);
+                ut.invalidate();
+            }
+            auto restore = [&] {
+                if (!ahead) return;
+                for (auto [u, k] : read) set_operand(u, k, sc.i1);
+                x->erase_inst(ahead);
+                ut.invalidate();
+            };
+            if (!down_counted_loop(f, x, sc, dl) && !widen_constant_counter(f, x, sc, dl)
+                && !index_counted_loop(f, x, sc, dl, ut)) {
+                restore();
                 continue;
+            }
             if (!iv) iv.emplace(f, wide, size, rests);
             if (iv->run_block(x) || (avx2 && !size && vectorize_lanes(f, m, x))
-                || (target_has_neon && FloatVectorizer(f, false, false, false, size ? nullptr : &float_rest).run_block(x)))
+                || FloatVectorizer(f, avx2, zmm, fma, target_has_neon && !size ? &float_rest : nullptr).run_block(x))
                 int_changed = true, ut.invalidate();
-            else undo_loop_rewrite(dl);
+            else undo_loop_rewrite(dl), restore();
         }
     }
     {
@@ -5929,6 +7205,24 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
             bool vectorized = iv->run_tri_block(c.body, rw.tri);
             int_changed |= vectorized;
             undo_byte_records(c.body, rw, vectorized);
+        }
+    }
+    if (target_has_neon && !size) {
+        Vec<u8> arm;
+        FlatLoop fl;
+        Optional<FloatVectorizer> fv;
+        for (usize bi = 0, nb = f.blocks.size(); bi < nb; ++bi) {
+            Block* h = f.blocks[bi];
+            if (h->preds.size() != 2 || h->succs.size() != 2 || !is_fcompare(h->terminator()->ops[0]->op)
+                || !flatten_loop(f, h, fl, arm))
+                continue;
+            bool vectorized = false;
+            if (fl.tins.size() + fl.eins.size() <= 8) {
+                if (!fv) fv.emplace(f, false, false, false);
+                vectorized = fv->run_flat(fl.h, {&arm, fl.cond, nullptr, nullptr});
+            }
+            unflatten_loop(fl, arm);
+            float_changed |= vectorized;
         }
     }
     if (avx2) {
@@ -5963,11 +7257,14 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
     }
     if (!rest.empty() || !byte_rest.empty() || !float_rest.empty()) {
         merge_loop_entries(f);
-        for (Block* b : float_rest) FloatVectorizer(f, false, false, false, nullptr, true).run_block(b);
+        for (const RestLoop& r : float_rest) FloatVectorizer(f, false, false, false, nullptr, &r).run_block(r.body);
 #if defined(FTL_ARCH_A64)
         for (Block* b : byte_rest) ByteReducer(f, nullptr, 1).run_block(b);
+        if (!byte_rest.empty()) merge_loop_entries(f);
+        const RestLoop last{};
+        for (Block* b : byte_rest) IntVectorizer(f, false, false, nullptr, &last).run_block(b);
 #endif
-        for (Block* b : rest) IntVectorizer(f, false, size, nullptr, true).run_block(b);
+        for (const RestLoop& r : rest) IntVectorizer(f, false, size, nullptr, &r).run_block(r.body);
     }
     for (auto [cmp, bound] : pointer_tests)
         if (cmp->block->preds.size() == 2) cmp->op = Op::Ult, set_operand(cmp, 1, bound);
@@ -5975,7 +7272,7 @@ static bool vectorize_loops_of_ftl(Function& f, bool avx2, bool zmm, bool fma, b
         undo_narrowing(narrowed);
         eliminate_dead_code(f);
     }
-    bool changed = float_changed || int_changed || pattern_changed || merged || !narrowed.empty();
+    bool changed = float_changed || int_changed || pattern_changed || merged || retyped || !narrowed.empty();
     for (Block* e = f.blocks[0]; !changed && !e->insts.empty() && e->insts[0]->op == Op::Const && e->insts[0]->id >= id0;)
         e->erase_at(0);
     return changed;

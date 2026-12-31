@@ -104,7 +104,9 @@ class Narrower {
             case Op::FNeg:
             case Op::FRound: return floatish(i->ops[0]);
             case Op::FMin:
-            case Op::FMax: return floatish(i->ops[0]) && floatish(i->ops[1]);
+            case Op::FMax:
+            case Op::FMinNum:
+            case Op::FMaxNum: return floatish(i->ops[0]) && floatish(i->ops[1]);
             case Op::Phi: {
                 bool var = false;
                 for (Inst* o : i->ops) {
@@ -253,6 +255,8 @@ class Narrower {
             case Op::FRound:
             case Op::FMin:
             case Op::FMax:
+            case Op::FMinNum:
+            case Op::FMaxNum:
             case Op::Phi:
                 map_operands(v, [&](Inst* o) { return o != v ? narrow(o) : o; });
                 return;
@@ -286,7 +290,7 @@ class Narrower {
 bool narrow_float_candidate(const Inst* i) {
     if (i->ty != Ty::F64) return false;
 #define FTL_FLOATISH(b) \
-    (b(Op::FExt) | b(Op::FRound32) | b(Op::FNeg) | b(Op::FMin) | b(Op::FMax) | b(Op::FRound) | b(Op::Phi))
+    (b(Op::FExt) | b(Op::FRound32) | b(Op::FNeg) | b(Op::FMin) | b(Op::FMax) | b(Op::FMinNum) | b(Op::FMaxNum) | b(Op::FRound) | b(Op::Phi))
     if (op_in(i->op, FTL_FLOATISH(op_bit_lo), FTL_FLOATISH(op_bit_hi))) return true;
 #undef FTL_FLOATISH
     switch (i->op) {
@@ -301,7 +305,7 @@ bool float_phi_webs(Function& f) {
     auto bits_of_double = [](const Inst* v) { return v->op == Op::Bitcast && v->ops[0]->ty == Ty::F64; };
     auto arith = [](const Inst* v) {
         return v->op == Op::FAdd || v->op == Op::FSub || v->op == Op::FMul || v->op == Op::FDiv || v->op == Op::FNeg
-            || v->op == Op::FSqrt || v->op == Op::FMin || v->op == Op::FMax || v->op == Op::FAbs;
+            || v->op == Op::FSqrt || v->op == Op::FMin || v->op == Op::FMax || v->op == Op::FMinNum || v->op == Op::FMaxNum || v->op == Op::FAbs;
     };
     auto computed = [&](const Inst* v) { return bits_of_double(v) && arith(v->ops[0]); };
     auto node = [](const Inst* i) { return i->ty == Ty::I64 && (i->op == Op::Phi || i->op == Op::Select); };

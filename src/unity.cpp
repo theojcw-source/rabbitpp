@@ -112,6 +112,7 @@
 #include "backend/regalloc.cpp"
 #endif
 #if defined(FTL_ARCH_X64)
+#include "ir/carries.cpp"
 #include "arch/x64/codegen.cpp"
 #elif defined(FTL_ARCH_A64)
 #include "arch/a64/codegen.cpp"

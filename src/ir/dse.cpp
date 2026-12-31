@@ -383,9 +383,15 @@ bool fold_fresh_local_loads(Function& f) {
 
 bool drop_stores_of_loaded_values(Function& f) {
     bool changed = false;
-    for (Block* b : f.blocks)
+    Replacer rep(f);
+    for (Block* b : f.blocks) {
+        const Inst* last = nullptr;
         for (usize k = 0; k < b->insts.size(); ++k) {
             Inst* s = b->insts[k];
+            if (s->op == Op::Load && last && s->ops[0] == last->ops[0] && s->mem == last->mem && s->ty == s->mem)
+                rep.set(s, last->ops[1]);
+            else if (has_side_effects(s->op))
+                last = s->op == Op::Store && s->mem == s->ops[1]->ty && !s->lifetime ? s : nullptr;
             if (s->op != Op::Store || s->ops[1]->op != Op::Load || s->ops[1]->ops[0] != s->ops[0] || s->ops[1]->mem != s->mem)
                 continue;
             const Inst* x = s->ops[1];
@@ -400,13 +406,14 @@ bool drop_stores_of_loaded_values(Function& f) {
                 }
                 const Inst* i = c->insts[--at];
                 if (i == x) {
-                    kill(s), changed = true;
+                    kill(s), last = nullptr, changed = true;
                     break;
                 }
                 if (has_side_effects(i->op) && !i->dead) break;
             }
         }
-    return changed;
+    }
+    return rep.apply(f) | changed;
 }
 
 static bool zero_memset(const Inst* m) {

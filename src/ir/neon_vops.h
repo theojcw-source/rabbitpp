@@ -22,8 +22,14 @@ constexpr u32 neon_gt = 6, neon_ge = 7, neon_eq = 17, neon_halving_add = 0, neon
 [[nodiscard]] constexpr i64 neon_vop_misc(bool uns, int lane, u32 opc) { return neon_vop(uns, lane, opc) | 3 << vop_map_shift; }
 [[nodiscard]] constexpr i64 neon_vop_shift(bool left, bool uns, int lane) { return neon_vop_misc(left || uns, lane, left ? 8 : 9); }
 [[nodiscard]] constexpr i64 neon_vop_dup_lane(int lane, i64 at) { return neon_vop_misc(false, lane, 10) | at << vop_imm_shift; }
+[[nodiscard]] constexpr i64 neon_vop_shift_narrow(int lane, i64 k) { return neon_vop_misc(false, lane, 14) | k << vop_imm_shift; }
 [[nodiscard]] constexpr i64 neon_vop_reverse(int lane, bool in64) { return neon_vop_misc(false, lane, in64 ? 11 : 12); }
 [[nodiscard]] constexpr i64 neon_vop_permute(int lane, u32 opc) { return neon_vop_misc(false, lane, 16 + opc); }
+[[nodiscard]] constexpr i64 neon_vop_widen_float(bool high) { return neon_vop_misc(high, 2, 24); }
+[[nodiscard]] constexpr i64 neon_vop_float_compare(int lane, bool ge, bool eq) { return neon_vop_misc(false, lane, eq ? 28 : ge ? 27 : 26); }
+[[nodiscard]] constexpr i64 neon_vmem_fields(i64 n, int lane, i64 field = 0) { return n << 8 | lane << 4 | field; }
+constexpr i64 neon_vop_narrow_floats = neon_vop_misc(false, 3, 25), neon_vop_f32_to_i32 = neon_vop_misc(false, 2, 29);
+[[nodiscard]] constexpr i64 neon_vop_from_int(bool uns, int lane) { return neon_vop_misc(uns, lane, 7); }
 constexpr i64 neon_vop_from_i64 = neon_vop(false, 3, 7) | 3 << vop_map_shift;
 [[nodiscard]] constexpr i64 neon_vop_across(bool uns, bool most, int lane) { return neon_vop(uns, lane, most ? 4 : 5) | 3 << vop_map_shift; }
 

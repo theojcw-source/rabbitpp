@@ -71,6 +71,8 @@ class FuncAlloc {
     Vec<i32> live_idx_, live_val_;
     Vec<i32> call_positions_;
     Vec<Inst*> call_insts_;
+    Vec<RegMask> call_masks_;
+    Vec<KeptArg> kept_args_;
     Vec<Inst*> fixed_insts_;
     Vec<Pair<i32, RegMask>> scratch_points_;
     Vec<FixedPoint> alloc_scratch_;
@@ -117,7 +119,7 @@ class FuncAlloc {
     void compute_positions() {
         usize n = usize(f_.next_id);
         pos_.assign(n, 0);
-        fixed_insts_.clear(), call_positions_.clear(), call_insts_.clear();
+        fixed_insts_.clear(), call_positions_.clear(), call_insts_.clear(), call_masks_.clear(), kept_args_.clear();
         block_from_.assign(f_.blocks.size(), 0);
         block_to_.assign(f_.blocks.size(), 0);
         i32 p = 0;
@@ -132,7 +134,10 @@ class FuncAlloc {
                 pos_[i->id] = p;
                 if (t().fixed_reg_op(i->op)) {
                     fixed_insts_.push_back(i);
-                    if (t().calls(i)) call_positions_.push_back(p), call_insts_.push_back(i);
+                    if (t().calls(i)) {
+                        call_positions_.push_back(p), call_insts_.push_back(i);
+                        if constexpr (requires { t().call_clobbers(i); }) call_masks_.push_back(t().call_clobbers(i));
+                    }
                 }
                 p += 2;
             }
@@ -445,10 +450,10 @@ class FuncAlloc {
             LiveRanges lr = region_ranges(body);
             int depth_out = max(h->loop_depth - 1, 0);
             f32 w = 2.0f * depth_weight(depth_out);
-            if (measured_) {
+            if (measured_ || Target::freq_weights) {
                 w = 0;
                 for (Block* p : h->preds)
-                    if (in_stamp[p->id] != gen) w += 2.0f * block_freq(p);
+                    if (in_stamp[p->id] != gen) w += 2.0f * weight_of(p);
             }
             for_each_live_in(h, [&](usize v) {
                 if (v >= n || (cover_stamp[v] == gen && enclosing[v] < 0)) return;
@@ -479,7 +484,7 @@ class FuncAlloc {
                     return;
                 }
                 if (used_stamp[v] == gen) {
-                    if (use_w[v] <= 0) return;
+                    if (use_w[v] <= (Target::freq_weights ? w : 0)) return;
                     i32 c = cut_child(v, lr, use_w[v], true);
                     if (c < 0) return;
                     children.push_back({static_cast<i32>(v), c});
@@ -596,12 +601,12 @@ class FuncAlloc {
             if (multi)
                 for (Block* x : f_.blocks) rin[x->id] = in[x->id] && dom(w, x);
             while (w->preds.size() == 1 && w->preds[0]->succs.size() == 1 && w->preds[0] != f_.blocks[0]
-                   && !t().table_target(w->preds[0]->id) && !(multi && in[w->preds[0]->id]))
+                   && !frame_join(w->preds[0]) && !t().table_target(w->preds[0]->id) && !(multi && in[w->preds[0]->id]))
                 w = w->preds[0], rin[w->id] = 1;
-            if (w->preds.size() != 1 || w->preds[0]->succs.size() < 2) break;
+            if (w->preds.size() != 1 || (w->preds[0]->succs.size() < 2 && !frame_join(w->preds[0]))) break;
             if (!multi) {
                 Vec<u8> in_now;
-                if (wrap_region(t().blocks_needing_frame(true), in_now) == w) return false;
+                if (wrap_region(t().blocks_needing_frame(true), in_now) == w && !(freq_of(f_, w).freq < frame_share && params_moved())) return false;
             }
             Vec<Block*> body;
             for (Block* x : f_.blocks)
@@ -621,10 +626,22 @@ class FuncAlloc {
             if (children.empty()) continue;
             add_region(body, children);
             any = true;
+            if (Target::frameless_outside && freq_of(f_, w).freq < frame_share)
+                for (usize v = 0; v < n; ++v)
+                    if (const Inst* d = inst_of_[v]; d && !(d->block && rin[d->block->id])) intervals_[v].frameless = true;
         }
         if (!any) pre_split_.clear();
         return any;
     }
+    static constexpr f32 frame_share = 0.9f;
+    bool params_moved() const {
+        return Target::frameless_outside && any_of(f_.blocks[0]->insts, [&](const Inst* i) {
+            const LiveInterval& iv = intervals_[i->id];
+            return i->op == Op::Arg && loc_[i->id] >= 0 && iv.fixed_hint >= 0 && loc_[i->id] != iv.fixed_hint && iv.save_cost > 0;
+        });
+    }
+    Vec<const Block*> frame_joins_;
+    bool frame_join(const Block* b) const { return !frame_joins_.empty() && contains(frame_joins_, b); }
     Vec<Pair<Block*, Block*>> exits_;
     Block* wrap_region(const Vec<u8>& need, Vec<u8>& in) {
         if (need[0]) return nullptr;
@@ -799,7 +816,8 @@ class FuncAlloc {
         child_at_s_.assign(n, 0);
         for (usize c = n; c < intervals_.size(); ++c) {
             usize v = usize(intervals_[c].parent);
-            bool follows = Target::follow_outer_part && c < outer_of_.size() && outer_of_[c] >= 0 && loc_[c] >= 0;
+            bool follows = Target::follow_outer_part && c < outer_of_.size() && outer_of_[c] >= 0 && loc_[c] >= 0
+                && (intervals_[c].carries_uses || loc_[outer_of_[c]] >= 0);
             if (loc_[c] == no_loc || (loc_[v] < 0 && !follows && (!intervals_[c].carries_uses || loc_[c] < 0))) loc_[c] = loc_[v];
             if (intervals_[c].dormant && loc_[c] == loc_[v]) intervals_[c].ranges.clear();
         }
@@ -820,6 +838,8 @@ class FuncAlloc {
     void allocate() {
         RegAllocConfig cfg(*rf_);
         cfg.clobbers = &call_positions_;
+        cfg.clobbers_of = call_masks_.empty() || target_os_macos ? nullptr : &call_masks_;
+        cfg.kept_args = &kept_args_;
         cfg.fixed_points = &alloc_scratch_;
         cfg.spill_at = opt_ ? &spill_at_ : nullptr;
         cfg.own_slots = f_.calls_setjmp;
@@ -883,9 +903,11 @@ class FuncAlloc {
     f32 block_freq(const Block* b) const { return max(freq_of(f_, b).freq, 1.0f / 64); }
     f32 loop_freq(const Block* b) const { return freq_of(f_, b).loop_freq; }
     f32 weight_of(const Block* b) {
-        if (!measured_) return depth_weight(b->loop_depth);
+        f32 w = depth_weight(b->loop_depth);
+        if (!opt_) return w;
         need_block_freq();
-        return block_freq(b);
+        if (measured_) return block_freq(b);
+        return Target::freq_weights ? w * max(loop_freq(b), 0.0625f) : std::clamp(freq_of(f_, b).freq, w * 0.25f, w);
     }
     f32 edge_freq(const Block* p, const Block* s) {
         need_block_freq();
@@ -1012,7 +1034,7 @@ class FuncAlloc {
         need_block_freq();
         usize k = 0;
         for (Block* b : f_.blocks) {
-            f32 f = measured_ ? block_freq(b) : max(loop_freq(b), 0.25f) * depth_weight(b->loop_depth);
+            f32 f = measured_ ? block_freq(b) : max(loop_freq(b), 0.0625f) * depth_weight(b->loop_depth);
             while (k < call_positions_.size() && call_positions_[k] < block_from_[b->id]) ++k;
             for (; k < call_positions_.size() && call_positions_[k] < block_to_[b->id]; ++k) {
                 call_freq_[k] = f;
@@ -1044,10 +1066,10 @@ class FuncAlloc {
             LiveInterval& iv = intervals_[v];
             iv.save_cost = -1;
             if (!iv.allowed) continue;
-            f32 cost = 0;
+            f32 cost = 0, enough = max(iv.weight, preserved_cost);
             i32 last_block = -1;
             for (const LiveRange& r : iv.ranges)
-                for (usize k = calls_upto(r.from), e = calls_upto(r.to); k < e; ++k) {
+                for (usize k = calls_upto(r.from), e = calls_upto(r.to); k < e && cost < enough; ++k) {
                     cost += call_freq_[k];
                     if (call_block_[k] != last_block) cost += call_freq_[k], last_block = call_block_[k];
                 }
@@ -1072,7 +1094,7 @@ class FuncAlloc {
         };
         Vec<LCand> cands;
         Vec<Block*> pre(headers.size(), nullptr);
-        Vec<u8> has_call(headers.size(), 0);
+        Vec<RegMask> loop_lost(headers.size(), 0);
         Vec<Vec<u8>> in_loop(headers.size());
         Vec<f32> w(n, 0);
         Vec<i32> touched;
@@ -1127,16 +1149,16 @@ class FuncAlloc {
             if (!loop_fixed_done[li]) {
                 loop_fixed_done[li] = 1;
                 RegMask fx = scratch_in(pbr, pend);
-                bool cl = false;
+                RegMask lost = 0;
                 for (Block* x : bodies[li]) {
                     fx |= scratch_in(block_from_[x->id], block_to_[x->id]);
-                    cl = cl || call_in(block_from_[x->id], block_to_[x->id]);
+                    lost |= lost_in(block_from_[x->id], block_to_[x->id]);
                 }
                 loop_fixed[li] = fx;
-                has_call[li] = cl ? 1 : 0;
+                loop_lost[li] = lost;
             }
             RegMask fixed = loop_fixed[li];
-            bool calls = has_call[li] != 0;
+            RegMask lost = loop_lost[li];
             auto fits = [&](i32 r) {
                 if (fixed >> r & 1) return false;
                 u8& st = fit_state[li * num_regs + usize(r)];
@@ -1150,7 +1172,7 @@ class FuncAlloc {
             i32 chosen = -1;
             for (i8 r :
                  rf_->order[t().is_xmm_ty(ty_of[c.v]) ? RegisterFile::Float : RegisterFile::Int])
-                if (chosen < 0 && keeps(c.v, r, ty_of[c.v], calls) && fits(r)) chosen = r;
+                if (chosen < 0 && keeps(c.v, r, ty_of[c.v], lost >> r & 1) && fits(r)) chosen = r;
             if (chosen < 0) continue;
             promoted_ |= RegMask{1} << chosen;
             for (usize l = 0; l < headers.size(); ++l)
@@ -1356,7 +1378,7 @@ class FuncAlloc {
             auto try_segment = [&](const Cand& c) {
                 if (c.count < (c.def ? 1 : 2)) return false;
                 i32 lo = c.def ? pos_[c.first] : pos_[c.first] - 1, hi = pos_[c.last];
-                bool calls = call_in(lo, hi);
+                RegMask lost = lost_in(lo, hi);
                 bool vec = t().is_xmm_ty(c.ty);
                 i32 chosen = -1;
                 RegMask fixed_blocked = scratch_in(lo, hi);
@@ -1365,7 +1387,7 @@ class FuncAlloc {
                     chosen = r;
                 };
                 for (i8 r : rf_->order[vec ? RegisterFile::Float : RegisterFile::Int])
-                    if (keeps(c.v, r, c.ty, calls)) try_reg(r);
+                    if (keeps(c.v, r, c.ty, lost >> r & 1)) try_reg(r);
                 if (chosen < 0) return false;
                 promoted_ |= RegMask{1} << chosen;
                 occupy(chosen, lo, hi);
@@ -1376,7 +1398,7 @@ class FuncAlloc {
                 return true;
             };
             for (const Cand& c : cands) {
-                if (try_segment(c) || t().is_xmm_ty(c.ty)) continue;
+                if (try_segment(c)) continue;
                 const Vec<Inst*>& us = cuses[c.idx];
                 if (us.size() < 3) continue;
                 Inst* v = cvals[c.idx];
@@ -1428,6 +1450,13 @@ class FuncAlloc {
         return rf_->preserved(r) ? kept_whole(v, r) : !calls;
     }
     bool call_in(i32 lo, i32 hi) const { return !call_positions_.empty() && calls_upto(lo) < calls_upto(hi); }
+    RegMask lost_in(i32 lo, i32 hi) const {
+        if (!call_in(lo, hi)) return 0;
+        if (call_masks_.empty()) return rf_->caller_saved;
+        RegMask m = 0;
+        for (usize k = calls_upto(lo), e = calls_upto(hi); k < e; ++k) m |= call_masks_[k];
+        return m;
+    }
     bool reg_free_in(i32 r, i32 lo, i32 hi) const {
         const auto& o = occ_[r];
         auto it = std::lower_bound(o.begin(), o.end(), lo, [](const LiveRange& x, i32 p) { return x.to <= p; });

@@ -381,6 +381,22 @@ template <class It, class T> It find(It first, It last, const T& v) {
       return It((__ftl_elem_t<It>*)__ftl_find_u32((const unsigned*)__ftl_raw_it(first), (const unsigned*)__ftl_raw_it(last), (unsigned)e));
     }
   }
+#if defined(__aarch64__)
+  if constexpr (__ftl_scalar_ptr_v<It> && (is_integral_v<T> || (is_pointer_v<T> && is_same_v<remove_cv_t<__ftl_elem_t<It>>, remove_cv_t<T>>))
+                && sizeof(*first) <= 8 && sizeof(*first) != 2 && !is_volatile_v<remove_reference_t<decltype(*first)>>) {
+    if (!__builtin_is_constant_evaluated() && last - first >= 16) {
+      auto e = (remove_cvref_t<decltype(*first)>)v;
+      if (!(e == v)) return last;
+      if constexpr (sizeof(*first) == 1) {
+        const void* r = memchr((const void*)__ftl_raw_it(first), (int)(unsigned char)e, (unsigned long)(last - first));
+        return r ? It((__ftl_elem_t<It>*)r) : last;
+      } else if constexpr (sizeof(*first) == 4)
+        return It((__ftl_elem_t<It>*)__ftl_find_u32((const unsigned*)__ftl_raw_it(first), (const unsigned*)__ftl_raw_it(last), (unsigned)e));
+      else
+        return It((__ftl_elem_t<It>*)__ftl_find_u64((const unsigned long*)__ftl_raw_it(first), (const unsigned long*)__ftl_raw_it(last), (unsigned long)e));
+    }
+  }
+#endif
   if constexpr (__ftl_scalar_ptr_v<It> && is_arithmetic_v<T>) {
     for (It e = first + ((last - first) & ~3L); first != e; first += 4)
       if (first[0] == v || first[1] == v || first[2] == v || first[3] == v) break;

@@ -118,5 +118,5 @@ first). The installer installs tools after `ftlc`: `curl -fsSL https://ftlc.sh |
 itself to the same bytes) and then the installed tools with it. The source is the release's
 `ftlc-<version>-src.tar.gz` (the public repository's files under `ftlc-<version>/`, all but `checksums.txt`, which
 lists it), checked like the binaries and unpacked with `tar`; releases from 0.5.9 on have it.
-On x86-64 Linux `ftlc upgrade --from-source` takes about 10 seconds and says whether the result has the released
-binary's bytes.
+`ftlc upgrade --from-source` works on x86-64 Linux only for now (elsewhere it stops and points to
+[build from source](build.md)); it takes about 10 seconds and says whether the result has the released binary's bytes.

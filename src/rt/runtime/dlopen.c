@@ -44,7 +44,7 @@ static int __ftl_visitor_key_lock;
 static int __ftl_visitor_key_made;
 #if defined(__APPLE__)
 long __ftl_clone(long stack, char*, int* ptid, int*, char*, struct __ftl_thread* t);
-void* __darwin_pthread_getspecific(unsigned long); int __darwin_munmap(void*, unsigned long);
+void* __darwin_pthread_getspecific(unsigned long); int __darwin_munmap(void*, unsigned long); int __darwin_pthread_main_np(void);
 static long __ftl_visitor_block(long align) { return (__ftl_tls_info[1] + 128 + 3 * align + 16383) & ~16383L; }
 void __ftl_host_attach(void);
 static void __ftl_visitor_attach(void) {
@@ -98,7 +98,11 @@ __attribute__((noinline)) void __ftl_callback_enter(void) {
   if (__ftl_visitor_known) return;
   __ftl_visitor_known = 1;
   long tid = __builtin_syscall(__FTL_NR_gettid);
+#if defined(__APPLE__)
+  if (__ftl_self_thread || __darwin_pthread_main_np()) return;
+#else
   if (__ftl_self_thread || tid == __builtin_syscall(__FTL_NR_getpid)) return;
+#endif
   __ftl_visitor.tid = __ftl_tid = (int)tid;
   __ftl_self_thread = &__ftl_visitor;
   __ftl_spin_lock(&__ftl_visitor_key_lock);

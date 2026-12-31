@@ -34,7 +34,7 @@ static int reg_words(const Pieces& ps, Ty* ty, bool* pair, usize most) {
     for (int w = 0; w < n; ++w) {
         if (!nint[w] && nf64[w] == 1 && !nf32[w]) ty[w] = Ty::F64;
         else if (!nint[w] && !nf64[w] && nf32[w] == 1 && !f32_odd[w]) ty[w] = Ty::F32;
-        else if (target_has_x86_vector_ops && !nint[w] && !nf64[w] && nf32[w] == 2) ty[w] = Ty::F64, pair[w] = true;
+        else if ((target_has_x86_vector_ops || target_has_neon) && !nint[w] && !nf64[w] && nf32[w] == 2) ty[w] = Ty::F64, pair[w] = true;
         else if (!nf32[w] && !nf64[w] && !nint[w]) ty[w] = Ty::I64;
         else ty[w] = wide[w] ? Ty::I64 : Ty::I32;
     }
@@ -67,7 +67,7 @@ void unpack_words(IRBuilder ib, const Pieces& ps, Inst** w, const Ty* wty, const
             Inst* x = float_lane(ib, v);
             if (pc.offset % 8) {
                 x = ib.make(Op::VOp, Ty::V128, {x, x});
-                set_imm(x, x86_vop_shufps(1));
+                set_imm(x, x86_vop_shufps(target_has_neon ? 0x55 : 1));
             }
             v = low_lane(ib, x, Ty::F32);
         } else if (wty[j] != Ty::F32) {

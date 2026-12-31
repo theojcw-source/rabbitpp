@@ -78,6 +78,9 @@ inline u32 clz(u32 sf, u32 rd, u32 rn) { return 0x5AC01000u | sf << 31 | rn << 5
 inline u32 sbfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {
     return 0x13000000u | sf << 31 | sf << 22 | immr << 16 | imms << 10 | rn << 5 | rd;
 }
+inline u32 bfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {
+    return 0x33000000u | sf << 31 | sf << 22 | immr << 16 | imms << 10 | rn << 5 | rd;
+}
 inline u32 ubfm(u32 sf, u32 rd, u32 rn, u32 immr, u32 imms) {
     return 0x53000000u | sf << 31 | sf << 22 | immr << 16 | imms << 10 | rn << 5 | rd;
 }

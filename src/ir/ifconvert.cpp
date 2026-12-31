@@ -30,7 +30,7 @@ bool hoistable(const Inst* i, bool floats = false, bool wide = true) {
     if (floats && i->op == Op::FToSI && (i->ops[0]->ty == Ty::F32 || i->ops[0]->ty == Ty::F64))
         return true;
 #define FTL_SAFE(b) \
-    (b(Op::Mul) | b(Op::Ctz) | b(Op::Clz) | b(Op::FMin) | b(Op::FMax) | b(Op::Const) | b(Op::GlobalAddr) \
+    (b(Op::Mul) | b(Op::Ctz) | b(Op::Clz) | b(Op::FMin) | b(Op::FMax) | b(Op::FMinNum) | b(Op::FMaxNum) | b(Op::Const) | b(Op::GlobalAddr) \
      | b(Op::StrAddr) | b(Op::Select))
     return op_in(i->op, FTL_SAFE(op_bit_lo), FTL_SAFE(op_bit_hi));
 #undef FTL_SAFE
@@ -297,6 +297,161 @@ bool blend_condition(const Inst* c, Ty ty) {
     return c->op >= Op::FEq && c->op <= Op::FGe && (c->ops[0]->ty == ty || c->ops[0]->ty == Ty::F64);
 }
 
+bool clamp_conversions(Function& f) {
+    bool changed = false;
+    for (Block* a : f.blocks) {
+        Inst* br = a->terminator();
+        if (!br || br->op != Op::CondBr || a->succs[0] == a->succs[1]) continue;
+        const Inst* c = br->ops[0];
+        if (c->op < Op::FLt || c->op > Op::FGe || c->ops[1]->op != Op::FConst) continue;
+        Inst* x = c->ops[0];
+        f64 at = c->ops[1]->fimm;
+        Block *w = a->succs[1], *t = a->succs[0], *j = w->succs.size() == 1 ? w->succs[0] : nullptr;
+        bool top = c->op == Op::FGt || c->op == Op::FGe;
+        if (!j || w->preds.size() != 1
+            || (t != j
+                && (t->preds.size() != 1 || t->succs.size() != 1 || t->succs[0] != j
+                    || any_of(t->insts, [](const Inst* q) { return q->op != Op::Const && q->op != Op::Br; })))
+            || j->insts.empty() || j->insts[0]->op != Op::Phi)
+            continue;
+        if (j->insts.size() > 1 && j->insts[1]->op == Op::Phi) continue;
+        Inst* phi = j->insts[0];
+        usize from = pred_index(j, t == j ? a : t), other = pred_index(j, w);
+        const Inst *k = phi->ops[from], *v = phi->ops[other], *e = v;
+        if (!k->is_const() || k->ty != Ty::I32 || f64(i32(k->imm)) != at) continue;
+        if (e->op == Op::ZExt8 || e->op == Op::SExt8 || e->op == Op::ZExt16 || e->op == Op::SExt16) e = e->ops[0];
+        i64 i = i32(k->imm),
+            kept = v->op == Op::ZExt8 ? i64(u8(i))
+            : v->op == Op::SExt8      ? i64(i8(i))
+            : v->op == Op::ZExt16     ? i64(u16(i))
+            : v->op == Op::SExt16     ? i64(i16(i))
+                                      : i;
+        if (e->op != Op::FToSI || e->ty != Ty::I32 || kept != i) continue;
+        const Inst *y = e->ops[0], *limit = nullptr;
+        if (y != x && (y->op == Op::FMin || y->op == Op::FMax) && y->ops[0]->op == Op::FConst && y->ops[1] == x && (y->op == Op::FMax) == top)
+            limit = y->ops[0], y = x;
+        if (y != x || (limit && (top ? limit->fimm > at : limit->fimm < at))) continue;
+        if (any_of(w->insts,
+                [&](const Inst* q) { return q != v && q != e && q != e->ops[0] && q->op != Op::FConst && q->op != Op::Const && q->op != Op::Br; }))
+            continue;
+        auto ib = IRBuilder(f).before_terminator(a);
+        auto keep = [&](bool most, f64 with, Inst* of) {
+            Inst* q = ib.make(Op::FConst, x->ty);
+            q->fimm = with, touch(q);
+            return ib.make(most ? Op::FMin : Op::FMax, x->ty, {q, of});
+        };
+        Inst* r = limit ? keep(!top, limit->fimm, x) : x;
+        r = ib.make(Op::FToSI, Ty::I32, {keep(top, at, r)});
+        if (e != v) r = ib.make(v->op, Ty::I32, {r});
+        set_operand(phi, from, r), set_operand(phi, other, r);
+        set_operand(br, 0, ib.constant(Ty::I32, 1));
+        changed = true;
+    }
+    return changed;
+}
+
+static Inst* computed_in(Block* a, const Inst* i) {
+    if (!is_int_alu(i->op) && i->op != Op::Select) return nullptr;
+    auto same = [](const Inst* x, const Inst* y) {
+        return x == y || (x->op == Op::Const && y->op == Op::Const && x->ty == y->ty && x->imm == y->imm);
+    };
+    for (usize k = a->insts.size(), n = 0; k-- > 0 && n < 16; ++n) {
+        Inst* x = a->insts[k];
+        if (x->op != i->op || x->ty != i->ty || x->imm != i->imm || x->ops.size() != i->ops.size()) continue;
+        bool all = true;
+        for (usize q = 0; q < x->ops.size(); ++q) all = all && same(x->ops[q], i->ops[q]);
+        if (all) return x->drop_ub_flags(), x;
+    }
+    return nullptr;
+}
+
+static Op extremum(const Inst* s, Inst*& x, Inst*& y) {
+    if (s->op != Op::Select || (s->ty != Ty::I32 && s->ty != Ty::I64) || !is_int_compare(s->ops[0]->op)) return Op::Br;
+    const Inst* c = s->ops[0];
+    x = s->ops[1], y = s->ops[2];
+    bool swapped = c->ops[0] == y && c->ops[1] == x;
+    if (c->ops[0]->ty != s->ty || (!swapped && (c->ops[0] != x || c->ops[1] != y))) return Op::Br;
+    switch (swapped ? mirrored_compare(c->op) : c->op) {
+        case Op::Slt: case Op::Sle: return Op::Slt;
+        case Op::Sgt: case Op::Sge: return Op::Sgt;
+        case Op::Ult: case Op::Ule: return Op::Ult;
+        case Op::Ugt: case Op::Uge: return Op::Ugt;
+        default: return Op::Br;
+    }
+}
+
+static bool split_carried_extremum(Function& f, Block* b, Vec<u32>& uses) {
+    auto depends = [&](auto& self, const Inst* v, const Inst* on, int depth) -> bool {
+        if (v == on) return true;
+        if (v->block != b || v->op == Op::Phi) return false;
+        return depth == 0 || any_of(v->ops, [&](const Inst* o) { return self(self, o, on, depth - 1); });
+    };
+    usize back = pred_index(b, b);
+    for (Inst* p : b->phis()) {
+        Inst *x, *g, *a, *q;
+        Inst* v = p->ops[back];
+        Op kind = v->block == b ? extremum(v, x, g) : Op::Br;
+        if (kind == Op::Br) continue;
+        if (uses.empty()) count_operand_uses(f, uses);
+        if (usize(p->id) >= uses.size() || uses[p->id] != 2) continue;
+        for (Inst* m : b->insts) {
+            if (m == v || m->op != Op::Select || !contains(m->ops, p) || extremum(m, a, q) != kind) continue;
+            if (a == p) swap(a, q);
+            if (a == p || usize(m->ops[0]->id) >= uses.size() || uses[m->ops[0]->id] != 1) break;
+            if (depends(depends, x, m, 6)) swap(x, g);
+            if (depends(depends, x, m, 6) || !depends(depends, g, m, 6)) break;
+            auto carry = [&](Inst* next) {
+                Inst* phi = IRBuilder(f).at_index(b, 0).make(Op::Phi, p->ty);
+                phi->ops = p->ops;
+                return set_operand(phi, back, next), phi;
+            };
+            Inst *px = carry(x), *pg = carry(g);
+            IRBuilder ib = IRBuilder(f).before(m);
+            Inst* t = ib.select(ib.cmp(kind, a, px), a, px);
+            set_operands(m, {ib.cmp(kind, t, pg), t, pg});
+            return true;
+        }
+    }
+    return false;
+}
+
+bool fold_nested_minimums(Function& f) {
+    bool changed = false;
+    Vec<u32> uses;
+    auto nested = [](const Inst* s) { return s->op == Op::Select && s->ops[1]->op == Op::Select; };
+    for (Block* b : f.blocks)
+        for (usize k = any_of(b->insts, nested) ? 0 : SIZE_MAX, n = b->insts.size(); k < n; ++k) {
+            Inst* s = b->insts[k];
+            if (s->op != Op::Select || (s->ty != Ty::I32 && s->ty != Ty::I64)) continue;
+            Inst *ab = s->ops[0], *x = s->ops[1], *y = s->ops[2];
+            if (!is_int_compare(ab->op) || ab->op == Op::Eq || ab->op == Op::Ne || x->op != Op::Select
+                || y->op != Op::Select || x == y || ab->ops[0]->ty != s->ty)
+                continue;
+            Inst *p = ab->ops[0], *q = ab->ops[1], *r = x->ops[2], *pr = x->ops[0], *qr = y->ops[0];
+            auto picks = [&](const Inst* sel, const Inst* c, const Inst* v) {
+                return c->op == ab->op && c->ops[0] == v && c->ops[1] == r && sel->ops[1] == v && sel->ops[2] == r;
+            };
+            if (!picks(x, pr, p) || !picks(y, qr, q)) continue;
+            if (uses.empty()) count_operand_uses(f, uses);
+            if (usize(x->id) >= uses.size() || usize(y->id) >= uses.size() || uses[x->id] != 1 || uses[y->id] != 1)
+                continue;
+            auto carried = [&](const Inst* v) {
+                return any_of(v->ops, [&](const Inst* o) { return o->op == Op::Phi && contains(o->ops, s); });
+            };
+            if (carried(p)) swap(p, r);
+            else if (carried(q)) swap(q, r);
+            IRBuilder ib = IRBuilder(f).at(b, k);
+            Inst* m = ib.select(ib.cmp(ab->op, p, q), p, q);
+            set_operands(s, {ib.cmp(ab->op, m, r), m, r});
+            n = b->insts.size();
+            changed = true;
+        }
+    if (changed) uses.clear();
+    for (Block* b : f.blocks)
+        if (b->preds.size() == 2 && contains(b->succs, b)) changed |= split_carried_extremum(f, b, uses);
+    return changed;
+}
+
 bool if_convert(Function& f, bool wide, bool floats, bool extremes) {
     bool changed = !floats && !extremes && hoist_common_arm_code(f), depths = false;
     for (usize bi = 0; bi < f.blocks.size(); ++bi) {
@@ -366,7 +521,8 @@ bool if_convert(Function& f, bool wide, bool floats, bool extremes) {
             if (rare_t || rare_e) {
                 Inst* v = phi->ops[rare_t ? k_t : k_e];
                 Inst* other = phi->ops[rare_t ? k_e : k_t];
-                if (v->block == (rare_t ? t : e)
+                bool counts = v->op == Op::Add && v->ops[0] == other && v->ops[1]->is_const() && contains(j->succs, a);
+                if (!counts && v->block == (rare_t ? t : e)
                     && RareChains::on_cycle(phi, v, other, RareChains::reduction(br->ops[0], rare_t)))
                     ok = false;
             }
@@ -406,12 +562,22 @@ bool if_convert(Function& f, bool wide, bool floats, bool extremes) {
         if (cond->ty != Ty::I32) cond = ab.cmp(Op::Ne, cond, ab.constant(cond->ty, 0));
         for (Block* arm : {arm_t ? t : nullptr, arm_e ? e : nullptr}) {
             if (!arm) continue;
+            Vec<Pair<Inst*, Inst*>> known;
+            auto resolve = [&](Inst* o) {
+                for (auto& [x, y] : known)
+                    if (x == o) return y;
+                return o;
+            };
             for (Inst* i : arm->insts)
                 if (i->op != Op::Br) {
                     i->drop_ub_flags();
-                    a->insert_before_terminator(i);
+                    if (!known.empty()) map_operands(i, resolve);
+                    if (Inst* same = arm == e && arm_t ? computed_in(a, i) : nullptr) known.push_back({i, same});
+                    else a->insert_before_terminator(i);
                 }
             arm->truncate(0);
+            if (!known.empty())
+                for (Inst* phi : j->phis()) map_operands(phi, resolve);
         }
         Vec<Inst*> merged;
         for (Inst* phi : j->phis()) {
@@ -712,6 +878,7 @@ struct Recurrence {
                 });
                 if ((d1 == none) != (d2 == none) && dc != none && max(dc, max(d1, d2)) + 1 - max(d1, d2) >= 2
                     && (p_arm == x || threshold)
+                    && (!compares_pair(c, s->ops[1], s->ops[2]) || RareChains::on_cycle(s, nullptr, x))
                     && any_of(x->ops, [&](const Inst* o) { return LoadedStep::reaches(o, s); }))
                     return side = d1 == none ? 1 : 0, 1;
                 return -1;
@@ -823,10 +990,10 @@ namespace {
 struct Linear {
     i64 coef, lo, hi;
 };
-Optional<Linear> linear_in(const Inst* x, const Inst* p, int depth) {
+Optional<Linear> linear_in(const Inst* x, const Inst* p, int depth, int& budget) {
     if (x == p) return Linear{1, 0, 0};
     if (x->is_const()) return Linear{0, x->imm, x->imm};
-    if (depth == 0 || (x->ty != Ty::I64 && x->ty != Ty::I32)) return std::nullopt;
+    if (depth == 0 || --budget < 0 || (x->ty != Ty::I64 && x->ty != Ty::I32)) return std::nullopt;
     auto scaled = [](Optional<Linear> a, i64 c) -> Optional<Linear> {
         if (!a || c <= 0 || c > 64 || a->coef > 64) return std::nullopt;
         i64 lo, hi;
@@ -835,9 +1002,9 @@ Optional<Linear> linear_in(const Inst* x, const Inst* p, int depth) {
     };
     switch (x->op) {
         case Op::Add: {
-            auto a = linear_in(x->ops[0], p, depth - 1);
+            auto a = linear_in(x->ops[0], p, depth - 1, budget);
             if (!a) return std::nullopt;
-            auto b = linear_in(x->ops[1], p, depth - 1);
+            auto b = linear_in(x->ops[1], p, depth - 1, budget);
             if (!b) return std::nullopt;
             i64 coef, lo, hi;
             if (__builtin_add_overflow(a->coef, b->coef, &coef) | __builtin_add_overflow(a->lo, b->lo, &lo)
@@ -847,20 +1014,21 @@ Optional<Linear> linear_in(const Inst* x, const Inst* p, int depth) {
         }
         case Op::Shl:
             if (!x->ops[1]->is_const() || x->ops[1]->imm < 0 || x->ops[1]->imm > 6) return std::nullopt;
-            return scaled(linear_in(x->ops[0], p, depth - 1), i64{1} << x->ops[1]->imm);
+            return scaled(linear_in(x->ops[0], p, depth - 1, budget), i64{1} << x->ops[1]->imm);
         case Op::Mul:
             if (!x->ops[1]->is_const()) return std::nullopt;
-            return scaled(linear_in(x->ops[0], p, depth - 1), x->ops[1]->imm);
+            return scaled(linear_in(x->ops[0], p, depth - 1, budget), x->ops[1]->imm);
         case Op::ZExt:
         case Op::SExt:
             if (is_int_compare(x->ops[0]->op)) return Linear{0, 0, 1};
-            return std::nullopt;
+            return linear_in(x->ops[0], p, depth - 1, budget);
+        case Op::Trunc: return linear_in(x->ops[0], p, depth - 1, budget);
         case Op::Select:
         case Op::Phi: {
             if (x->op == Op::Phi && x->block == p->block) return std::nullopt;
             Optional<Linear> r;
             for (usize k = x->op == Op::Select ? 1 : 0; k < x->ops.size(); ++k) {
-                auto a = linear_in(x->ops[k], p, depth - 1);
+                auto a = linear_in(x->ops[k], p, depth - 1, budget);
                 if (!a || (r && a->coef != r->coef)) return std::nullopt;
                 r = r ? Linear{r->coef, min(r->lo, a->lo), max(r->hi, a->hi)} : a;
             }
@@ -874,36 +1042,45 @@ Optional<Linear> linear_in(const Inst* x, const Inst* p, int depth) {
 bool prefetch_tree_descents(Function& f) {
     auto small = [](i64 v) { return v >= -(i64{1} << 16) && v <= i64{1} << 16; };
     auto geometric = [&](const Inst* p, const Inst* v) {
-        auto l = linear_in(v, p, 8);
+        int budget = 64;
+        auto l = linear_in(v, p, 8, budget);
         return l && l->coef >= 2 && small(l->coef) && l->hi > l->lo && small(l->lo) && small(l->hi) ? l : std::nullopt;
     };
     bool any = false;
     for (Block* b : f.blocks)
         for (Inst* i : b->phis())
-            if (i->ty == Ty::I64)
+            if (i->ty == Ty::I64 || i->ty == Ty::I32)
                 for (Inst* o : i->ops) any |= o != i && geometric(i, o).has_value();
     if (!any) return false;
     compute_rpo(f);
     compute_dominators(f);
     bool changed = false;
-    Vec<Block*> latches, outside;
+    Vec<Block*> latches, outside, body;
+    Vec<u8> mark(f.blocks.size(), 0);
     for (Block* h : f.blocks) {
         loop_entries(h, latches, outside);
         if (latches.empty() || outside.size() != 1) continue;
+        body.clear();
         for (Inst* p : h->phis()) {
-            if (p->ty != Ty::I64) continue;
+            if (p->ty != Ty::I64 && p->ty != Ty::I32) continue;
             Optional<Linear> step;
             for (Block* l : latches)
                 if (auto s = geometric(p, p->ops[pred_index(h, l)]); s && !step) step = s;
             if (!step) continue;
             Inst* base = nullptr;
             i64 ks = 0, first = 0, last = 0;
-            for (Block* b : f.blocks) {
+            if (body.empty()) {
+                loop_body(h, latches, body, mark);
+                sort(body, [](Block* a, Block* b) { return a->id < b->id; });
+                for (Block* b : body) mark[b->id] = 0;
+            }
+            for (Block* b : body) {
                 if (!dominates(h, b)) continue;
                 for (Inst* ld : b->insts) {
                     if (ld->op != Op::Load) continue;
                     AddrForm a = address_form(ld->ops[0]);
-                    auto li = a.idx ? linear_in(a.idx, p, 4) : std::nullopt;
+                    int budget = 64;
+                    auto li = a.idx ? linear_in(a.idx, p, 4, budget) : std::nullopt;
                     if (!li || li->coef < 1 || !small(li->coef) || li->lo != li->hi || !small(li->lo) || !small(a.scale)
                         || !small(a.off) || !a.base->block || a.base->block == h
                         || !dominates(a.base->block, h) || (base && (a.base != base || li->coef * a.scale != ks)))
@@ -916,10 +1093,20 @@ bool prefetch_tree_descents(Function& f) {
             if (!base || last - first > 64) continue;
             IRBuilder ib = IRBuilder(f).after_phis(h);
             i64 m = step->coef * ks;
-            Inst* idx = (m & (m - 1)) == 0 ? ib.make(Op::Shl, Ty::I64, {p, ib.constant(Ty::I64, std::countr_zero(u64(m)))})
-                                           : ib.make(Op::Mul, Ty::I64, {p, ib.constant(Ty::I64, m)});
-            Inst* pf = ib.make(Op::VMem, Ty::None, {ib.offset(ib.make(Op::Add, Ty::I64, {base, idx}), first)});
+            for (;;) {
+                i64 lo = first + step->lo * m, hi = last + step->hi * m;
+                if (hi - lo > 64 || !small(m * step->coef) || !small(lo) || !small(hi)) break;
+                first = lo, last = hi, m *= step->coef;
+            }
+            Inst* wide = p->ty == Ty::I64 ? p : ib.make(Op::SExt, Ty::I64, {p});
+            Inst* idx = (m & (m - 1)) == 0 ? ib.make(Op::Shl, Ty::I64, {wide, ib.constant(Ty::I64, std::countr_zero(u64(m)))})
+                                           : ib.make(Op::Mul, Ty::I64, {wide, ib.constant(Ty::I64, m)});
+            Inst* at = ib.make(Op::Add, Ty::I64, {base, idx});
+            for (i64 k = first;; k = min(k + 64, last - 1)) {
+                Inst* pf = ib.make(Op::VMem, Ty::None, {ib.offset(at, k)});
             set_imm(pf, 3);
+                if (k == last - 1 || last - first <= 16) break;
+            }
             changed = true;
         }
     }
