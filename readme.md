@@ -81,7 +81,6 @@ the application's own tests have not been run again with it.
 ## Known limits
 
 - Destructors between a `@throw` and its `@try` do not run.
-- No inline assembly for arm64, but for a few reads of system registers. ggml's assembly kernels need their fallback.
 - 95 NEON functions are missing, mostly scalar `_lane` forms, some `f16` reductions and `vsm3ss1q`. There is no
   `bfloat16`. `float16x4_t` and `float16x8_t` are aliases of vectors of `unsigned short`, and polynomial vectors of
   unsigned ones, so overloads cannot tell them apart.
@@ -91,6 +90,9 @@ the application's own tests have not been run again with it.
   `-ffp-contract=off` and the pragmas `STDC FP_CONTRACT` and `clang fp contract` turn it off). `fast` means `on`. In a
   sum of products over a loop, clang and Rabbit++ round the products of the turns they do together on their own, and may
   choose different turns. The C++ library's own functions, such as `std::inner_product`, still round twice.
+- `asm` statements on arm64 take integer and pointer operands in registers (`r`, `+r`, `=&r`, `0`), labels of their own
+  text, and the instructions listed in `src/arch/a64/assemble.h`; anything else is refused by name. Each one is a call, so
+  a one-instruction `asm` in a hot loop costs more than with clang.
 - `abort()` does not write out what `stdout` still holds, as Apple's does.
 - Objective-C is for arm64 macOS only. The Linux, Windows and WebAssembly compilers still build, and compile two small
   programs; the full suites were not run on them.

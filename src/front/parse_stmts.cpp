@@ -233,6 +233,7 @@ Stmt* Parser::not_constant(Stmt* s, SrcLoc loc) {
 
 #if defined(FTL_ARCH_A64)
 #include "arch/a64/parse_system.h"
+#include "arch/a64/assemble.h"
 #endif
 
 Stmt* Parser::asm_impossible_stmt(SrcLoc loc) {
@@ -361,6 +362,8 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
             return expr_stmt(cast(seq, void_type), loc);
         }
     }
+    if constexpr (arch_info.arch == Arch::A64)
+        if (!known && labels.empty() && section) return a64_text_asm(tmpl, outs, ins, clobbers, loc);
     if (!known) fatal(loc, "inline assembly for target {} is not supported by FTLC yet",
                       target_name());
     auto reg_of = [&](const Operand& op) -> String {
