@@ -147,6 +147,39 @@ template <class T> bool __ftl_acas(T* p, T& e, T d __FTL_ORDER(int m = 5, int f 
     return ok;
   }
 }
+template <class T> consteval bool __ftl_padded() {
+  if constexpr (!is_integral_v<T> && !is_enum_v<T> && !is_pointer_v<T>) {
+    unsigned char b[sizeof(T)];
+    for (unsigned char& c : b) c = 0xff;
+    __builtin_clear_padding((T*)b);
+    for (unsigned char c : b)
+      if (c != 0xff) return true;
+  }
+  return false;
+}
+template <class T> bool __ftl_aveq(const void* a, const void* b) {
+  alignas(T) unsigned char x[sizeof(T)], y[sizeof(T)];
+  memcpy(x, a, sizeof(T)), memcpy(y, b, sizeof(T));
+  __builtin_clear_padding((T*)x), __builtin_clear_padding((T*)y);
+  return memcmp(x, y, sizeof(T)) == 0;
+}
+template <class T> bool __ftl_acasv(T* p, T& e, T d __FTL_ORDER(int m = 5, int f = 0)) {
+  if constexpr (!__ftl_padded<T>()) return __ftl_acas(p, e, d __FTL_ORDER(m, f));
+  else if constexpr (__ftl_lock_free<T> || sizeof(T) == 16) {
+    conditional_t<sizeof(T) == 16, unsigned __int128, typename __ftl_uint_n<sizeof(T)>::type> x, n;
+    memcpy(&x, &e, sizeof(T)), memcpy(&n, &d, sizeof(T));
+    while (!__ftl_acas((decltype(x)*)p, x, n __FTL_ORDER(m, f)))
+      if (!__ftl_aveq<T>(&x, &e)) return memcpy(&e, &x, sizeof(T)), false;
+    return true;
+  } else {
+    __ftl_atomic_lock(p);
+    bool ok = __ftl_aveq<T>(p, &e);
+    if (ok) *p = d;
+    else e = *p;
+    __ftl_atomic_unlock(p);
+    return ok;
+  }
+}
 template <int Op, class T, class D> T __ftl_afetch(T* p, D d __FTL_ORDER(int m = 5)) {
   if constexpr (__ftl_lock_free<T> && (is_pointer_v<T> || (is_integral_v<T> && !is_same_v<T, bool>))) {
     long v;
@@ -220,7 +253,7 @@ inline void __atomic_thread_fence(int o) {
   if (o == 1 || o == 2) __builtin_ftl_asm(6 | 1 << 8);
   else if (o) __builtin_ftl_asm(6);
 #else
-  if (o == 5) __builtin_ftl_asm(6);
+  if (o == 5) __builtin_ftl_asm(6 | 1 << 8);
 #endif
   else __builtin_ftl_asm(10);
 }
@@ -267,7 +300,7 @@ template <class T> void __sync_lock_release(T* p) {
   using N = remove_volatile_t<T>;
   __ftl_astore((N*)p, (N)0, 3);
 }
-inline void __sync_synchronize() { __builtin_ftl_asm(6); }
+inline void __sync_synchronize() { __atomic_thread_fence(5); }
 
 //@section locale
 inline bool __ftl_env_locale(int) { return __ftl_env_utf8(); }
@@ -383,6 +416,8 @@ struct locale {
       throw runtime_error("locale::combine: locale does not have the facet");
     locale r(*this, (F*)const_cast<facet*>(f));
     if (facet*& s = r.__r->f[F::id.__slot()]; !f && s) __add(s->__rc, -1), s = nullptr;
+    if constexpr (requires { requires is_same_v<typename F::intern_type, wchar_t> && is_same_v<typename F::extern_type, char>; })
+      if (!f) r.__r->utf8 = o.__utf8();
     return r;
   }
   static const locale& classic() {

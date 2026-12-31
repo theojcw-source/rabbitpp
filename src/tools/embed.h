@@ -27,6 +27,46 @@ inline StringView trim(StringView text, StringView characters = " \t\n\r\f\v") {
 inline bool digit(char c) { return c >= '0' && c <= '9'; }
 inline bool word(char c) { return digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_'; }
 
+inline String decimal_powers(bool shortest) {
+    u128 table[342 + 1 + 324];
+    u128* powers = table + 342;
+    for (int direction : {1, -1}) {
+        u32 words[31] = {};
+        words[direction > 0 ? 0 : 30] = 1;
+        for (int q = 0; q <= (direction > 0 ? 324 : 342); ++q) {
+            int i = 30;
+            while (!words[i]) --i;
+            int shift = std::countl_zero(words[i]);
+            u128 top = 0;
+            for (int j = 0; j < 4; ++j)
+                top = (top << 32) | (i >= j ? words[i - j] : 0);
+            powers[q * direction] = (top << shift) | (i >= 4 ? u64(words[i - 4]) >> (32 - shift) : 0);
+            u64 carry = 0;
+            if (direction > 0) {
+                for (u32& w : words) {
+                    u64 x = w * 5ull + carry;
+                    w = u32(x);
+                    carry = x >> 32;
+                }
+            } else {
+                for (int j = 30; j >= 0; --j) {
+                    u64 x = (carry << 32) | words[j];
+                    words[j] = u32(x / 5);
+                    carry = x % 5;
+                }
+            }
+        }
+    }
+    String out;
+    int first = shortest ? -292 : -342, last = shortest ? 324 : 308;
+    for (int q = first; q <= last; ++q) {
+        u128 x = shortest ? (powers[q] >> 2) + 1 : powers[q];
+        out += "  {" + std::to_string(u64(x >> 64)) + "UL, " + std::to_string(u64(x)) + "UL},";
+        if (shortest || (q - first) % 2 || q == last) out += '\n';
+    }
+    return out;
+}
+
 inline String expand_marked_macros(StringView source) {
     struct Macro {
         String name;
@@ -103,6 +143,10 @@ inline String expand_marked_macros(StringView source) {
             }
             macros.push_back(std::move(m));
             out += "\n";
+            continue;
+        }
+        if (line == "//@shortest-powers" || line == "//@parse-powers") {
+            out += decimal_powers(line == "//@shortest-powers");
             continue;
         }
         const Macro* use = nullptr;

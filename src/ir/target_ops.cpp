@@ -22,15 +22,19 @@ bool lower_target_ops(Function& f, bool optimized) {
         Inst* yh = op(Op::Shr, y, s32);
         Inst* p1 = op(Op::Mul, xl, yh);
         Inst* p2 = op(Op::Mul, xh, yl);
-        Inst* mid = op(Op::Add, op(Op::Shr, op(Op::Mul, xl, yl), s32), op(Op::And, p1, m32));
+        Inst* carry = op(Op::Shr, op(Op::Mul, xl, yl), s32);
+        Inst* mid = op(Op::Add, carry, op(Op::And, p1, m32));
         mid = op(Op::Add, mid, op(Op::And, p2, m32));
-        Inst* hi = op(Op::Add, op(Op::Add, op(Op::Mul, xh, yh), op(Op::Shr, p1, s32)), op(Op::Shr, p2, s32));
+        Inst* hi = op(Op::Mul, xh, yh);
+        hi = op(Op::Add, hi, op(Op::Shr, p1, s32));
+        hi = op(Op::Add, hi, op(Op::Shr, p2, s32));
         if (i->op == Op::MulHU) {
             set_form(i, Op::Add, {hi, op(Op::Shr, mid, s32)});
             return;
         }
         Inst* s63 = ib.constant(Ty::I64, 63);
-        hi = op(Op::Sub, op(Op::Add, hi, op(Op::Shr, mid, s32)), op(Op::And, op(Op::Sar, x, s63), y));
+        hi = op(Op::Add, hi, op(Op::Shr, mid, s32));
+        hi = op(Op::Sub, hi, op(Op::And, op(Op::Sar, x, s63), y));
         set_form(i, Op::Sub, {hi, op(Op::And, op(Op::Sar, y, s63), x)});
     };
     auto to_u64 = [](const Inst* i) -> Inst* {

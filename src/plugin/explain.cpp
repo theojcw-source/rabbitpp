@@ -78,17 +78,18 @@ void run(Diagnostic& g) {
         if (!diag_ctx.describe || !diag_ctx.describe(diag_ctx.self, x, at, &info)) continue;
         d.entities.push_back({std::move(info.shown), std::move(info.name), at, info.decl, x.kind, info.library});
     }
-    auto try_one = [&](const char* name, void (*explain)(const Diag&, Explain&)) {
+    auto try_one = [&](const Plugin* pl, const char* name, void (*explain)(const Diag&, Explain&)) {
         if (!explain || !belongs(name, d)) return false;
         Explain e;
+        e.plugin = pl;
         explain(d, e);
         if (!e.has) return false;
         apply(g, name, e, head);
         return true;
     };
     for (const Plugin* p : all())
-        if (try_one(p->name, p->explain)) return;
-    try_one("std", ExplainStd::explain);
+        if (try_one(p, p->name, p->explain)) return;
+    try_one(nullptr, "std", ExplainStd::explain);
 }
 
 }

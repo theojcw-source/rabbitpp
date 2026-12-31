@@ -6,6 +6,7 @@
 
 namespace Ftl::Plugins::Sql {
 using Ftl::Plugin::FileIn;
+using Ftl::Plugin::iequal;
 using Ftl::Plugin::Out;
 
 enum class Tok : u8 { End, Word, Quoted, Number, Str, Op };
@@ -15,12 +16,6 @@ struct Token {
     StringView text;
 };
 
-bool ieq(StringView a, StringView b) {
-    if (a.size() != b.size()) return false;
-    for (usize i = 0; i < a.size(); ++i)
-        if ((a[i] | 0x20) != (b[i] | 0x20)) return false;
-    return true;
-}
 bool word_start(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
 bool digit(char c) { return c >= '0' && c <= '9'; }
 bool word_char(char c) { return word_start(c) || digit(c) || c == '$'; }
@@ -91,7 +86,7 @@ struct Parser {
     bool failed = false;
 
     const Token& cur() const { return t[i]; }
-    bool is(StringView w) const { return cur().kind == Tok::Word && ieq(cur().text, w); }
+    bool is(StringView w) const { return cur().kind == Tok::Word && iequal(cur().text, w); }
     bool is_op(char c, usize back = 0) const { return t[i - back].kind == Tok::Op && t[i - back].text[0] == c; }
     bool accept(StringView w) { return is(w) ? (++i, true) : false; }
     bool fail(StringView msg) {
@@ -115,8 +110,8 @@ struct Parser {
     // To the statement's ';'. A trigger's body holds statements of its own: it ends at the ';' of "; END;".
     void skip_statement(bool trigger = false) {
         for (; cur().kind != Tok::End; ++i)
-            if (is_op(';') && (!trigger || (ieq(t[i - 1].text, "END") && is_op(';', 2)))) return;
-        if (trigger && !ieq(t[i - 1].text, "END")) fail("expected END" + found());
+            if (is_op(';') && (!trigger || (iequal(t[i - 1].text, "END") && is_op(';', 2)))) return;
+        if (trigger && !iequal(t[i - 1].text, "END")) fail("expected END" + found());
     }
     bool starts_other_statement() const {
         for (StringView w : {"PRAGMA", "BEGIN", "COMMIT", "ROLLBACK", "END", "INSERT", "DELETE", "ANALYZE"})
@@ -133,7 +128,7 @@ struct Parser {
         Column c;
         if (!name(c.name, "a column name")) return false;
         for (const Column& o : tb.cols)
-            if (ieq(o.name.text, c.name.text)) return i--, fail("column '" + String(c.name.text) + "' is defined twice");
+            if (iequal(o.name.text, c.name.text)) return i--, fail("column '" + String(c.name.text) + "' is defined twice");
         u32 b = cur().at, e = b;
         if (cur().kind == Tok::Quoted) e = cur().at + cur().len, ++i;  // [nvarchar](50)
         while (cur().kind == Tok::Word && !starts_constraint()) e = cur().at + cur().len, ++i;
@@ -158,7 +153,7 @@ struct Parser {
         return true;
     }
     bool conflict_clause() {
-        if (!is("ON") || !ieq(t[i + 1].text, "CONFLICT")) return true;
+        if (!is("ON") || !iequal(t[i + 1].text, "CONFLICT")) return true;
         i += 2;
         Token n;
         return name(n, "ROLLBACK, ABORT, FAIL, IGNORE or REPLACE");
@@ -176,7 +171,7 @@ struct Parser {
                 }
             } else if (accept("MATCH")) {
                 if (!name(n, "a match type")) return false;
-            } else if (is("DEFERRABLE") || (is("NOT") && ieq(t[i + 1].text, "DEFERRABLE"))) {
+            } else if (is("DEFERRABLE") || (is("NOT") && iequal(t[i + 1].text, "DEFERRABLE"))) {
                 i += is("NOT") ? 2 : 1;
                 if (accept("INITIALLY") && !accept("DEFERRED") && !expect("IMMEDIATE")) return false;
             } else {
@@ -244,7 +239,7 @@ struct Parser {
                 if (!name(n, "a column name")) return false;
                 Column* c = nullptr;
                 for (Column& o : tb.cols)
-                    if (ieq(o.name.text, n.text)) c = &o;
+                    if (iequal(o.name.text, n.text)) c = &o;
                 if (!c) return i--, fail("no column '" + String(n.text) + "' in this table");
                 c->key = true;
                 if (accept("COLLATE") && !name(n, "a collation name")) return false;
@@ -274,11 +269,16 @@ struct Parser {
                 skip_statement();
                 continue;
             }
+            if (accept("VIRTUAL")) {
+                if (!expect("TABLE")) return;
+                skip_statement();
+                continue;
+            }
             if (is("VIEW") || is("TRIGGER")) {
                 skip_statement(is("TRIGGER"));
                 continue;
             }
-            if (!is("TABLE")) return void(fail("expected TABLE, INDEX, VIEW or TRIGGER" + found()));
+            if (!is("TABLE")) return void(fail("expected TABLE, VIRTUAL TABLE, INDEX, VIEW or TRIGGER" + found()));
             ++i;
             Table tb;
             tb.begin = begin;
@@ -286,7 +286,7 @@ struct Parser {
             if (!name(tb.name, "a table name")) return;
             if (is_op('.') && (++i, !name(tb.name, "a table name"))) return;
             for (const Table& o : out)
-                if (ieq(o.name.text, tb.name.text)) return void((i--, fail("table '" + String(tb.name.text) + "' is created twice")));
+                if (iequal(o.name.text, tb.name.text)) return void((i--, fail("table '" + String(tb.name.text) + "' is created twice")));
             if (is("AS")) return void(fail("CREATE TABLE ... AS SELECT is not supported"));
             if (!expect_op('(')) return;
             do {

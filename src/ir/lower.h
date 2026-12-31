@@ -7,6 +7,7 @@
 
 namespace Ftl::IR {
 
+inline void (*undefined_vars_hook)() = nullptr;
 struct UndefinedUse {
     Func* fn;
     Func* user;
@@ -27,6 +28,8 @@ struct LowerOptions {
 };
 
 [[noreturn]] void report_undefined(Program& prog, const Vec<UndefinedUse>& undefined, const Vec<String>* units);
+
+[[nodiscard]] int sysv_words(Type* t, char* w);
 
 [[nodiscard]] Module lower(Program& prog, const LowerOptions& opts);
 

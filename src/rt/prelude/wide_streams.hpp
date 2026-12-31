@@ -86,6 +86,7 @@ template <class C, class Tr> class basic_ios : public ios_base {
     __move_state(o);
     __fill = o.__fill, __filled = o.__filled, __tie = o.__tie, __ct = nullptr;
     o.__tie = nullptr;
+    __sb = nullptr;
   }
   void move(basic_ios&& o) { move(o); }
   void swap(basic_ios& o) noexcept {
@@ -144,8 +145,12 @@ template <class C, class Tr> class basic_ostream : virtual public basic_ios<C, T
   }
   bool __pad(long n) {
     if (n > 0 && !this->__filled && !this->__classifies()) return false;
-    for (; n > 0; --n)
-      if (Tr::eq_int_type(this->__sb->sputc(this->fill()), Tr::eof())) return false;
+    if (n <= 0) return true;
+    C b[32];
+    const C c = this->fill();
+    for (long i = 0; i < 32 && i < n; ++i) b[i] = c;
+    for (; n > 0; n -= 32)
+      if (long k = n < 32 ? n : 32; this->__sb->sputn(b, k) != k) return false;
     return true;
   }
   bool __insert(const C* s, long n) {
@@ -244,7 +249,13 @@ template <class C, class Tr> bool __ftl_copy_buf(basic_streambuf<C, Tr>* f, basi
 template <class C, class Tr> requires __ftl_generic_stream<C, Tr>
 basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, C c) { return os.__put(&c, 1); }
 template <class C, class Tr> requires(!is_same_v<C, char>)
-basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, char c) { return os.__put_widened(&c, 1); }
+basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, char c) {
+  return os.__do([&] {
+    if (!os.__classifies()) return false;
+    const C w = os.widen(c);
+    return os.__insert(&w, 1);
+  });
+}
 template <class Tr, class B> requires(__ftl_generic_stream<char, Tr> && (is_same_v<B, signed char> || is_same_v<B, unsigned char>))
 basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, B c) { return os << (char)c; }
 template <class C, class Tr> requires __ftl_generic_stream<C, Tr>

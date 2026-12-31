@@ -300,6 +300,11 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     for (const Operand& o : ins)
         if (o.con.size() == 1 && o.con[0] >= '0' && o.con[0] <= '9' && usize(o.con[0] - '0') >= outs.size())
             fatal(loc, "matching constraint references invalid operand number");
+    for (const Vec<Operand>* v : {&outs, &ins})
+        for (const Operand& o : *v)
+            if (o.e->kind == ExprKind::Member && o.e->bit_width && o.con.find_first_of("moV") != String::npos
+                && o.con.find_first_not_of("=+&%,? moVin") == String::npos)
+                fatal(o.e->loc, "cannot take the address of a bit-field");
     for (Operand& o : outs)
         if (cxx() && !o.e->is_lvalue() && designates_lvalue(o.e)) o.e = deref(addr_of(o.e), o.e->loc);
     String t;
@@ -411,6 +416,30 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
         return e;
     };
     auto stmt_of = [&](Expr* e) { return expr_stmt(cast(e, void_type), loc); };
+    auto operand_effects = [&](std::initializer_list<StringView> read) {
+        Expr* seq = nullptr;
+        auto effects = [](const Operand& o) { return has_effects(o.e); };
+        if (!any_of(outs, effects) && !any_of(ins, effects)) return seq;
+        for (Operand& o : outs) {
+            Expr*& e = o.e->kind == ExprKind::Member && o.e->bit_width ? o.e->a : o.e;
+            const Expr* base = e;
+            while (base->kind == ExprKind::Member) base = base->a;
+            if (base->kind != ExprKind::Var && (e->is_lvalue() || designates_lvalue(e))) seq = comma(seq, pin_address(e, loc));
+        }
+        for (Operand& o : ins) {
+            if (o.e->kind == ExprKind::Var || o.e->kind == ExprKind::Int) continue;
+            if (std::ranges::contains(read, reg_of(o))) {
+                Var* v = new_temp(long_type, loc);
+                seq = comma(seq, assign(var_ref(v, loc), cast(decay(o.e), long_type)));
+                o.e = var_ref(v, loc);
+            } else if (effects(o)) {
+                bool of_void = o.e->kind == ExprKind::Cast && o.e->moved && o.e->ty->kind == TypeKind::Void;
+                bool address = o.con == "m" && !o.e->bit_width && (o.e->is_lvalue() || (cxx() && designates_lvalue(o.e)));
+                seq = comma(seq, cast(of_void ? o.e->a : address ? addr_of(o.e) : o.e, void_type));
+            }
+        }
+        return seq;
+    };
     auto store_outputs = [&](Expr* seq, const Vec<Pair<String, Pair<Var*, int>>>& parts) {
         for (const Operand& o : outs) {
             String r = reg_of(o);
@@ -436,6 +465,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     bool outs_named = std::ranges::all_of(outs, [&](const Operand& o) { return !reg_of(o).empty(); });
     if (t == "syscall" && outs_named) {
         static const char* const regs[] = {"rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"};
+        Expr* seq = operand_effects({"rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"});
         Vec<Expr*> args;
         usize used = 0;
         for (usize i = 0; i < 7; ++i)
@@ -444,15 +474,19 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
             Expr* v = in_value(regs[i]);
             args.push_back(v ? v : int_lit(0, long_type, loc));
         }
-        for (const Operand& o : ins)
-            if (reg_of(o).empty()) unsupported();
+        for (const Operand& o : ins) {
+            if (!reg_of(o).empty()) continue;
+            bool of_void = o.e->kind == ExprKind::Cast && o.e->moved && o.e->ty->kind == TypeKind::Void;
+            bool object = of_void || o.e->is_lvalue() || (cxx() && designates_lvalue(o.e));
+            if (o.con != "m" || !object || o.e->bit_width) unsupported();
+        }
         Var* r = new_temp(long_type, loc);
-        Expr* seq = assign(var_ref(r, loc), op(AsmOp::Syscall, args));
+        seq = comma(seq, assign(var_ref(r, loc), op(AsmOp::Syscall, args)));
         return stmt_of(store_outputs(seq, {{"rax", {r, 0}}}));
     }
     if (t == ".byte 0x0f,0x01,0xd0") t = "xgetbv";
     if ((t == "cpuid" || t == "xgetbv" || t == "rdtsc") && outs_named) {
-        Expr* seq = nullptr;
+        Expr* seq = t == "cpuid" ? operand_effects({"rax", "rcx"}) : t == "xgetbv" ? operand_effects({"rcx"}) : operand_effects({});
         auto input = [&](StringView reg) {
             Var* v = new_temp(long_type, loc);
             Expr* x = in_value(reg);
@@ -513,12 +547,12 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
     Expr* side = nullptr;
     bool memory = contains(clobbers, "memory");
     auto reg_only = [&](const Operand& o) {
-        return simple == AsmOp::Barrier && !memory && o.con.find_first_of("mgoVX") == String::npos;
+        return simple == AsmOp::Barrier && !memory && o.con.find_first_of("mgoVX+") == String::npos;
     };
     Vec<Expr*> out_lv(outs.size(), nullptr);
     for (usize k = 0; k < outs.size(); ++k) {
         Expr* l = outs[k].e;
-        if (l->is_lvalue() && has_effects(l)) side = comma(side, pin_address(l, loc));
+        if (l->is_lvalue() && has_effects(l)) l = bind_once(l, side, loc);
         out_lv[k] = l;
     }
     Expr* tied = nullptr;
@@ -535,7 +569,7 @@ Stmt* Parser::asm_stmt(SrcLoc loc) {
         if (n < outs.size() && out_lv[n]->is_lvalue() && e->ty->is_scalar() && out_lv[n]->ty->is_scalar()) {
             Var* v = new_temp(e->ty, loc);
             side = comma(side, assign(var_ref(v, loc), e));
-            if (!reg_only(o)) args.push_back(bits(var_ref(v, loc)));
+            args.push_back(addr_of(var_ref(v, loc)));
             tied = comma(tied, assign(out_lv[n], cast(var_ref(v, loc), out_lv[n]->ty)));
             tied_out[n] = true;
             continue;
@@ -584,6 +618,7 @@ Stmt* Parser::asm_blob(
         usize slot = 0;
         String cc{};
         bool abcd = false;
+        bool any = false;
     };
     auto unsupported = [&](const String& why) {
         if (why.contains("'.intel_syntax'")) fatal_unsupported(loc, Unsupported::intel_syntax);
@@ -688,7 +723,7 @@ Stmt* Parser::asm_blob(
                 error(loc, "impossible constraint in 'asm'");
             }
         } else if (gpr && (ty->is_integer() || ty->is_ptr() || ty->kind == TypeKind::Array)) {
-            x.kind = 'r';
+            x.kind = 'r', x.any = mem || c.contains('g');
         } else if (xmm) {
             x.kind = 'x';
         } else if (mem) {
@@ -715,9 +750,17 @@ Stmt* Parser::asm_blob(
             && ((tmpl[p + 1] == 'h' && (std::isdigit(u8(tmpl[p + 2])) || tmpl[p + 2] == '['))
                 || (tmpl[p + 1] == '%' && p + 3 < tmpl.size() && tmpl[p + 3] == 'h'
                     && StringView("abcd").contains(tmpl[p + 2])));
-    for (Op& x : ops)
-        if ((x.abcd || high) && x.kind == 'r' && x.reg < 0 && x.match < 0 && (used_gpr & 0xf) != 0xf)
-            x.reg = take({0, 2, 1, 3}, used_gpr);
+    for (bool abcd : {true, false})
+        for (Op& x : ops)
+            if ((abcd ? x.abcd : high) && x.kind == 'r' && x.reg < 0 && x.match < 0 && (used_gpr & 0xf) != 0xf)
+                x.reg = take({0, 2, 1, 3}, used_gpr);
+    int spare = (used_gpr >> 5 & 1 ? 13 : 14) - std::popcount(used_gpr & 0xffcf);
+    for (const Op& x : ops) {
+        spare -= (x.kind == 'r' || x.kind == 'm') && x.reg < 0 && x.match < 0;
+        if (x.match >= 0) ops[x.match].any = false;
+    }
+    for (usize k = ops.size(); k-- > 0 && spare < 0;)
+        if (ops[k].any && ops[k].reg < 0) ops[k].kind = 's', ++spare;
     usize nslots = 0;
     for (Op& x : ops) {
         if (x.kind == 'i') continue;
@@ -753,7 +796,7 @@ Stmt* Parser::asm_blob(
     if (!labels.empty()) ++nslots;
     u32 saved = used_gpr & callee_saved;
     int base = -1;
-    if (nslots || saved) base = take({0, 7, 11, 10, 9, 8, 6, 1, 2, 3, 12, 13, 14, 15}, used_gpr);
+    if (nslots || saved) base = take({0, 7, 11, 10, 9, 8, 6, 1, 2, 3, 12, 13, 14, 15, 5}, used_gpr);
     saved = used_gpr & callee_saved;
     auto at = [&](usize slot, int reg) { return std::to_string(slot * 8) + "(%" + att_register_name(reg, 8) + ")"; };
     auto reg64 = [&](int r) { return "%" + att_register_name(r, 8); };
@@ -778,12 +821,13 @@ Stmt* Parser::asm_blob(
         if (x.kind == 'x' && x.in) text += xmm_move(x, true);
         if (x.kind == 'k' && x.in) text += "kmovq " + at(x.slot, base) + ", %k" + std::to_string(x.reg) + "\n";
     }
+    bool no_high = false;
     auto print = [&](const Op& x, char mod) -> String {
         u32 size = x.o->e->ty->kind == TypeKind::Array ? 8 : x.o->e->ty->size;
         if (mod == 'z') return size == 1 ? "b" : size == 2 ? "w" : size == 4 ? "l" : "q";
         switch (x.kind) {
             case 'r': {
-                if (mod == 'h' && x.reg < 4) return String("%") + "acdb"[x.reg] + "h";
+                if (mod == 'h') return no_high |= x.reg >= 4, String("%") + "acdb"[x.reg & 3] + "h";
                 if (mod == 'a') return "(" + reg64(x.reg) + ")";
                 int s = mod == 'b' ? 1 : mod == 'w' ? 2 : mod == 'k' ? 4 : mod == 'q' ? 8 : size <= 1 ? 1 : size == 2 ? 2 : size <= 4 ? 4 : 8;
                 return "%" + att_register_name(x.reg, s);
@@ -793,6 +837,9 @@ Stmt* Parser::asm_blob(
                     + std::to_string(x.reg);
             case 'k': return "%k" + std::to_string(x.reg);
             case 'm': return (mod == 'H' ? "8(" : "(") + reg64(x.reg) + ")";
+            case 's':
+                if (mod == 'a' || mod == 'h' || mod == 'H') unsupported("too many register operands");
+                return at(x.slot, base);
             case 'i':
                 return (mod == 'c' || mod == 'P' || mod == 'a' || mod == 'n' ? "" : "$")
                     + std::to_string(mod == 'n' ? i64(0 - u64(x.imm)) : x.imm);
@@ -886,6 +933,7 @@ Stmt* Parser::asm_blob(
         return code;
     };
     String code = assemble(false);
+    if (no_high) invalid = "invalid inline assembly: no register with a high byte is left in \"" + tmpl + "\"";
     if (dual && invalid.empty()) {
         u32 n = u32(code.size());
         code = String{char(n), char(n >> 8), char(n >> 16), char(n >> 24)} + code + assemble(true);
@@ -909,8 +957,8 @@ Stmt* Parser::asm_blob(
     lx_.strings.push_back(std::move(code));
     if (direct) {
         Expr* seq = nullptr;
-        if (Expr* e = direct_out ? direct_out->o->e : nullptr; e && e->is_lvalue() && e->kind != ExprKind::Var && !e->bit_width)
-            seq = pin_address(direct_out->o->e, loc);
+        if (Expr* e = direct_out ? direct_out->o->e : nullptr; e && e->is_lvalue() && e->kind != ExprKind::Var)
+            direct_out->o->e = e->bit_width ? bind_once(e, seq, loc) : (seq = pin_address(e, loc), e);
         Expr* args[7] = {};
         int used = 0;
         for (Op& x : ops) {
@@ -941,8 +989,10 @@ Stmt* Parser::asm_blob(
     auto slot_as = [&](usize k, Type* t) { return deref(cast(addr_of(slot(k)), ptr(t)), loc); };
     Expr* seq = nullptr;
     for (Op& x : ops)
-        if (x.out && x.kind != 'm' && x.o->e->is_lvalue() && x.o->e->kind != ExprKind::Var && !x.o->e->bit_width)
-            seq = comma(seq, pin_address(x.o->e, loc));
+        if (x.out && x.kind != 'm' && x.o->e->is_lvalue() && x.o->e->kind != ExprKind::Var) {
+            if (x.o->e->bit_width) x.o->e = bind_once(x.o->e, seq, loc);
+            else seq = comma(seq, pin_address(x.o->e, loc));
+        }
     for (Op& x : ops) {
         Expr* e = x.o->e;
         if (x.kind == 'm') {
@@ -952,7 +1002,7 @@ Stmt* Parser::asm_blob(
                 e = var_ref(v, loc);
             }
             seq = comma(seq, assign(slot(x.slot), cast(addr_of(e), long_type)));
-        } else if ((x.kind == 'r' || x.kind == 'k') && x.in) {
+        } else if ((x.kind == 'r' || x.kind == 's' || x.kind == 'k') && x.in) {
             seq = comma(seq, assign(slot(x.slot), cast(decay(e), long_type)));
         } else if (x.kind == 'x' && x.in) {
             seq = comma(seq, assign(slot_as(x.slot, e->ty), e));
@@ -968,7 +1018,7 @@ Stmt* Parser::asm_blob(
         Expr* e = x.o->e;
         if (!x.out || x.kind == 'm' || x.kind == 'i') continue;
         if (!e->is_lvalue()) fatal(loc, "an asm output operand must be an lvalue");
-        if (x.kind == 'r' || x.kind == 'k') seq = comma(seq, assign(e, out_value(slot(x.slot), e->ty)));
+        if (x.kind == 'r' || x.kind == 's' || x.kind == 'k') seq = comma(seq, assign(e, out_value(slot(x.slot), e->ty)));
         if (x.kind == 'x') seq = comma(seq, assign(e, slot_as(x.slot, e->ty)));
     }
     Stmt* s = expr_stmt(cast(seq, void_type), loc);
@@ -994,13 +1044,15 @@ void Parser::define_asm_functions() {
         if (auto s = symbol_of.find(f); it == asm_funcs_.end() && s != symbol_of.end()) it = asm_funcs_.find(s->second);
         if (it == asm_funcs_.end() || f->lazy || f->runtime) continue;
         if (f->body) {
+            if (f->attrs & FnAttr::Internal) continue;
             bool c_weak = weak_unit_.contains(f), asm_weak = asm_weak_.contains(it->first);
             StringView n = interner().name(f->name);
             if (!c_weak && !asm_weak)
                 fatal(f->loc, "multiple definition of '{}' (file-scope asm defines it too)", n);
             if (!c_weak) continue;
         }
-        if (asm_files_[it->second.first].indirect)
+        const AsmFile& af = asm_files_[it->second.first];
+        if (af.indirect)
             for (Type* p : f->ty->params)
                 if (p->kind == TypeKind::Ptr && p->base->kind == TypeKind::Func) {
                     StringView n = interner().name(f->name);
@@ -1012,9 +1064,10 @@ void Parser::define_asm_functions() {
                 }
         lx_.strings.emplace_back("\xE9\0\0\0\0", 5);
         usize s = lx_.strings.size() - 1;
-        prog_.asm_refs[i64(s)].push_back(
-            {asm_files_[it->second.first].host, nullptr, i64(it->second.second), 1, 'j'});
+        prog_.asm_refs[i64(s)].push_back({af.host, nullptr, i64(it->second.second), 1, 'j'});
         f->body = asm_defined_body(f, s);
+        if (af.indirect || any_of(prog_.asm_refs[i64(af.code)], [](const Program::AsmRef& r) { return r.fn != nullptr; }))
+            asm_calls_out_.push_back(f);
     }
 }
 
@@ -1393,7 +1446,7 @@ Expr* Parser::temp_root(Expr* x, usize tmark) {
 
 Stmt* Parser::destroy_var(Var* v) {
     SrcLoc loc = v->loc;
-    if (v->ty->is_vector() || v->ty->is_string()) return expr_stmt(destroy_any(var_ref(v, loc)), loc);
+    if (v->ty->is_owning()) return expr_stmt(destroy_any(var_ref(v, loc)), loc);
     if (v->ty->is_struct()) {
         Stmt* s = expr_stmt(destroy(var_ref(v, loc), false), loc);
         s->var = v;
@@ -1439,7 +1492,7 @@ Stmt* Parser::destroy_live(const LiveObj& o) {
 void Parser::emit_destroys(u32 above, bool pop, Vec<Stmt*>& out) {
     usize i = live_.size();
     usize end = i;
-    while (i > 0 && live_[i - 1].depth > above) --i;
+    while (i > live_floor_ && live_[i - 1].depth > above) --i;
     if (i == end) return;
     Vec<LiveObj> dying(live_.begin() + i, live_.end());
     for (usize k = dying.size(); k-- > 0;) {
@@ -1525,7 +1578,22 @@ const Vec<u32>* Parser::static_binding(usize at) {
     return &(sb_rewritten_[u32(at)] = std::move(names));
 }
 
-void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc loc, bool global) {
+void Parser::expand_binding_pack(Vec<u32>& names, i64 elems) {
+    for (usize i = 0; i < names.size(); ++i) {
+        String s(interner().name(names[i]));
+        if (!s.ends_with("#-1")) continue;
+        u32 sym = interner().intern(s.substr(0, s.size() - 3));
+        Vec<u32> all(names.begin(), names.begin() + i);
+        for (i64 k = 0, n = elems - i64(names.size() - 1); k < n; ++k) all.push_back(pack_elem_sym(sym, int(k)));
+        all.insert(all.end(), names.begin() + i + 1, names.end());
+        names = std::move(all);
+        declare_pack(sym);
+        return;
+    }
+}
+
+void Parser::bind_names(Var* obj, const Vec<u32>& written, Vec<Stmt*>& out, SrcLoc loc, bool global) {
+    Vec<u32> names = written;
     auto add_local = [&](u32 name, Type* ty, SrcLoc at) {
         if (!global) return Parser::add_local(name, ty, at);
         String gn(interner().name(name));
@@ -1661,6 +1729,7 @@ void Parser::bind_names(Var* obj, const Vec<u32>& names, Vec<Stmt*>& out, SrcLoc
     if (o->ty->kind == TypeKind::Array) elems = o->ty->count;
     else if (o->ty->is_class())
         elems = count_if(o->ty->sd->fields, [](const Field& f) { return f.name != 0; });
+    if (elems >= 0) expand_binding_pack(names, elems);
     auto poison_names = [&] { for (u32 n : names) poison_.push_back({n, diag_errors() + 1, poison_inst()}); };
     if (cxx() && elems >= 0 && i64(names.size()) != elems && !in_runtime()) {
         poison_names();
@@ -1727,8 +1796,11 @@ void Parser::bind_anon_union(Var* v, SrcLoc loc) {
 Vec<u32> Parser::binding_names() {
     expect(Tok::LBrack);
     Vec<u32> names;
-    do names.push_back(expect(Tok::Ident).sym);
-    while (accept(Tok::Comma));
+    do {
+        bool pack = cxx() && accept(Tok::Ellipsis);
+        u32 sym = expect(Tok::Ident).sym;
+        names.push_back(pack ? pack_elem_sym(sym, -1) : sym);
+    } while (accept(Tok::Comma));
     expect(Tok::RBrack);
     return names;
 }
@@ -1793,10 +1865,11 @@ Stmt* Parser::local_decl() {
     bool cond = exchange(ref_cond_decl_, false);
     usize spec_from = pos_;
     decl_types_lazy_ = cxx() && is(Tok::KwTypedef) && !in_runtime();
+    decl_ptr_lazy_ = cxx() && !in_runtime();
     DeclSpec ds = decl_spec();
-    decl_types_lazy_ = false;
+    decl_types_lazy_ = decl_ptr_lazy_ = false;
     if (ds.is_constinit && !ds.const_kw) ds.is_constexpr = false;
-    ConstexprInit cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
+    Override cx_init(c_constexpr_init_, !cxx() && ds.is_constexpr);
     note_spelled_alias(spec_from, ds.ty);
     if (cxx() && is(Tok::LParen) && peek(1).kind == Tok::Ident && peek(2).kind == Tok::RParen
         && peek(3).kind == Tok::Semi && !in_runtime()) [[unlikely]]
@@ -1957,8 +2030,10 @@ Stmt* Parser::local_decl() {
             if (!g) {
                 usize known = prog_.globals.size();
                 g = outer_var(gname, gname != name ? 0u : cur_ns_, ty, ds.is_tls, cst, dloc, false, gname == name);
-                if (prog_.globals.size() > known && !in_runtime() && !(fn_ && fn_->declared_inline))
-                    (attrs_in(ds.from, pos_).fn & FnAttr::Weak || pragma_weak(name) ? g->weak_undef : g->undefined) = true;
+                if (prog_.globals.size() > known && !in_runtime()) {
+                    if (attrs_in(ds.from, pos_).fn & FnAttr::Weak || pragma_weak(name)) g->weak_undef = true;
+                    else if (!(fn_ && fn_->declared_inline)) g->undefined = true;
+                }
             }
             {
                 Type *a = Types::unqual(g->ty), *b = Types::unqual(ty);
@@ -2013,7 +2088,7 @@ Stmt* Parser::local_decl() {
             g->ty = ty, g->loc = dloc;
             g->global = true;
             g->tls = ds.is_tls;
-            g->is_const = c_const;
+            g->is_const = cxx() ? decl_const(ty, ds) : c_const;
             Type* elem = ty->elem();
             g->const_image = elem->is_ptr() ? ptr_const : ds.is_const;
             bool early = !cxx() || !(ty->kind == TypeKind::Array && ty->count < 0);
@@ -2068,8 +2143,7 @@ Stmt* Parser::local_decl() {
                 register_live(v);
                 if (Expr* t = flush_temps(tmark)) group->list().push_back(expr_stmt(t, dloc));
                 if (accept(Tok::Comma)) continue;
-                if (cond && (is(Tok::RParen) || is(Tok::Semi))) return group;
-                expect(Tok::Semi);
+                if (!cond || !(is(Tok::RParen) || is(Tok::Semi))) expect(Tok::Semi);
                 return group;
             }
             if (has_vla(ty)) {
@@ -2244,7 +2318,7 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
             ? lookup_q(-2, interner().intern("initializer_list"))
             : nullptr;
         if (il && il->kind == EntryKind::Template && (ty->kind != TypeKind::Ref || init_last)) {
-            Type* et = decayed_type(src->args()[0]);
+            Type* et = Types::unqual(decayed_type(src->args()[0]));
             Type* lt = instantiate_class(static_cast<TemplateDef*>(il->p), {{et, 0}});
             if (ty->kind == TypeKind::Ref) {
                 Type* r = Types::ref(lt);
@@ -2359,7 +2433,16 @@ void Parser::declared_type(const DeclSpec& ds, Type*& ty, u8& dcv, Expr*& init, 
             if (ds.atomic_auto && !cxx()) ty = c_atomic_type(ty);
             if (proxy) ty->pcv = 0, dcv &= ~Var::obj_const;
             if (rref) ty->rref = true;
-            init = src;
+            auto lists = [&] {
+                if (!cxx() || in_runtime() || !init || init == src || init->kind != ExprKind::InitList || !ty->is_struct()
+                    || !ty->sd->user_class || src->kind == ExprKind::InitList)
+                    return false;
+                complete_lazy(ty);
+                return any_of(ty->sd->methods, [&](Func* m) {
+                    return m->is_ctor && m->ty->params.size() > m->hidden && is_init_list(unref(m->ty->params[m->hidden]));
+                });
+            };
+            if (!lists()) init = src;
             if (paren) paren = false, args.clear();
         }
         if (cxx() && (deduced || (plain_auto && ty->kind != TypeKind::Ref)))
@@ -2425,14 +2508,14 @@ void Parser::finish_local(const LocalDeclarator& ld) {
         && default_init_ill_formed(ty, (dcv & Var::obj_const) != 0)) [[unlikely]] {
         StringView vn = interner().name(name);
         if (dcv & Var::obj_const) fatal(dloc, "uninitialized 'const {}'", vn);
-        fatal(dloc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(dloc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     if (cxx() && !paren && (!init || (init->kind == ExprKind::InitList && init->args().empty())) && ty->is_class()
         && ty->sd && !in_runtime()
         && (deleted_default_ctors_.contains(ty->sd) || ty->sd->sm.del(SmCtor)
             || (!init && implicit_default_ctor_deleted(ty)))) [[unlikely]] {
         diag_kind(DiagKind::DeletedFunction, {{DiagEntity::Type, ty}});
-        fatal(dloc, "call to deleted default constructor of '{}'", Types::display(ty));
+        fatal(dloc, "call to deleted default constructor of '{}'{}", Types::display(ty), deleted_special_reason(ty, SmCtor));
     }
     ty = complete_array(ty, init);
     if (cxx()) check_abstract(ty, name, dloc);
@@ -2550,6 +2633,13 @@ void Parser::finish_local(const LocalDeclarator& ld) {
             } else {
                 constexpr_failed(name, dloc);
             }
+        } else if (cxx() && !in_runtime() && target->kind == ExprKind::Var && target->var->global && !target->var->tls
+                   && !target->var->is_temp && !target->xvalue && ty->base->kind != TypeKind::Func && !(ty->pcv & Type::cv_volatile)
+                   && same_type(target->ty, ty->base)) {
+            Vec<u8> image(ty->size, 0);
+            Vec<Var::Reloc> relocs;
+            if (const_eval_into(v, d->expr, image, &relocs) && relocs.size() == 1 && relocs[0].target)
+                constexpr_image_of_[v] = constant_object(ty, image, relocs, dloc), ref_images_ = true;
         }
         group->list().push_back(d);
     } else if (cxx() && ty->is_class()) {
@@ -2797,7 +2887,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                     constexpr_failed(name, dloc);
                 }
             }
-            if (ds.is_constexpr && checked && checked->kind != ExprKind::InitList && !ty->mem_of
+            if (ds.is_constexpr && checked && checked->kind != ExprKind::InitList
                 && (ty->is_ptr() || (ty->is_float() && ty->size > 8 && x87_ld()))
                 && const_eval_into(v, bin(ExprKind::Assign, ty, var_ref(v, dloc), checked), v->data()))
                 image = constexpr_image_of_[v] = constant_object(ty, v->data(), v->relocs(), dloc);
@@ -2806,7 +2896,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                     v->const_agg = true;
                     auto numbers = [](auto& self, const Type* t) -> bool {
                         if (t->kind == TypeKind::Array) return self(self, t->base);
-                        if (t->is_struct() && t->sd && !t->is_owning() && !t->sd->polymorphic) {
+                        if (t->is_class() && t->sd && !t->sd->polymorphic) {
                             for (const Field& f : t->sd->fields)
                                 if (!self(self, f.ty)) return false;
                             return t->sd->bases.empty();
@@ -2819,7 +2909,7 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                 }
             }
             d->var = v;
-            Var* pt = cxx() && checked && (ty->is_string() || ty->is_vector()) && checked->kind == ExprKind::Comma
+            Var* pt = cxx() && checked && ty->is_owning() && checked->kind == ExprKind::Comma
                     && checked->b->kind == ExprKind::Var && !v->global
                 ? checked->b->var
                 : nullptr;
@@ -2836,10 +2926,10 @@ void Parser::finish_local(const LocalDeclarator& ld) {
                 d->expr = checked;
             if (image)
                 d->expr = bin(ExprKind::Assign, ty, var_ref(v, dloc), var_ref(image, dloc));
-            if (ds.is_constexpr && cxx() && ty->kind == TypeKind::Ptr && !ty->mem_of && d->expr)
+            if (ds.is_constexpr && cxx() && ty->kind == TypeKind::Ptr && d->expr)
                 const_eval_into(v, d->expr, v->data()) ? void(v->const_agg = true) : constexpr_failed(name, dloc);
             group->list().push_back(d);
-            if (ty->is_vector() || ty->is_string() || ty->kind == TypeKind::Array) register_live(v);
+            if (ty->is_owning() || ty->kind == TypeKind::Array) register_live(v);
         }
     }
 }
@@ -2973,7 +3063,7 @@ bool Parser::starts_decl() {
         if (is_assign_or_incdec(k1)) return false;
         if (cxx() && (k1 == Tok::Dot || k1 == Tok::Arrow) && peek().sym >= S_known_end) return false;
     }
-    if (!is_type_start(0)) return false;
+    if (!is_type_start(0) && !(cxx() && first == Tok::Ident && range_type_renamed() && is_type_start(0))) return false;
     bool spec = first == Tok::Ident && (name_class(peek().sym) & NameSpec);
     if (spec && (is_ident(S___ftl_cleanup) || is_ident(S___ftl_vector_size) || is_ident(S___ftl_gvec_size)
          || is_ident(S___ftl_mode))
@@ -2983,7 +3073,9 @@ bool Parser::starts_decl() {
         return true;
     if (spec && !cxx() && (is_ident(S__BitInt) || is_ident(S__Atomic) || is_ident(S_alignas) || is_ident(S__Alignas)))
         return true;
-    if (spec && cxx() && is_ident(S_decltype) && peek(1).kind == Tok::LParen) {
+    if (spec && cxx() && peek(1).kind == Tok::LParen
+        && (is_ident(S_decltype) || is_ident(S___remove_cv) || is_ident(S___remove_reference) || is_ident(S___remove_cvref)
+            || is_ident(S___remove_pointer) || is_ident(S___underlying_type))) {
         usize k = paren_close(1) + 1;
         for (bool named = false;;) {
             if (peek(k).kind == Tok::ColonColon && peek(k + 1).kind == Tok::Ident) {
@@ -3247,7 +3339,7 @@ Stmt* Parser::statement_scoped() {
 Stmt* Parser::stmt_expr_tail(Stmt* s, usize mark, Var** keep) {
     Expr* e = s->expr;
     SrcLoc loc = s->loc;
-    if (cxx() && (e->ty->is_class() || e->ty->is_owning())) {
+    if (cxx() && e->ty->is_struct()) {
         Expr* last = comma_last(e);
         Var* t = nullptr;
         Expr* init = e;
@@ -3499,8 +3591,8 @@ Stmt* Parser::finish_return(Expr* e, const ReturnSyntax& syntax) {
                     e = check_init(string_type, e);
                 Expr* val;
                 MoveSource::Kind mk = move_source(e).kind;
-                if (cxx() && e->ty->is_struct() && !e->ty->is_owning() && mk != MoveSource::None) e->xvalue = true;
-                if (cxx() && vec_needs_dtor(e->ty) && same_type(e->ty, rt)
+                if (cxx() && e->ty->is_class() && mk != MoveSource::None) e->xvalue = true;
+                if (cxx() && e->ty->is_owning() && same_type(e->ty, rt)
                     && mk != MoveSource::None && (mk != MoveSource::RRef || !obj_const(e))
                     && !(post_exit_ && post_exit_->fn == fn_ && obj_const(e))) {
                     val = bin(ExprKind::Assign, rt, slot, e);
@@ -3620,10 +3712,63 @@ Stmt* Parser::cond_decl_loop(Stmt* s, Stmt* init, Expr* c, u32 d0, SrcLoc loc) {
     return b;
 }
 
+Stmt* Parser::list_expansion() {
+    SrcLoc loc = next().loc();
+    expect(Tok::KwFor);
+    expect(Tok::LParen);
+    DeclSpec ds = decl_spec();
+    u32 name = 0;
+    Type* declared = declarator(ds, &name, nullptr);
+    if (!name || !ds.is_constexpr || ds.is_static || ds.is_extern || ds.is_typedef || ds.decltype_auto
+        || (!ds.is_auto && !declared->is_integer()) || (ds.is_auto && declared != ds.ty))
+        fatal(loc, "template for requires a constexpr integral variable here");
+    expect(Tok::Colon);
+    if (!is(Tok::LBrace)) fatal(peek().loc(), "only braced lists are supported in template for");
+    Expr* list = initializer();
+    expect(Tok::RParen);
+    usize body = pos_;
+    Stmt* result = mk_stmt(StmtKind::Block, loc);
+    if (list->args().empty()) {
+        skip_statement();
+        return result;
+    }
+    break_depth_.push_back(depth());
+    cont_depth_.push_back(depth());
+    for (Expr* el : list->args()) {
+        if (!el->ty->is_integer()) fatal(el->loc, "expected an integral constant in template for");
+        Type* ty = ds.is_auto ? Types::unqual(el->ty) : declared;
+        i64 value = const_int(cast(el, ty));
+        pos_ = body;
+        push_scope();
+        Var* v = add_local(name, ty, loc);
+        v->cv = Var::obj_const;
+        v->is_const = v->const_init = true;
+        v->const_value = value;
+        Stmt* init = decl_stmt(v, loc);
+        init->expr = assign(var_ref(v, loc), int_lit(value, ty, loc));
+        Stmt* part = close_scope_after(block_of({init, cond_body()}, loc), loc);
+        result->list().push_back(part);
+        u32 l = interner().intern("__ftl_expand_cont." + std::to_string(for_cont_labels_++));
+        if (continues_to(part, l)) {
+            Stmt* lab = mk_stmt(StmtKind::Label, loc);
+            lab->label = l;
+            result->list().push_back(lab);
+        }
+    }
+    break_depth_.pop_back();
+    cont_depth_.pop_back();
+    Stmt* loop = mk_stmt(StmtKind::DoWhile, loc);
+    loop->body = result;
+    loop->expr = int_lit(0, cmp_type(), loc);
+    return loop;
+}
+
 Stmt* Parser::statement_inner() {
     const Token& t = peek();
     SrcLoc loc = t.loc();
     u8 unroll = t.suffix;
+    if (lex_options.cxx26 && t.kind == Tok::KwTemplate && peek(1).kind == Tok::KwFor)
+        return list_expansion();
     if (t.kind == Tok::Ident && t.sym == sym_local_label_ && peek(1).kind == Tok::Ident) [[unlikely]] {
         next();
         do {
@@ -3913,18 +4058,26 @@ Stmt* Parser::statement_inner() {
             Expr* c = rvalue(condition_or_decl(holder));
             Vec<Func*> convs, hiders;
             if (cxx() && c->ty->is_struct()) conversion_functions(c->ty, convs, hiders);
+            Type* to = nullptr;
+            Func* first = nullptr;
             for (Func* m : convs) {
                 Type* r = !m->ty ? nullptr : m->ty->base;
                 if (r && r->kind == TypeKind::Ref) r = r->base;
                 if (m->is_explicit || !r || !(r->is_integer() || r->is_enum)) continue;
-                Func* best = unambiguous_conversion(c, Types::unqual(r), false);
-                c = rvalue(call_func(best ? best : m, {c}, loc));
-                break;
+                if (!to) to = Types::unqual(r), first = m;
+                else if (Types::unqual(r) != to)
+                    fatal(c->loc, "switch condition of type '{}' converts to both '{}' and '{}': ambiguous",
+                          shown_type(c->ty), shown_type(to), shown_type(Types::unqual(r)));
+            }
+            if (to) {
+                Func* best = unambiguous_conversion(c, to, false);
+                c = rvalue(call_func(best ? best : first, {c}, loc));
             }
             Type* cty = Types::unqual(c->ty);
-            if (!cty->is_integer() && !cty->is_enum && !is_i128(cty) && !in_template_code() && !in_runtime())
-                warning(Warn::SwitchNonInteger, c->loc, "switch condition has type '{}', not an integer or enumeration type",
-                        shown_type(cty));
+            if (!cty->is_integer() && !cty->is_enum && !is_i128(cty) && !in_pattern_ && !is_dependent(cty)
+                && !in_runtime())
+                fatal(c->loc, "switch condition has type '{}', not an integer or enumeration type",
+                      shown_type(cty));
             Var* big_cond = is_i128(cty) ? new_temp(cty, loc) : nullptr;
             if (big_cond) bigint_switch_ty_[s] = cty;
             Expr* big_cond_init = big_cond ? cond_temps(cm, assign(var_ref(big_cond, loc), c)) : nullptr;
@@ -4041,6 +4194,7 @@ Stmt* Parser::statement_inner() {
                 Stmt* s = mk_stmt(StmtKind::Case, lloc);
                 usize label_at = pos_;
                 auto label = [&] {
+                    Override constant(static_init_, true);
                     Expr* e = conditional();
                     if (cxx() && e->ty->is_class())
                         if (Expr* c = user_conversion(e, switch_types_.back())) e = c;
@@ -4563,6 +4717,7 @@ Stmt* Parser::range_for(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc l
     }
     Stmt* prefix = nullptr;
     Expr* range;
+    usize tmark = temps_.size();
     if (is(Tok::LBrace)) {
         Expr* list = initializer();
         if (list->args().empty()) fatal(loc, "empty initializer list in range-for");
@@ -4583,16 +4738,20 @@ Stmt* Parser::range_for(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc l
                             Types::display(decayed_type(a)), Types::display(et));
                     break;
                 }
-        if (ds.is_auto && !in_runtime())
+        if ((cxx() || ds.is_auto) && !in_runtime()) {
+            Type* first = nullptr;
             for (Expr* a : list->args()) {
+                if (a->kind == ExprKind::InitList || is_dependent(a->ty)) continue;
                 Type* at = decayed_type(a);
-                if (a->kind != ExprKind::InitList && !same_type(Types::unqual(at), Types::unqual(et)))
+                if (!first) first = at;
+                if (!same_type(Types::unqual(at), Types::unqual(first)))
                     fatal(a->loc, "unable to deduce 'std::initializer_list<auto>' from '{{...}}': '{}' and '{}'",
-                          Types::display(et), Types::display(at));
+                          Types::display(first), Types::display(at));
             }
+        }
         Var* arr = new_temp(array(et, i64(list->args().size())), loc);
         prefix = mk_stmt(StmtKind::Block, loc);
-        if (et->is_struct() && needs_construction(et)) {
+        if (et->is_class() && (needs_construction(et) || elem_needs_dtor(et))) {
             prefix->list().push_back(expr_stmt(class_array_init(var_ref(arr, loc), list, loc), loc));
         } else {
             for (usize i = 0; i < list->args().size(); ++i) {
@@ -4608,10 +4767,11 @@ Stmt* Parser::range_for(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc l
                 ));
             }
         }
+        extend_range_temps(tmark);
         register_live(arr);
         range = var_ref(arr, loc);
     } else {
-        range_tmark_ = temps_.size();
+        range_tmark_ = tmark;
         range = expression();
     }
     if (wall_ && warn_on(Warn::IteratorInvalidation) && toks_[pos_ - 1].kind == Tok::Ident && toks_[pos_ - 2].kind == Tok::Colon)
@@ -4624,24 +4784,24 @@ Stmt* Parser::range_for(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc l
     return prefix;
 }
 
+void Parser::extend_range_temps(usize tmark) {
+    Vec<usize> ext;
+    for (usize i = tmark; i < temps_.size(); ++i)
+        if (Var* t = temps_[i]; !t->no_dtor && !t->alias && !t->in_return_slot) register_live(t), ext.push_back(i);
+    for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k)
+        if (ExcCall& r = exc_calls_[k]; r.fn == fn_ && r.temps > tmark) {
+            Override no_check(no_exc_check_, true);
+            for (usize i : ext)
+                if (r.temps > i)
+                    if (Expr* d = temp_destroy(temps_[i])) r.call->b = comma(d, r.call->b);
+            r.temps = tmark;
+        }
+    if (tmark < temps_.size()) temps_.resize(tmark);
+}
+
 Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, SrcLoc loc, Expr* range) {
     bool init_list = exchange(range_init_list_, false);
     usize tmark = exchange(range_tmark_, ~usize(0));
-    auto extend_temps = [&] {
-        Vec<usize> ext;
-        for (usize i = tmark; i < temps_.size(); ++i)
-            if (Var* t = temps_[i]; !t->no_dtor && !t->alias && !t->in_return_slot) register_live(t), ext.push_back(i);
-        for (usize k = fn_exc_from(exc_calls_.size()); k < exc_calls_.size(); ++k)
-            if (ExcCall& r = exc_calls_[k]; r.fn == fn_) {
-                usize below = 0;
-                Override no_check(no_exc_check_, true);
-                for (usize i : ext)
-                    if (r.temps > i)
-                        if (++below; Expr* d = temp_destroy(temps_[i])) r.call->b = comma(d, r.call->b);
-                r.temps -= below;
-            }
-        if (tmark < temps_.size()) temps_.resize(tmark);
-    };
     Type* rt = range->ty;
     if (rt->is_struct() && lib_base_type(rt) && !class_declares(rt, interner().intern("begin"))) {
         range = lib_subobject(range);
@@ -4675,10 +4835,10 @@ Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Src
             Var* holder = new_temp(rt, loc);
             rv = new_temp(ptr(rt), loc);
             init = comma(init_object(holder, range, loc), assign(var_ref(rv, loc), addr_of(var_ref(holder, loc))));
-            extend_temps();
+            extend_range_temps(tmark);
             register_live(holder);
         }
-        extend_temps();
+        extend_range_temps(tmark);
         Vec<Expr*> none;
         auto obj = [&] { return by_ptr ? var_ref(rv, loc) : deref(var_ref(rv, loc), loc); };
         auto has_member = [&](u32 sym) {
@@ -4709,7 +4869,7 @@ Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Src
         bool elem_const = obj_const(el) || (el->kind == ExprKind::Call && el->fn && (el->fn->ret_cv & ~Var::obj_vol));
         return range_for_body(s, ds, decl_ty, name, el, elem_const, loc);
     }
-    extend_temps();
+    extend_range_temps(tmark);
     Type* elem;
     Expr* data;
     Expr* count;
@@ -4721,18 +4881,13 @@ Stmt* Parser::range_for_over(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Src
         elem = vt->base;
         data = rvalue(range);
         count = vt->vla() ? cast(vt->vla(), long_type) : int_lit(vt->count, long_type);
-    } else if (rt->is_vector() || rt->is_string()) {
+    } else if (rt->is_owning()) {
         Expr* pre;
         if (!range->is_lvalue()) extend_temp(range = materialize(range), 0);
-        Expr* r = str_bind(range, &pre);
-        elem = rt->is_string() ? char_type : rt->base;
-        if (rt->is_string()) {
-            data = str_data(r);
-            count = str_size(r);
-        } else {
-            data = vec_data(r);
-            count = vec_size(r);
-        }
+        Expr* r = bind_owning(range, &pre);
+        elem = owning_element(rt);
+        data = owning_data(r);
+        count = owning_size(r);
         if (pre) data = comma(pre, data);
     } else {
         fatal_printf(loc, rt->is_class() ? "range-for over '%s' is not supported by FTLC yet"
@@ -4782,7 +4937,8 @@ Stmt* Parser::range_for_body(Stmt* s, DeclSpec& ds, Type* decl_ty, u32 name, Exp
     Stmt* d = mk_stmt(StmtKind::Decl, loc);
     if (is_ref) {
         Type* rty = Types::ref(vt);
-        bool to_const = ds.is_auto && !decl_ty->is_ptr() && (elem_const || ds.const_kw) && cxx();
+        bool ref_to_ptr = decl_ty->base && decl_ty->base->is_ptr() && !((decl_ty->base->cv | decl_ty->pcv) & Type::cv_const);
+        bool to_const = ds.is_auto && !decl_ty->is_ptr() && (elem_const || (ds.const_kw && !ref_to_ptr)) && cxx();
         if (to_const) rty->pcv |= Type::cv_const;
         if (!ds.is_auto) rty->pcv |= decl_ty->pcv;
         if (ds.is_auto && decl_ty->rref && cxx() && !(el->is_lvalue() && !el->xvalue)) rty->rref = true;
@@ -4951,6 +5107,7 @@ void Parser::skip_statement() {
         }
         return;
     }
+    if (lex_options.cxx26 && is(Tok::KwTemplate) && peek(1).kind == Tok::KwFor) next();
     if (is(Tok::KwFor) || is(Tok::KwWhile) || is(Tok::KwSwitch)) {
         next();
         skip_parens();

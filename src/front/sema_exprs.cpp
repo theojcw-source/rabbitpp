@@ -306,6 +306,14 @@ Expr* Parser::call(Func* f, Vec<Expr*> args, SrcLoc loc) {
     return e;
 }
 
+static bool never_escalates(const Func* f) {
+    if (!f || f->constexpr_kind == 1) return true;
+    if (f->tmpl_inst || f->runtime) return false;
+    if (f->constexpr_kind == 0) return !f->cls;
+    return f->constexpr_kind == 2 && f->def_loc.line && !f->implicit
+        && (!f->cls || (f->cls->sd && !f->cls->sd->tmpl && !f->cls->sd->outer && !f->cls->sd->is_closure));
+}
+
 Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*>& args, SrcLoc loc) {
     if (in_pattern_ || soft_depth > 0 || consteval_depth_ || (fn_ && fn_->constexpr_kind == 3) || unevaluated()) return c;
     if (cls->sd->polymorphic || !cls->sd->vbases.empty()) return c;
@@ -321,7 +329,7 @@ Expr* Parser::immediate_construct(Type* cls, Expr* obj, Expr* c, const Vec<Expr*
     Vec<Var::Reloc> relocs;
     if (!const_eval_into(v, init, img, &relocs)) {
         escalate();
-        if (ce_hard_ && (!fn_ || fn_->constexpr_kind == 1 || (fn_->constexpr_kind == 0 && !fn_->cls && !fn_->tmpl_inst))) {
+        if (ce_hard_ && never_escalates(fn_)) {
             explain_const_failure();
             fatal(
                 loc, "call to consteval constructor '{}' is not a constant expression", Types::display(cls));
@@ -352,7 +360,7 @@ void Parser::escalate() {
 Expr* Parser::immediate_call(Expr* e) {
     if (in_pattern_ || soft_depth > 0 || consteval_depth_ || unevaluated() || (fn_ && fn_->constexpr_kind == 3)) return e;
     Type* t = e->ty;
-    bool strict = !fn_ || fn_->constexpr_kind == 1 || (fn_->constexpr_kind == 0 && !fn_->cls && !fn_->tmpl_inst);
+    bool strict = never_escalates(fn_);
     if (!escalated_.empty() && escalated_.contains(e->fn)) {
         if (i64 v; (t->is_integer() || t->kind == TypeKind::Bool) && const_eval(e, &v))
             return int_lit(v, t, e->loc);
@@ -1018,7 +1026,9 @@ bool Parser::is_cxx_gvec(Type* t) const {
 }
 
 static void check_vector_shape(const Type* elem, i64 bytes, SrcLoc loc) {
-    if (!elem->is_arith() || elem->size == 0) fatal(loc, "invalid vector type: the element is not arithmetic");
+    bool wide = elem->is_struct() && elem->sd && (elem->sd->name == S___ftl_i128 || elem->sd->name == S___ftl_u128);
+    if ((!elem->is_arith() && !wide) || elem->size == 0)
+        fatal(loc, "invalid vector type: the element is not arithmetic");
     if (bytes <= 0 || bytes > UINT32_MAX) fatal(loc, "invalid vector size %lld", static_cast<long long>(bytes));
     if (bytes % elem->size) fatal(loc, "vector size %lld is not a multiple of the element size %lld",
                                   static_cast<long long>(bytes), static_cast<long long>(elem->size));
@@ -1512,12 +1522,13 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     bool checked = (sanitize.checks & SanSignedOverflow) && !in_runtime() && et->is_integer()
         && !et->is_unsigned() && (op == ExprKind::Add || op == ExprKind::Sub || op == ExprKind::Mul);
     bool cmp = op >= ExprKind::Eq && op <= ExprKind::Ge;
-    Type* mask = et->size == 1 ? schar_type
+    Type* mask = is_i128(et)   ? int128_type(false)
+        : et->size == 1        ? schar_type
         : et->size == 2        ? short_type
         : et->size == 4        ? int_type
                                      : long_type;
     Type* rt = cmp ? (is_cxx_gvec(vt) ? cxx_gvec(mask, vt->size, loc) : gnu_vector(mask, vt->size, loc)) : vt;
-    if (!checked)
+    if (!checked && !is_i128(et))
         if (Expr* v = vec_sse(op, vt, rt, a, b, seq, loc)) {
             if (cmp) vec_masks_.insert(v);
             return product(v);
@@ -1578,7 +1589,7 @@ Expr* Parser::vec_sse(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& se
     vec_shape(vt, e, vn);
     bool fp = e->is_float(), va = is_vec(a->ty), vb = is_vec(b->ty);
     int li = e->size == 1 ? 0 : e->size == 2 ? 1 : e->size == 4 ? 2 : 3;
-    if (!target_has_x86_vector_ops || vt->size % 16 || vt->size > 64
+    if (!target_has_x86_vector_ops || vt->size % 16 || vt->size > 256
         || !runtime_func("__builtin_ftl_vop"))
         return nullptr;
     bool cmp = op >= ExprKind::Eq && op <= ExprKind::Ge, shift = op == ExprKind::Shl || op == ExprKind::Shr;
@@ -1993,7 +2004,7 @@ Expr* Parser::binary_class_operands(ExprKind op, Expr*& l, Expr*& r, SrcLoc loc)
             fatal(loc, "no match for '{}' (operand types are '{}' and '{}')", op_name(op),
                   shown_type(Types::unqual(l->ty)), shown_type(Types::unqual(r->ty)));
     }
-    if (cxx() && (l->ty->is_struct() || r->ty->is_struct())) {
+    if (cxx() && op != ExprKind::LogAnd && op != ExprKind::LogOr && (l->ty->is_struct() || r->ty->is_struct())) {
         if (Expr* lb = lib_subobject(l)) return binary(op, lb, r, loc);
         if (Expr* rb = lib_subobject(r)) return binary(op, l, rb, loc);
     }
@@ -2045,6 +2056,8 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
             Func* m = other->ty->is_ptr() ? operand_conversion(x, to_other) : nullptr;
             if (!m) m = arith_conversion(x, op >= ExprKind::Rem && op <= ExprKind::BitXor);
             if (!m) m = operand_conversion(x, scalar);
+            if (!m && obj_ptr)
+                m = operand_conversion(x, [](Type* r) { return r->kind == TypeKind::Ref && r->base->kind == TypeKind::Array; });
             return m ? conversion_call(m, x, loc) : x;
         };
         auto both = [&](Expr* x) {
@@ -2222,6 +2235,7 @@ Expr* Parser::call_member_template(const Vec<TemplateDef*>& tds, const Vec<TArg>
 }
 
 Expr* Parser::static_member_template_ref(const Vec<TemplateDef*>& tds, const Vec<TArg>& bound, SrcLoc loc) {
+    Vec<Func*> alts;
     for (TemplateDef* td : tds) {
         bool pack = !td->params.empty() && td->params.back().is_pack;
         if (!td->is_static || (bound.size() > td->params.size() && !pack)) continue;
@@ -2229,12 +2243,16 @@ Expr* Parser::static_member_template_ref(const Vec<TemplateDef*>& tds, const Vec
         Func* fi = nullptr;
         auto inst = [&] {
             if (targs.size() < td->params.size() || pack) targs = template_args(td, targs);
-            return (fi = instantiate_func(td, targs)) != nullptr;
+            return pointer_args_fit(td, targs) && (!td->constraints() || check_constraints(td, targs))
+                && (fi = instantiate_func(td, targs)) != nullptr;
         };
-        if (tds.size() > 1 ? !softly(inst) : !inst()) continue;
-        return fn_ref(fi, loc);
+        if (tds.size() > 1 ? softly(inst) : inst()) alts.push_back(fi);
     }
-    return nullptr;
+    if (alts.empty()) return nullptr;
+    if (alts.size() == 1 && !is(Tok::LParen)) deduce_ret_now(alts[0]);
+    Expr* r = fn_ref(alts[0], loc);
+    if (alts.size() > 1) overload_refs_[r] = std::move(alts);
+    return r;
 }
 
 bool Parser::restrict_param(const Type* pt, u32 name, u32 dflt) const {
@@ -2287,7 +2305,7 @@ Type* Parser::const_ptr_of(Type* base, bool pointee) {
     if (!t) {
         t = arena().make<Type>();
         *t = *ptr(base);
-        t->ptr_cache = nullptr;
+        t->ptr_cache = t->unq = t->quals = nullptr;
         if (pointee) t->pcv |= Type::cv_const;
         else t->const_pointee = true;
     }
@@ -2572,7 +2590,7 @@ Expr* Parser::fold(Expr* e) {
 [[gnu::noinline]] Expr* Parser::assign_value_first(Expr* l, Expr* r) {
     if (l->ty->is_string() || (l->ty->is_vector() && (r->ty->is_vector() || r->kind == ExprKind::InitList))
         || (l->kind == ExprKind::Comma && l->ty->is_class()))
-        if (Expr* first = string_rhs_first(l, r)) return comma(first, assign(l, r));
+        if (Expr* first = object_rhs_first(l, r)) return comma(first, assign(l, r));
     if (l->kind == ExprKind::Comma && l->ty->is_scalar() && has_effects(l->a) && r->kind != ExprKind::Int
         && r->kind != ExprKind::Float && !(r->kind == ExprKind::Var && r->var->is_temp)) {
         Var* t = new_temp(l->ty, l->loc);
@@ -2610,8 +2628,6 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
         Var* t = new_temp(r->ty, r->loc);
         return comma(assign(var_ref(t, r->loc), r), comma(l, assign(l->a, var_ref(t, r->loc))));
     }
-    if (cxx() && l->ty->is_string() && r->kind == ExprKind::InitList && r->args().size() != 1)
-        r = r->args().empty() ? str_literal("", r->loc) : check_init(string_type, r);
     if (cxx() && l->kind == ExprKind::Cond && lvalue_like(l->b) && lvalue_like(l->c) && l->ty->is_scalar()) {
         Var* t = new_temp(l->ty, l->loc);
         Expr* set = assign(var_ref(t, l->loc), r);
@@ -2621,133 +2637,7 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
     }
     if (cxx() && l->ty->is_scalar()) l = lvalue_node(l);
     if (!l->is_lvalue() || (cxx() && l->xvalue && l->ty->is_scalar())) fatal(l->loc, "expression is not assignable");
-    if (l->ty->is_string() && r->ty->nullp)
-        return soft_error(r->loc, "call to deleted function: std::string from std::nullptr_t");
-    if (l->ty->is_string()) return string_assign(l, r, user);
-    if (l->ty->is_vector()) {
-        Expr* pre;
-        l = once_lvalue(l, &pre);
-        if (pre) return comma(pre, assign(l, r));
-        if (fn_ && cxx() && r->xvalue && r->moved) {
-            const Expr* base = l;
-            while (base->kind == ExprKind::Member) base = base->a;
-            if (base->kind == ExprKind::Deref) base = base->a;
-            if (base->kind != ExprKind::Var) {
-                Expr* set = pin_address(l, l->loc);
-                return comma(set, assign(l, r));
-            }
-        }
-        if (r->kind == ExprKind::InitList) return comma(vector_from_list(l, r), l);
-        if (r->ty->is_struct() && lib_base_type(r->ty)) r = lib_subobject(r);
-        if (r->ty->is_struct() && is_init_list(r->ty)) {
-            Var* il = new_temp(r->ty, r->loc);
-            Type* et = l->ty->base;
-            Expr* set = bin(ExprKind::Assign, il->ty, var_ref(il, r->loc), r);
-            Type* pt = ptr(Types::qual(et, Type::cv_const));
-            Expr* b = member(var_ref(il, r->loc), 0, pt);
-            Expr* e = binary(ExprKind::Add, member(var_ref(il, r->loc), 0, pt), member(var_ref(il, r->loc), 8, long_type), r->loc);
-            return comma(comma(set, lib_call(HookId::lib_range_assign, {l, b, e}, r->loc)), l);
-        }
-        if (r->ty->is_class())
-            if (Expr* c = vector_conversion(r, l->ty)) r = c;
-        if (!r->ty->is_vector()) fatal(r->loc, "cannot assign '{}' to a vector", Types::display(r->ty));
-        if (!in_runtime() && !same_type(Types::unqual(l->ty->base), Types::unqual(r->ty->base)))
-            fatal(r->loc, "cannot assign '{}' to '{}'", Types::display(r->ty), Types::display(l->ty));
-        r = moved_owning(r);
-        if (Expr* m = steal_temp(l, r)) return m;
-        if (needs_elem_helper(l->ty->base) && cxx() && !in_runtime())
-            return comma(lib_call(HookId::lib_vec_copy_assign, {l, materialize(r)}, l->loc), l);
-        if (needs_elem_helper(l->ty->base)) {
-            Type* vt = l->ty;
-            Var* pd = new_temp(ptr(vt), l->loc);
-            Var* ps = new_temp(ptr(vt), l->loc);
-            Expr* seq = comma(
-                assign(var_ref(pd, l->loc), addr_of(l)), assign(var_ref(ps, l->loc), addr_of(materialize(r)))
-            );
-            Expr* d = un(ExprKind::Deref, vt, var_ref(pd, l->loc));
-            Expr* src = un(ExprKind::Deref, vt, var_ref(ps, l->loc));
-            Var* kept = new_temp(long_type, l->loc);
-            Expr* old_n = cast(vec_size(d), long_type);
-            Expr* new_n = cast(vec_size(src), long_type);
-            Expr* mn = cond_of({long_type, bin(ExprKind::Lt, cmp_type(), old_n, new_n),
-                cast(vec_size(un(ExprKind::Deref, vt, var_ref(pd, l->loc))), long_type),
-                cast(vec_size(un(ExprKind::Deref, vt, var_ref(ps, l->loc))), long_type)}, l->loc);
-            seq = comma(seq, assign(var_ref(kept, l->loc), mn));
-            if (cxx() && vt->base->is_class() && full_dtor(vt->base))
-                seq = comma(
-                    seq,
-                    cast(
-                        lib_call(
-                            "__ftl_destroy_fwd",
-                            {binary(ExprKind::Add, vec_data(d), var_ref(kept, l->loc), l->loc),
-                             binary(
-                                 ExprKind::Sub, cast(vec_size(un(ExprKind::Deref, vt, var_ref(pd, l->loc))), long_type),
-                                 var_ref(kept, l->loc), l->loc
-                             )},
-                            l->loc
-                        ),
-                        void_type
-                    )
-                );
-            seq = comma(
-                seq,
-                rt_call(
-                    HookId::rt_vec_resize,
-                    {var_ref(pd, l->loc), cast(vec_size(src), long_type), int_lit(vt->base->size, long_type)},
-                    l->loc
-                )
-            );
-            Expr* d2 = un(ExprKind::Deref, vt, var_ref(pd, l->loc));
-            Expr* s2 = un(ExprKind::Deref, vt, var_ref(ps, l->loc));
-            seq = comma(
-                seq,
-                call(
-                    elem_copy_helper(vt->base),
-                    {vec_data(d), vec_data(src), var_ref(kept, l->loc), int_lit(1, long_type)}, l->loc
-                )
-            );
-            if (vt->base->is_class() && cxx()) {
-                Type* ep = ptr(vt->base);
-                Expr* off =
-                    bin(ExprKind::Mul, long_type, var_ref(kept, l->loc), int_lit(vt->base->size, long_type));
-                Expr* dst_rest =
-                    cast(bin(ExprKind::Add, ptr(char_type), cast(vec_data(d2), ptr(char_type)), off), ep);
-                Expr* src_rest = cast(
-                    bin(ExprKind::Add, ptr(char_type), cast(vec_data(s2), ptr(char_type)),
-                        bin(ExprKind::Mul, long_type, var_ref(kept, l->loc), int_lit(vt->base->size, long_type))),
-                    ep
-                );
-                Expr* rest = bin(
-                    ExprKind::Sub, long_type,
-                    cast(vec_size(un(ExprKind::Deref, vt, var_ref(ps, l->loc))), long_type), var_ref(kept, l->loc)
-                );
-                seq = comma(
-                    seq,
-                    call(
-                        elem_copy_helper(vt->base, true), {dst_rest, src_rest, rest, int_lit(1, long_type)}, l->loc
-                    )
-                );
-            } else {
-                seq = comma(
-                    seq,
-                    call(
-                        elem_copy_helper(vt->base),
-                        {vec_data(d2), vec_data(s2), cast(vec_size(s2), long_type), int_lit(1, long_type)}, l->loc
-                    )
-                );
-            }
-            return comma(seq, un(ExprKind::Deref, vt, var_ref(pd, l->loc)));
-        }
-        return comma(
-            rt_call(
-                HookId::rt_vec_copy,
-                {addr_of(l), addr_of(materialize(r)), int_lit(l->ty->base->size, long_type),
-                 int_lit(copy_kind(l->ty->base), int_type)},
-                l->loc
-            ),
-            l
-        );
-    }
+    if (l->ty->is_owning()) return assign_owning(l, r, user);
     if (l->ty->is_struct()) {
         if (is_function_wrapper(l->ty)) {
             check_wrapper_target(l->ty, r, l->loc);
@@ -2866,6 +2756,11 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
         }
         if (vec_differs_in_sign(l->ty, r->ty) || vec_mask_to(l->ty, r))
             return copy_into(l, reinterpret128(r, unqual(l->ty)), l->loc);
+        if (cxx() && r->ty->is_struct() && r->ty->sd != l->ty->sd && !is_base_of(l->ty, r->ty, nullptr))
+            for (const auto& u : l->ty->sd->using_from)
+                if (u.first == S_assign && u.second->is_struct()
+                    && (u.second->sd == r->ty->sd || is_base_of(u.second, r->ty, nullptr)))
+                    return assign(deref(cast(addr_of(l), ptr(u.second)), l->loc), r);
         if (!r->ty->is_struct() || (r->ty->sd != l->ty->sd && !is_base_of(l->ty, r->ty, nullptr))) {
             Vec<Expr*> a{r};
             Var* t = new_temp(l->ty, r->loc);
@@ -2913,11 +2808,36 @@ Expr* Parser::assign(Expr* l, Expr* r, bool user) {
 }
 
 Expr* Parser::compound_rhs_first(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
-    if (!fn_ || !has_effects(r)) return nullptr;
+    auto temp = [](const Expr* e) { return e->kind == ExprKind::Var && e->var->is_temp; };
+    const Expr* m = r->kind == ExprKind::Neg ? r->a : r;
+    bool fixed = r->kind == ExprKind::Int || r->kind == ExprKind::Float || temp(r) || (m->kind == ExprKind::Mul && temp(m->a) && temp(m->b));
+    if (!fn_ || !(has_effects(r) || (cxx() && !fixed && !in_runtime() && has_effects(l)))) return nullptr;
     Expr* v = rvalue(r);
+    if (cxx() && v->ty->is_class() && l->ty->is_scalar())
+        if (Func* f = arith_conversion(v, op >= ExprKind::Rem && op <= ExprKind::BitXor)) v = conversion_call(f, v, loc);
+    if (Type* t = operand_type(v); t != Types::unqual(v->ty)) v = cast(v, t);
     if (!value_temp(v->ty) && !v->ty->is_vector()) return nullptr;
+    if (fuse_ && (op == ExprKind::Add || op == ExprKind::Sub)) {  // a product goes unrounded into the sum: keep its factors
+        const bool minus = v->kind == ExprKind::Neg && v->a->kind == ExprKind::Mul;
+        Expr* mul = minus ? v->a : v;
+        if (mul->kind == ExprKind::Mul && (v->ty->kind == TypeKind::Float || v->ty->kind == TypeKind::Double)) {
+            Var* x = new_temp(v->ty, loc);
+            Var* y = new_temp(v->ty, loc);
+            Expr* seq = comma(assign(var_ref(x, loc), mul->a), assign(var_ref(y, loc), mul->b));
+            Expr* again = bin(ExprKind::Mul, mul->ty, var_ref(x, loc), var_ref(y, loc));
+            return comma(seq, compound_assign(op, l, minus ? un(ExprKind::Neg, v->ty, again) : again, loc));
+        }
+    }
     Var* t = new_temp(v->ty, loc);
-    return comma(assign(var_ref(t, loc), v), compound_assign(op, l, var_ref(t, loc), loc));
+    Expr* kept = var_ref(t, loc);
+    if (fuse_ && v->ty->is_vector())
+        for (const Expr* e : {v, r})
+            if (auto p = vec_products_.find(e); p != vec_products_.end()) {
+                const VecProduct product = p->second;
+                vec_products_[kept] = product;
+                break;
+            }
+    return comma(assign(var_ref(t, loc), v), compound_assign(op, l, kept, loc));
 }
 
 Expr* Parser::compound_assign(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
@@ -2930,8 +2850,11 @@ Expr* Parser::compound_assign(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     if (cxx() && is_class_like(l->ty)) {
         if (Expr* lb = lib_subobject(l)) return comma(compound_assign(op, lb, r, loc), l);
         if (Func* one = lvalue_scalar_conversion(l->ty, true)) return compound_assign(op, conversion_call(one, l, loc), r, loc);
-        if (sfinae_ && l->ty->is_class() && !l->ty->is_owning() && !is_rt_scalar(l->ty)) sfinae_fail_ = true;
-        else if (!in_runtime() && l->ty->is_class() && l->ty->sd->user_class)
+        if (sfinae_ && l->ty->is_class() && !is_rt_scalar(l->ty)) return sfinae_fails(), l;
+        if (!in_runtime() && l->ty->is_class() && (unref(l->ty)->cv & Type::cv_const))
+            fatal(loc, "no viable overloaded '{}=': the object of type '{}' is const", op_name(op),
+                  Types::display(Types::unqual(unref(l->ty))));
+        if (!in_runtime() && l->ty->is_class() && l->ty->sd->user_class)
             fatal(loc, "no match for '{}=' (operand types are '{}' and '{}')", op_name(op), shown_type(l->ty),
                   shown_type(r->ty));
         if (Expr* s = compound_rhs_first(op, l, r, loc)) return s;
@@ -2943,7 +2866,7 @@ Expr* Parser::compound_assign(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     if (Expr* s = compound_rhs_first(op, l, r, loc)) return s;
     if (cxx() && l->kind == ExprKind::Assign && l->ty->is_scalar() && is_simple_lvalue(l->a))
         return comma(l, compound_assign(op, l->a, r, loc));
-    if (cxx() && l->kind == ExprKind::Comma && !l->lv_comma && l->b->kind == ExprKind::Assign && l->ty->is_scalar())
+    if (cxx() && l->kind == ExprKind::Comma && !l->lv_comma && comma_last(l)->kind == ExprKind::Assign && l->ty->is_scalar())
         return comma(l->a, compound_assign(op, l->b, r, loc));
     if (cxx() && l->kind == ExprKind::Assign && l->ty->is_scalar() && l->a->kind == ExprKind::Member
         && l->a->bit_width) {
@@ -2996,7 +2919,10 @@ Expr* Parser::bind_once(Expr* e, Expr*& pre, SrcLoc loc) {
     if (e->is_lvalue()) {
         if (is_simple_lvalue(e)) return e;
         if (e->kind == ExprKind::Member && e->bit_width) {
-            Expr* m = member(bind_once(e->a, pre, loc), u32(e->ival), e->ty);
+            Expr* obj = e->a;
+            if (!obj->is_lvalue() && (obj->kind == ExprKind::Comma || designates_lvalue(obj))) then(pin_address(obj, loc));
+            else obj = bind_once(obj, pre, loc);
+            Expr* m = member(obj, u32(e->ival), e->ty);
             m->in_union = e->in_union;
             m->bit_width = e->bit_width;
             m->bit_offset = e->bit_offset;
@@ -3196,6 +3122,34 @@ bool Parser::iter_member(const Func* f) {
     return n == "begin" || n == "end" || n == "cbegin" || n == "cend" || n == "rbegin" || n == "rend";
 }
 
+static bool names_without(const Expr* e, const Var* n) {
+    switch (e->kind) {
+        case ExprKind::Int: return true;
+        case ExprKind::Var: return e->var != n;
+        case ExprKind::Add:
+        case ExprKind::Sub:
+        case ExprKind::Mul: return names_without(e->a, n) && names_without(e->b, n);
+        case ExprKind::Deref:
+            if (e->ty->is_scalar() && !e->ty->is_ptr()) return false;
+            [[fallthrough]];
+        case ExprKind::Member:
+        case ExprKind::Cast:
+        case ExprKind::AddrOf: return names_without(e->a, n);
+        default: return false;
+    }
+}
+
+bool Parser::index_moves(const Expr* base, const Expr* idx) {
+    while (base->kind == ExprKind::Member) base = base->a;
+    if (base->kind == ExprKind::Var) return false;
+    if (const Var* p = base->kind == ExprKind::Deref && base->a->kind == ExprKind::Var ? base->a->var : nullptr;
+        p && (p->ty->kind == TypeKind::Ref || p->is_temp || p->name == S_this))
+        return false;
+    while (idx->kind == ExprKind::Cast) idx = idx->a;
+    bool step = idx->kind == ExprKind::PostInc || idx->kind == ExprKind::PreInc;
+    return !step || idx->a->kind != ExprKind::Var || !names_without(base, idx->a->var);
+}
+
 Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
     if (in_pattern_ && (reads_dependent(base) || unref(base->ty)->kind == TypeKind::Dep || unref(base->ty)->kind == TypeKind::TParam))
         return dependent_value_ref(loc);
@@ -3225,32 +3179,7 @@ Expr* Parser::index(Expr* base, Expr* idx, SrcLoc loc) {
         if (Func* m = operand_conversion(idx, [](Type* r) { return r->is_integer() || r->is_enum; }))
             idx = call_func(m, {idx}, loc);
     }
-    if (cxx() && (base->ty->is_vector() || base->ty->is_string()) && idx->ty->is_arith() && !idx->ty->is_integer())
-        idx = cast(rvalue(idx), Types::ulong_type);
-    auto at_check = [&](const Expr* x) {
-        return x->kind == ExprKind::Call && x->fn && interner().name(x->fn->name) == "__ftl_check_index";
-    };
-    if ((base->ty->is_vector() || base->ty->is_string()) && cxx() && has_effects(idx) && !at_check(idx)) {
-        Expr* pre = nullptr;
-        if (has_effects(base)) {
-            Var* p = new_temp(ptr(base->ty), loc);
-            pre = assign(var_ref(p, loc), addr_of(materialize(base)));
-            base = deref(var_ref(p, loc), loc);
-        }
-        Expr* iv = rvalue(idx);
-        Var* t = new_temp(Types::unqual(iv->ty), loc);
-        pre = comma(pre, assign(var_ref(t, loc), iv));
-        Expr* b = comma(pre, base);
-        b->lv_comma = true;
-        return index(b, var_ref(t, loc), loc);
-    }
-    if (base->ty->is_vector()) return deref(binary(ExprKind::Add, vec_data(base), idx, loc), loc);
-    if (base->ty->is_string()) {
-        Expr* pre;
-        Expr* b = str_bind(base, &pre);
-        Expr* r = deref(binary(ExprKind::Add, str_data(b), idx, loc), loc);
-        return comma(pre, r);
-    }
+    if (base->ty->is_owning()) return owning_index(base, idx, loc);
     if (idx->ty->is_ptr() || idx->ty->kind == TypeKind::Array) {
         if (cxx() && has_effects(base) && has_effects(idx)) {
             Var* t = new_temp(base->ty, loc);
@@ -3327,5 +3256,25 @@ Expr* Parser::lvalue_first(Expr*& l, SrcLoc loc) {
     return pre;
 }
 
+}
+
+bool scalar_temporaries_only(const Expr* e) {
+    if (!e) return true;
+    switch (e->kind) {
+        case ExprKind::StmtExpr:
+        case ExprKind::InitList: return false;
+        case ExprKind::Call:
+            if (e->ty->is_aggregate() || (e->fn && (e->fn->is_ctor || e->fn->ty->base->is_aggregate()))) return false;
+            break;
+        case ExprKind::Assign:
+        case ExprKind::Cond:
+            if (e->ty->is_aggregate()) return false;
+            break;
+        default: break;
+    }
+    for (const Expr* x : e->cargs())
+        if (!scalar_temporaries_only(x)) return false;
+    return scalar_temporaries_only(e->a) && (e->kind == ExprKind::Call || scalar_temporaries_only(e->b))
+        && scalar_temporaries_only(e->third());
 }
 }

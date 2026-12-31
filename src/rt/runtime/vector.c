@@ -72,7 +72,7 @@ int __ftl_um_vec_set_capacity(struct __ftl_vec* v, long c, long esz) {
     v->cap = c;
     return 0;
   }
-  char* p = __ftl_vec_alloc(bytes, esz);
+  char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(bytes, esz & -esz) : (char*)malloc((unsigned long)bytes);
   if (!p) p = __ftl_alloc(bytes);
   if (__FTL_VEC_POISON) memset(p + keep, 0xAB, (unsigned long)(bytes - keep));
   if (o) {
@@ -122,7 +122,7 @@ void* __ftl_vecx_slot(struct __ftl_vec* v, long esz, char** np) {
   }
   long c = v->n ? v->n * 2 : 1;
   if ((unsigned long)c > 0x7fffffffffffUL / (unsigned long)esz) __ftl_alloc(-1);
-  char* p = __ftl_vec_alloc(c * esz, esz);
+  char* p = (esz & -esz) > 16 ? __ftl_vec_alloc_aligned(c * esz, esz & -esz) : (char*)malloc((unsigned long)(c * esz));
   if (!p) p = __ftl_alloc(c * esz);
   if (__FTL_VEC_POISON) memset(p, 0xAB, (unsigned long)(c * esz));
   *np = p;

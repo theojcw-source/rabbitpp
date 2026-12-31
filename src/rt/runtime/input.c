@@ -286,10 +286,10 @@ void __ftl_scan_lit(int ch) {
 
 struct __ftl_fsave { char* src; struct __ftl_stream* file; long pos, len, hits; int eof; struct __ftl_flock* lock; };
 struct __ftl_flock { int owner, depth, waiters; };
-extern struct __ftl_flock __ftl_flocks[257];
+extern struct __ftl_flock __ftl_flocks[__FTL_STREAMS + 1];
 extern __thread int __ftl_tid;
 __attribute__((always_inline)) static struct __ftl_flock* __ftl_flock_take(FILE* fp) {
-  struct __ftl_flock* l = &__ftl_flocks[(unsigned long)fp < 257 ? (unsigned long)fp : 0];
+  struct __ftl_flock* l = &__ftl_flocks[(unsigned long)fp <= __FTL_STREAMS ? (unsigned long)fp : 0];
   int me = __ftl_tid ? __ftl_tid : __ftl_gettid();
   if (__FTL_LOAD4(&l->owner) == me) return 0;
   if (__FTL_CAS4(&l->owner, 0, me) != 0) flockfile(fp);
@@ -326,7 +326,7 @@ void __ftl_sin_share(void) {
 #define __FTL_UNGET_ROOM 64
 struct __ftl_stream* __ftl_rf(FILE* fp) {
   long fd = (long)fp - 1;
-  if (fd >= 3 && fd < 256 && __ftl_files[fd].used) {
+  if (fd >= 3 && fd < __FTL_STREAMS && __ftl_files[fd].used) {
     if (__ftl_files[fd].wn) {
       int e = errno;
       __ftl_wflush(fd, &__ftl_files[fd]);
@@ -378,7 +378,7 @@ int __ftl_frefill(void) {
   return (unsigned char)r->data[0];
 }
 void __ftl_fsync_input(long fd) {
-  if (fd < 3 || fd >= 256 || !__ftl_files[fd].used || !__ftl_files[fd].len) return;
+  if (fd < 3 || fd >= __FTL_STREAMS || !__ftl_files[fd].used || !__ftl_files[fd].len) return;
   struct __ftl_stream* r = &__ftl_files[fd];
   if (__builtin_syscall(__FTL_NR_lseek, fd, r->pos, 0) >= 0) r->len = 0;
 }
@@ -566,12 +566,13 @@ int ungetc(int c, FILE* fp) {
     __ftl_ibuf[0] = (char)c;
     __ftl_ilen++;
   } else c = -1;
+  if (c >= 0) __ftl_ieof = 0;
   __FTL_SIN_OUT(l);
   return c;
 }
 static struct __ftl_stream* __ftl_rf_noflush(FILE* fp) {
   long fd = (long)fp - 1;
-  return fd >= 3 && fd < 256 && __ftl_files[fd].used ? &__ftl_files[fd] : 0;
+  return fd >= 3 && fd < __FTL_STREAMS && __ftl_files[fd].used ? &__ftl_files[fd] : 0;
 }
 int feof(FILE* fp) {
   struct __ftl_stream* r = __ftl_rf_noflush(fp);

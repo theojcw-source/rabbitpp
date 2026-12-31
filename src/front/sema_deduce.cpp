@@ -376,6 +376,8 @@ struct Deduction {
             TemplateDef* t = nullptr;
             return ps.builtin_ttp_view(a, &t, as) && view(t, as);
         }
+        if (p->tmpl->ttp_index >= 0 && a->base && ps.is_function_wrapper(a))
+            return view(ps.hook_template(ps.move_only_wrappers_.contains(a->sd) ? HookId::fn_move_ttp : HookId::fn_ttp), {a->base});
         if (a->kind == TypeKind::Dep && a->tmpl) {
             if (a->count != p->count) return false;
             *tt = a->tmpl;
@@ -478,7 +480,7 @@ struct Deduction {
             }
         if (!template_args(p, a, expands ? SIZE_MAX : p->params.size(), &tt, al, own)) return false;
         if (p->tmpl->ttp_index >= 0) {
-            if (a->kind == TypeKind::Struct && !a->is_string()) {
+            if (a->kind == TypeKind::Struct && !a->is_string() && !ps.is_function_wrapper(a)) {
                 grow(usize(p->tmpl->ttp_index));
                 if (!ps.bind_ttp(p, a, out, bound)) return false;
             } else if (!bind_tt(p->tmpl, tt)) {
@@ -783,6 +785,8 @@ static bool tparams_given(const Type* t, u64 n) {
             for (const Type* p : t->params)
                 if (!tparams_given(p, n)) return false;
             return tparams_given(t->base, n);
+        case TypeKind::Struct:
+            return (!t->mem_of || tparams_given(t->mem_of, n)) && tparams_given(t->base, n);
         default: return !t->mem_of || (tparams_given(t->mem_of, n) && tparams_given(t->base, n));
     }
 }
@@ -849,7 +853,7 @@ bool Parser::class_arg_mismatch(TemplateDef* td, const Vec<Expr*>& args) {
 }
 
 int Parser::instance_in_hierarchy(Type* t, TemplateDef* x) {
-    if (!t->is_struct() || !t->sd || t->sd->lazy || t->is_string() || t->is_vector() || t->sd->lib_base) return -1;
+    if (!t->is_class() || !t->sd || t->sd->lazy || t->sd->lib_base) return -1;
     int r = (t->sd->spec_of ? t->sd->spec_of : t->sd->tmpl) == x || t->sd->tmpl == x;
     for (const BaseSpec& b : t->sd->bases) {
         int rb = b.ty ? instance_in_hierarchy(b.ty, x) : -1;

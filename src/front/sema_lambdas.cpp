@@ -61,8 +61,9 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
     }
     if (v->outer_auto && !unevaluated() && fn_ != requires_fn_) [[unlikely]] outer_auto_use(v, loc);
     if (v->bf() && !captures_bitfield(v)) return member(use_var(v->bf_obj(), loc), *v->bf());
-    if (v->const_agg && !v->global && !constexpr_image_of_.empty() && fn_ && !owns_var(fn_, v))
-        if (auto it = constexpr_image_of_.find(v); it != constexpr_image_of_.end()) return var_ref(it->second, loc);
+    if (!constexpr_image_of_.empty() && (v->const_agg || (ref_images_ && v->ty->kind == TypeKind::Ref)) && !v->global && fn_)
+        if (auto it = constexpr_image_of_.find(v); it != constexpr_image_of_.end() && !owns_var(fn_, v))
+            return var_ref(it->second, loc);
     if (lambdas_.empty() ||v->global || fn_ != lambdas_.back()->fn || owns_var(fn_, v)) return var_ref(v, loc);
     if (no_capture_fn_ == fn_ && !(v->name == S_this && lambdas_.back()->star_this)
         && !(!vla_types_.empty() && vla_types_.contains(v) && can_capture(v, lambdas_.size() - 1))) {
@@ -204,16 +205,20 @@ Expr* Parser::lambda(SrcLoc loc) {
     Override self(self_decl_, nullptr);
     Override self_fn(self_decl_fn_, nullptr);
     Override self_depth(self_decl_depth_, 0);
-    if (!default_arg_fn_ || peek(1).kind != Tok::RBrack) return lambda_expr(loc);
+    const void* owner = default_arg_fn_;
+    if (!owner && pos_ >= field_init_at_.lo && pos_ < field_init_at_.hi && !unevaluated()
+        && !(fn_ && fn_->cls && fn_->cls->is_struct() && fn_->cls->sd->is_closure))
+        owner = field_init_at_.f;
+    if (!owner || peek(1).kind != Tok::RBrack) return lambda_expr(loc);
     for (const DefaultLambda& d : default_lambdas_)
-        if (d.f == default_arg_fn_ && d.pos == pos_) {
+        if (d.owner == owner && d.pos == pos_) {
             pos_ = d.end;
             Var* tmp = prvalue_temp(d.cls, loc);
             return comma(int_lit(0, int_type, loc), var_ref(tmp, loc));
         }
     usize at = pos_;
     Expr* e = lambda_expr(loc);
-    default_lambdas_.push_back({default_arg_fn_, at, pos_, comma_last(e)->ty});
+    default_lambdas_.push_back({owner, at, pos_, comma_last(e)->ty});
     return e;
 }
 
@@ -226,6 +231,7 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     st->sd = arena().make<StructDef>();
     st->sd->name = interner().intern("__lambda" + std::to_string(lambda_counter_++));
     st->sd->is_closure = true;
+    if (tu_main_lines_ && !in_runtime()) st->sd->def_pos = u32(pos_), st->sd->def_unit = u32(tu_count_);
     if (!is(Tok::RBrack)) st->sd->sm.deleted |= SmMoveAssign | SmCtor;
     st->sd->closure_of = fn_;
     st->sd->ns = cur_ns_;
@@ -238,10 +244,13 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
         for (u32 d = max<u32>(floor_, 1); defaults && d <= depth(); ++d)
             for (u32 sym : scopes_[d]) {
                 const Entry* e = lookup(sym);
-                if (!e || e->depth != d || e->kind == EntryKind::Func || e->kind == EntryKind::Namespace
-                    || e->kind == EntryKind::Var)
-                    continue;
-                st->sd->local_names.push_back({sym, u8(e->kind), e->p, e->value});
+                if (!e || e->depth != d || e->kind == EntryKind::Func || e->kind == EntryKind::Namespace) continue;
+                void* p = e->p;
+                if (Var* v = e->kind == EntryKind::Var ? static_cast<Var*>(p) : nullptr) {
+                    if (auto it = constexpr_image_of_.find(v); it != constexpr_image_of_.end()) p = it->second;
+                    else if (!v->const_init && !v->global) continue;
+                }
+                st->sd->local_names.push_back({sym, u8(e->kind), p, e->value});
             }
     }
     L->cls = st;
@@ -359,6 +368,7 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
         else if (t->kind == TypeKind::Func) t = ptr(t);
         if (t->kind == TypeKind::Ref) t = t->base;
         Var* tv = new_temp(t, loc);
+        if (coro_body && obj_const(e)) tv->cv |= Var::obj_const;
         L->init_exprs.push_back({tv, e});
         init_vars.push_back({sym, tv});
         L->explicit_caps.insert(L->explicit_caps.begin() + (init_at[ci] + ci), {tv, false});
@@ -523,6 +533,8 @@ void Parser::lambda_isa(Func* f, const Func* outer, usize from, usize to) {
         if (auto it = prog_.fn_low_isa.find(outer); it != prog_.fn_low_isa.end()) prog_.fn_low_isa[f] = it->second;
     if (lx_.attrs.empty() || in_runtime()) return;
     LexResult::AttrRec a = attrs_in(from, to);
+    f->always_inline |= (a.fn & FnAttr::AlwaysInline) != 0;
+    f->attrs |= a.fn & FnAttr::NoInline;
     if (auto it = std::ranges::upper_bound(lx_.attrs, from, {}, &LexResult::AttrRec::at);
         it != lx_.attrs.begin() && (std::prev(it)->fn & FnAttr::RaisesIsa) && !std::prev(it)->cls) {
         int d = 0;
@@ -555,6 +567,7 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
         g->param_pos = append_tokens(tk, t);
     }
     g->tmpl = td;
+    lambda_lists_.insert(g->param_pos);
     if (td) td->pos = g->param_pos;
     if (td)
         if (TemplateDef* ab = abbreviated_template(g->param_pos))
@@ -894,7 +907,8 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
         bool str = t->kind == TypeKind::Array && obj_const(a);
         if (str) t = array(Types::qual(t->base, Type::cv_const), t->count);
         bool lv = !is_rvalue(a) && t->kind != TypeKind::Array && a->kind != ExprKind::FuncRef;
-        arrays.push_back(t->kind == TypeKind::Array && (a->is_lvalue() || str) ? t : nullptr);
+        bool array_temp = t->kind == TypeKind::Array && !a->is_lvalue() && !str && a->kind != ExprKind::InitList;
+        arrays.push_back(t->kind == TypeKind::Array && (a->is_lvalue() || str || array_temp) ? t : nullptr);
         if (arrays.back()) key += type_key(t) + "[],";
         if (t->kind == TypeKind::Array) t = ptr(t->base);
         if (a->kind == ExprKind::FuncRef) t = ptr(visible_func_type(a->fn));
@@ -908,7 +922,7 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
         bool vol = (lv || a->xvalue || t->is_class()) && t->kind != TypeKind::Array && (a->ty->cv & Type::cv_volatile);
         tys.push_back(t);
         lvalues.push_back(u8((lv ? 1 : 0) | (cst ? 2 : 0) | (vol ? 4 : 0) | (a->kind == ExprKind::InitList ? 8 : 0)
-                                          | (arrays.back() && a->xvalue ? 16 : 0)));
+                                          | (arrays.back() && (a->xvalue || array_temp) ? 16 : 0)));
         key += type_key(t) + (lv ? "&" : "") + (lvalues.back() & 16 ? "x" : "") + (cst ? "K" : "") + (vol ? "V," : ",");
         if (a->kind == ExprKind::InitList)
             for (Expr* x : a->args()) key += "{" + type_key(x->ty);

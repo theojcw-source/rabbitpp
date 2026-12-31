@@ -13,6 +13,7 @@ __attribute__((noinline)) void longjmp(long* env, int v) { __builtin_syscall(__F
 int sigsetjmp(long* env, int savemask) { return (int)__builtin_syscall(__FTL_NR_getpid) & 0; }
 long __ftl_vdso_call(long id, long* ts, long fn) { return __builtin_syscall(__FTL_NR_clock_gettime, id, (long)ts, fn); }
 #endif
+__attribute__((noinline, cold)) long __ftl_fnptr_raw_wide(long id) { return __builtin_syscall(__FTL_NR_getpid, id); }
 __attribute__((noinline, cold)) long __ftl_fnptr_raw(long id) { return __builtin_syscall(__FTL_NR_getpid, id); }
 void _Exit(int code) { __builtin_syscall(__FTL_NR_exit_group, code); }
 void _exit(int code) { __builtin_syscall(__FTL_NR_exit_group, code); }
@@ -87,6 +88,7 @@ int gethostname(char* name, unsigned long len) {
   return 0;
 }
 #if !defined(__ftl_host_os__)
+static long __ftl_vdso_getcpu;
 static void __ftl_vdso_init(void) {
   __ftl_vdso_gettime = 1;
   unsigned char* base = (unsigned char*)__ftl_auxval(33);
@@ -122,6 +124,8 @@ static void __ftl_vdso_init(void) {
   for (unsigned long i = 0; i < nsym; i++) {
     unsigned char* sym = symtab + i * 24;
 #if defined(__x86_64__)
+    if (*(unsigned short*)(sym + 6) && !strcmp(strtab + *(unsigned*)sym, "__vdso_getcpu"))
+      __ftl_vdso_getcpu = (long)(bias + *(unsigned long*)(sym + 8));
     if (*(unsigned short*)(sym + 6) && !strcmp(strtab + *(unsigned*)sym, "__vdso_clock_gettime"))
 #else
     if (*(unsigned short*)(sym + 6) && !strcmp(strtab + *(unsigned*)sym, "__kernel_clock_gettime"))
@@ -149,11 +153,15 @@ int madvise(void* a, unsigned long n, int advice) { return __ftl_sysret(__builti
 int mincore(void* a, unsigned long n, unsigned char* vec) { return __ftl_sysret(__builtin_syscall(__FTL_NR_mincore, (long)a, (long)n, (long)vec)); }
 int sched_getcpu(void) {
   unsigned cpu = 0;
+#if defined(__x86_64__) && !defined(__ftl_host_os__)
+  if (!__ftl_vdso_gettime) __ftl_vdso_init();
+  if (__ftl_vdso_getcpu) return (int)__ftl_vdso_call((long)&cpu, 0, __ftl_vdso_getcpu) < 0 ? -1 : (int)cpu;
+#endif
   return __builtin_syscall(__FTL_NR_getcpu, (long)&cpu, 0, 0) < 0 ? -1 : (int)cpu;
 }
 int mlock(const void* a, unsigned long n) { return __ftl_sysret(__builtin_syscall(__FTL_NR_mlock, (long)a, (long)n)); }
 int munlock(const void* a, unsigned long n) { return __ftl_sysret(__builtin_syscall(__FTL_NR_munlock, (long)a, (long)n)); }
-#if defined(__aarch64__) && defined(__linux__)
+#if defined(__APPLE__) || (defined(__aarch64__) && defined(__linux__))
 int __ftl_page_size(void);
 #define __FTL_PAGE ((unsigned long)__ftl_page_size())
 #else
@@ -196,6 +204,7 @@ void __ftl_thread_exit(void* r) {
   if (__FTL_XADD4(&__ftl_live_threads, -1) == 1) exit(0);
   if (!t) {
     __builtin_syscall(__FTL_NR_set_tid_address, (long)&__ftl_main_thread.tid);
+    if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_leave(t, r);
     for (;;) __builtin_syscall(__FTL_NR_exit, 0);
   }
   if (__ftl_alloca_base)
@@ -204,6 +213,7 @@ void __ftl_thread_exit(void* r) {
   __ftl_spare_put_all_at_exit();
   for (int k = 0; k < 2; k++)
     if (__ftl_big_cache[k]) __builtin_syscall(__FTL_NR_munmap, (long)(__ftl_big_cache[k] - 16), __ftl_big_size(__ftl_big_cache[k]) + 16);
+  if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_leave(t, r);
   for (;;) __builtin_syscall(__FTL_NR_exit, 0);
 }
 void __ftl_thread_main(struct __ftl_thread* t) {
@@ -224,6 +234,10 @@ static struct __ftl_thread* __ftl_stack_cache;
 static long __ftl_stack_cache_bytes;
 static int __ftl_stack_cache_n;
 static void __ftl_stack_release(struct __ftl_thread* t) {
+  if (__builtin_ftl_glibc_bridge()) {
+    __builtin_ftl_glibc_bridge_release(t);
+    return;
+  }
   if (__ftl_stack_cache_n == 16 || __ftl_stack_cache_bytes + t->map_size > (64L << 20)) {
     __builtin_syscall(__FTL_NR_munmap, (long)t->map, t->map_size);
     return;
@@ -265,19 +279,25 @@ static void __ftl_reap_detached(void) {
   __FTL_STORE4(&__ftl_reap_wait, live / 8);
   __ftl_spin_unlock(&__ftl_detached_lock);
 }
-struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long stack, unsigned long* out) {
+#if defined(__linux__)
+char __libc_single_threaded = 1;
+#endif
+#define __FTL_THREAD_ROOM (((long)(sizeof(struct __ftl_thread) + 64 + 127) & ~127L) - 64)
+struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, long stack, unsigned long* out, long top) {
   long tls = __ftl_tls_info[1];
   if (__ftl_detached) __ftl_reap_detached();
   if (__ftl_fflush_hook) __ftl_fflush_hook();
   if (!__ftl_threaded) __FTL_OSB(1), __ftl_sin_share();
   __ftl_threaded = 1;
   if (!stack) stack = __ftl_thread_stack;
+  if (__builtin_ftl_glibc_bridge()) return __builtin_ftl_glibc_bridge_create(fn, arg, stack, out, top);
   long align = __ftl_tls_info[3];
+  long g = (long)__FTL_PAGE, pm = g - 1;
 #if defined(__ftl_host_os__)
-  long flags = stack, size = (tls + 128 + align + 4095) & ~4095L;
+  long flags = stack, size = (tls + 128 + align + pm) & ~pm;
 #else
-  long g = (long)__FTL_PAGE;
-  long flags = 0x3d0f00, size = (g + stack + tls + 64 + align + g - 1) & -g;
+  long flags = 0x3d0f00;
+  long size = (g + (top ? 0 : stack) + tls + __FTL_THREAD_ROOM + 64 + align + pm) & ~pm;
 #endif
   char* map = __ftl_stack_reuse(size);
   int reused = map != 0;
@@ -289,11 +309,11 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
     __builtin_syscall(__FTL_NR_mprotect, (long)map, g, 0);
 #endif
   }
-  struct __ftl_thread* t = (struct __ftl_thread*)(map + size - 64);
+  struct __ftl_thread* t = (struct __ftl_thread*)(map + size - __FTL_THREAD_ROOM);
   char* tcb = (char*)(((long)t - 64) & -align);
   void* memset(void* d, int c, unsigned long n);
   if (reused) {
-    char *z = tcb - tls, *a = (char*)(((long)z + 4095) & -4096L), *b = (char*)((long)tcb & -4096L);
+    char *z = tcb - tls, *a = (char*)(((long)z + pm) & ~pm), *b = (char*)((long)tcb & ~pm);
     if (b - a < 65536 || __builtin_syscall(__FTL_NR_madvise, (long)a, b - a, 4) < 0) a = b = z;
     memset(z, 0, (unsigned long)(a - z));
     memset(b, 0, (unsigned long)(map + size - b));
@@ -309,18 +329,27 @@ struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long sta
   t->map = map;
   t->map_size = size;
   if (out) *out = (unsigned long)t;
-  char* sp = (char*)((long)block & ~15L);
+#if defined(__linux__)
+  t->stack_top = top;
+  t->stack_size = stack;
+  __libc_single_threaded = 0;
+#endif
+  char* sp = (char*)((top ? top : (long)block) & ~15L);
   __FTL_XADD4(&__ftl_live_threads, 1);
-  unsigned long all = ~0UL;
-  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, (long)&t->sigmask, 8);
+  unsigned long all = ~0UL, saved = 0;
+  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&all, (long)&saved, 8);
+  t->sigmask = saved;
   long c = __ftl_clone(flags, sp, &t->tid, &t->tid, tcb, t);
-  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&t->sigmask, 0, 8);
+  __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&saved, 0, 8);
   if (c < 0) {
     __FTL_XADD4(&__ftl_live_threads, -1);
     __builtin_syscall(__FTL_NR_munmap, (long)map, size);
     return 0;
   }
   return t;
+}
+struct __ftl_thread* __ftl_thread_create(void* (*fn)(void*), void* arg, long stack, unsigned long* out) {
+  return __ftl_thread_create_stack(fn, arg, stack, out, 0);
 }
 void* __ftl_thread_join(struct __ftl_thread* t) {
   int tid;
@@ -381,7 +410,7 @@ int renameat2(int d1, const char* a, int d2, const char* b, unsigned flags) {
 }
 int chmod(const char* path, unsigned mode) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_fchmodat, -100L, (long)path, (long)mode)); }
 int fchmodat(int dir, const char* path, unsigned mode, int flags) {
-  if (flags & ~0x100) return errno = 22, -1;
+  if (flags & ~0x1100) return errno = 22, -1;
   if (flags) {
 #if !defined(__ftl_host_os__)
     long r = __builtin_syscall(__FTL_NR_fchmodat2, dir, (long)path, (long)mode, flags);
@@ -389,7 +418,8 @@ int fchmodat(int dir, const char* path, unsigned mode, int flags) {
 #endif
     struct stat st;
     if (__ftl_sysret(__builtin_syscall(__FTL_NR_newfstatat, dir, (long)path, (long)&st, flags))) return -1;
-    if ((st.st_mode & 0170000) == 0120000) return errno = 95, -1;
+    if ((flags & 0x100) && (st.st_mode & 0170000) == 0120000) return errno = 95, -1;
+    if ((flags & 0x1000) && !*path) return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_fchmod, dir, (long)mode));
   }
   return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_fchmodat, dir, (long)path, (long)mode));
 }
@@ -464,6 +494,11 @@ int dup2(int fd, int to) {
   if (to == 1 || to == 2) __ftl_flush();
   if (fd == to) return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_fcntl, fd, 1, 0)) < 0 ? -1 : fd;
   return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_dup3, fd, to, 0));
+}
+int dup3(int fd, int to, int flags) {
+  if (flags & ~02000000) return errno = 22, -1;
+  if (to == 1 || to == 2) __ftl_flush();
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_dup3, fd, to, flags));
 }
 int access(const char* path, int mode) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_faccessat, -100L, (long)path, mode)); }
 int stat(const char* path, struct stat* st) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_newfstatat, -100L, (long)path, (long)st, 0)); }
@@ -586,21 +621,14 @@ static int __ftl_fork_signal(long sig) {
   __ftl_flush();
   errno = e;
   __ftl_fork_prepare();
-  long r = __builtin_syscall(__FTL_NR_clone, sig, 0, 0, 0, 0);
+  long r;
+  if (__builtin_ftl_glibc_bridge()) r = __builtin_ftl_glibc_bridge_fork(sig);
+  else r = __builtin_syscall(__FTL_NR_clone, sig, 0, 0, 0, 0);
   __ftl_fork_after(r == 0);
   return (int)__ftl_sysret(r);
 }
 int fork(void) { return __ftl_fork_signal(17); }
 #if !defined(__ftl_host_os__)
-int clone(int (*fn)(void*), void* stack, int flags, void* arg, ...) {
-  if (!fn || !stack || (flags & ~0xff)) {
-    errno = 22;
-    return -1;
-  }
-  int r = __ftl_fork_signal(flags);
-  if (r == 0) _exit(fn(arg));
-  return r;
-}
 #endif
 int execve(const char* path, char* const* argv, char* const* envp) {
   __ftl_flush();
@@ -682,21 +710,10 @@ int ioctl(int fd, unsigned long req, ...) {
 }
 #if !defined(__ftl_host_os__)
 int getloadavg(double loadavg[], int nelem) {
-  char buf[128];
-  int fd = open("/proc/loadavg", 0);
-  if (fd < 0) return -1;
-  long n = read(fd, buf, sizeof buf - 1);
-  close(fd);
-  if (n <= 0) return -1;
-  buf[n] = 0;
-  char* p = buf;
+  unsigned long si[16];
+  if (__ftl_sysret(__builtin_syscall(__FTL_NR_sysinfo, (long)si)) < 0) return -1;
   int i = 0;
-  for (; i < nelem && i < 3; i++) {
-    char* end;
-    loadavg[i] = strtod(p, &end);
-    if (end == p) return -1;
-    p = end;
-  }
+  for (; i < nelem && i < 3; i++) loadavg[i] = si[i + 1] / 65536.0;
   return i;
 }
 int prctl(int option, ...) {
@@ -766,6 +783,125 @@ typedef long __kernel_long_t;
 typedef unsigned long __kernel_ulong_t;
 typedef unsigned long __kernel_size_t;
 typedef long __kernel_ssize_t;
+typedef signed char __s8;
+typedef short __s16;
+typedef __u16 __le16;
+typedef __u16 __be16;
+typedef __u32 __le32;
+typedef __u32 __be32;
+typedef __u64 __le64;
+typedef __u64 __be64;
+struct sockaddr_nl { sa_family_t nl_family; unsigned short nl_pad; __u32 nl_pid, nl_groups; };
+struct sockaddr_alg { __u16 salg_family; __u8 salg_type[14]; __u32 salg_feat, salg_mask; __u8 salg_name[64]; };
+struct sockaddr_alg_new { __u16 salg_family; __u8 salg_type[14]; __u32 salg_feat, salg_mask; __u8 salg_name[]; };
+struct af_alg_iv { __u32 ivlen; __u8 iv[]; };
+struct nlmsghdr { __u32 nlmsg_len; __u16 nlmsg_type, nlmsg_flags; __u32 nlmsg_seq, nlmsg_pid; };
+struct nlmsgerr { int error; struct nlmsghdr msg; };
+struct nl_pktinfo { __u32 group; };
+struct nlattr { __u16 nla_len, nla_type; };
+struct nla_bitfield32 { __u32 value, selector; };
+struct rtattr { unsigned short rta_len, rta_type; };
+struct rtmsg {
+  unsigned char rtm_family, rtm_dst_len, rtm_src_len, rtm_tos, rtm_table, rtm_protocol, rtm_scope, rtm_type;
+  unsigned rtm_flags;
+};
+struct rtnexthop { unsigned short rtnh_len; unsigned char rtnh_flags, rtnh_hops; int rtnh_ifindex; };
+struct rta_cacheinfo { __u32 rta_clntref, rta_lastuse; __s32 rta_expires; __u32 rta_error, rta_used, rta_id, rta_ts, rta_tsage; };
+struct rtgenmsg { unsigned char rtgen_family; };
+struct ifinfomsg { unsigned char ifi_family, __ifi_pad; unsigned short ifi_type; int ifi_index; unsigned ifi_flags, ifi_change; };
+struct tcmsg { unsigned char tcm_family, tcm__pad1; unsigned short tcm__pad2; int tcm_ifindex; __u32 tcm_handle, tcm_parent, tcm_info; };
+struct ifaddrmsg { __u8 ifa_family, ifa_prefixlen, ifa_flags, ifa_scope; __u32 ifa_index; };
+struct ifa_cacheinfo { __u32 ifa_prefered, ifa_valid, cstamp, tstamp; };
+struct ndmsg { __u8 ndm_family, ndm_pad1; __u16 ndm_pad2; __s32 ndm_ifindex; __u16 ndm_state; __u8 ndm_flags, ndm_type; };
+struct nda_cacheinfo { __u32 ndm_confirmed, ndm_used, ndm_updated, ndm_refcnt; };
+struct input_event {
+  union { struct timeval time; struct { long input_event_sec, input_event_usec; }; };
+  __u16 type, code;
+  __s32 value;
+};
+struct input_id { __u16 bustype, vendor, product, version; };
+struct input_absinfo { __s32 value, minimum, maximum, fuzz, flat, resolution; };
+struct input_keymap_entry { __u8 flags, len; __u16 index; __u32 keycode; __u8 scancode[32]; };
+struct input_mask { __u32 type, codes_size; __u64 codes_ptr; };
+struct ff_replay { __u16 length, delay; };
+struct ff_trigger { __u16 button, interval; };
+struct ff_envelope { __u16 attack_length, attack_level, fade_length, fade_level; };
+struct ff_constant_effect { __s16 level; struct ff_envelope envelope; };
+struct ff_ramp_effect { __s16 start_level, end_level; struct ff_envelope envelope; };
+struct ff_condition_effect { __u16 right_saturation, left_saturation; __s16 right_coeff, left_coeff; __u16 deadband; __s16 center; };
+struct ff_periodic_effect {
+  __u16 waveform, period;
+  __s16 magnitude, offset;
+  __u16 phase;
+  struct ff_envelope envelope;
+  __u32 custom_len;
+  __s16* custom_data;
+};
+struct ff_rumble_effect { __u16 strong_magnitude, weak_magnitude; };
+struct ff_effect {
+  __u16 type;
+  __s16 id;
+  __u16 direction;
+  struct ff_trigger trigger;
+  struct ff_replay replay;
+  union {
+    struct ff_constant_effect constant;
+    struct ff_ramp_effect ramp;
+    struct ff_periodic_effect periodic;
+    struct ff_condition_effect condition[2];
+    struct ff_rumble_effect rumble;
+  } u;
+};
+struct hidraw_report_descriptor { __u32 size; __u8 value[4096]; };
+struct hidraw_devinfo { __u32 bustype; __s16 vendor, product; };
+struct js_event { __u32 time; __s16 value; __u8 type, number; };
+struct js_corr { __s32 coef[8]; __s16 prec; __u16 type; };
+typedef unsigned long aio_context_t;
+struct io_event { __u64 data, obj; __s64 res, res2; };
+struct iocb {
+  __u64 aio_data;
+  __u32 aio_key;
+  int aio_rw_flags;
+  __u16 aio_lio_opcode;
+  __s16 aio_reqprio;
+  __u32 aio_fildes;
+  __u64 aio_buf, aio_nbytes;
+  __s64 aio_offset;
+  __u64 aio_reserved2;
+  __u32 aio_flags, aio_resfd;
+};
+struct __user_cap_header_struct { __u32 version; int pid; };
+typedef struct __user_cap_header_struct* cap_user_header_t;
+struct __user_cap_data_struct { __u32 effective, permitted, inheritable; };
+typedef struct __user_cap_data_struct* cap_user_data_t;
+struct fiemap_extent { __u64 fe_logical, fe_physical, fe_length, fe_reserved64[2]; __u32 fe_flags, fe_reserved[3]; };
+struct fiemap {
+  __u64 fm_start, fm_length;
+  __u32 fm_flags, fm_mapped_extents, fm_extent_count, fm_reserved;
+  struct fiemap_extent fm_extents[];
+};
+struct taskstats {
+  __u16 version;
+  __u32 ac_exitcode;
+  __u8 ac_flag, ac_nice;
+  __u64 cpu_count, cpu_delay_total, cpu_delay_max, cpu_delay_min;
+  __u64 blkio_count, blkio_delay_total, blkio_delay_max, blkio_delay_min;
+  __u64 swapin_count, swapin_delay_total, swapin_delay_max, swapin_delay_min;
+  __u64 cpu_run_real_total, cpu_run_virtual_total;
+  char ac_comm[32];
+  __u8 ac_sched, ac_pad[3];
+  __u32 __ftl_pad;
+  __u32 ac_uid, ac_gid, ac_pid, ac_ppid, ac_btime;
+  __u64 ac_etime, ac_utime, ac_stime, ac_minflt, ac_majflt, coremem, virtmem, hiwater_rss, hiwater_vm;
+  __u64 read_char, write_char, read_syscalls, write_syscalls, read_bytes, write_bytes, cancelled_write_bytes;
+  __u64 nvcsw, nivcsw, ac_utimescaled, ac_stimescaled, cpu_scaled_run_real_total;
+  __u64 freepages_count, freepages_delay_total, freepages_delay_max, freepages_delay_min;
+  __u64 thrashing_count, thrashing_delay_total, thrashing_delay_max, thrashing_delay_min, ac_btime64;
+  __u64 compact_count, compact_delay_total, compact_delay_max, compact_delay_min;
+  __u32 ac_tgid;
+  __u64 ac_tgetime, ac_exe_dev, ac_exe_inode, wpcopy_count, wpcopy_delay_total, wpcopy_delay_max, wpcopy_delay_min;
+  __u64 irq_count, irq_delay_total, irq_delay_max, irq_delay_min;
+};
 clock_t times(struct tms* t) { return __ftl_sysret(__builtin_syscall(__FTL_NR_times, (long)t)); }
 long tee(int in, int out, unsigned long len, unsigned flags) {
   return __ftl_sysret(__builtin_syscall(__FTL_NR_tee, in, out, (long)len, (long)flags));
@@ -784,6 +920,58 @@ int getresuid(unsigned* r, unsigned* e, unsigned* s) { return (int)__ftl_sysret(
 int getresgid(unsigned* r, unsigned* e, unsigned* s) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_getresgid, (long)r, (long)e, (long)s)); }
 int sched_getparam(int pid, struct sched_param* p) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_sched_getparam, pid, (long)p)); }
 int sched_setparam(int pid, const struct sched_param* p) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_sched_setparam, pid, (long)p)); }
+long sendfile64(int out, int in, long* off, unsigned long n) { return sendfile(out, in, off, n); }
+long copy_file_range(int in, long* in_off, int out, long* out_off, unsigned long len, unsigned flags) {
+  return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(326, 285), in, (long)in_off, out, (long)out_off, (long)len, (long)flags));
+}
+long preadv2(int fd, const struct iovec* v, int n, long off, int flags) {
+  long r = __builtin_syscall(__FTL_NR_ARCH(327, 286), fd, (long)v, n, off, 0L, flags);
+  if (r == -38 && !flags) return off == -1 ? readv(fd, v, n) : preadv(fd, v, n, off);
+  return __ftl_sysret(r);
+}
+long pwritev2(int fd, const struct iovec* v, int n, long off, int flags) {
+  long r = __builtin_syscall(__FTL_NR_ARCH(328, 287), fd, (long)v, n, off, 0L, flags);
+  if (r == -38 && !flags) return off == -1 ? writev(fd, v, n) : pwritev(fd, v, n, off);
+  return __ftl_sysret(r);
+}
+typedef int idtype_t;
+int waitid(idtype_t type, unsigned id, siginfo_t* info, int options) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(247, 95), (long)type, (long)id, (long)info, options, 0L));
+}
+int setns(int fd, int type) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(308, 268), fd, type)); }
+int mount(const char* source, const char* target, const char* type, unsigned long flags, const void* data) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(165, 40), (long)source, (long)target, (long)type, (long)flags, (long)data));
+}
+int umount2(const char* target, int flags) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(166, 39), (long)target, flags)); }
+int umount(const char* target) { return umount2(target, 0); }
+int unshare(int flags) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(272, 97), flags)); }
+int settimeofday(const struct timeval* tv, const struct timezone* tz) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(164, 170), (long)tv, (long)tz));
+}
+int setxattr(const char* p, const char* n, const void* v, unsigned long z, int f) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(188, 5), (long)p, (long)n, (long)v, (long)z, f));
+}
+int lsetxattr(const char* p, const char* n, const void* v, unsigned long z, int f) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(189, 6), (long)p, (long)n, (long)v, (long)z, f));
+}
+int fsetxattr(int fd, const char* n, const void* v, unsigned long z, int f) {
+  return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(190, 7), fd, (long)n, (long)v, (long)z, f));
+}
+long getxattr(const char* p, const char* n, void* v, unsigned long z) {
+  return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(191, 8), (long)p, (long)n, (long)v, (long)z));
+}
+long lgetxattr(const char* p, const char* n, void* v, unsigned long z) {
+  return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(192, 9), (long)p, (long)n, (long)v, (long)z));
+}
+long fgetxattr(int fd, const char* n, void* v, unsigned long z) {
+  return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(193, 10), fd, (long)n, (long)v, (long)z));
+}
+long listxattr(const char* p, char* v, unsigned long z) { return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(194, 11), (long)p, (long)v, (long)z)); }
+long llistxattr(const char* p, char* v, unsigned long z) { return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(195, 12), (long)p, (long)v, (long)z)); }
+long flistxattr(int fd, char* v, unsigned long z) { return __ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(196, 13), fd, (long)v, (long)z)); }
+int removexattr(const char* p, const char* n) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(197, 14), (long)p, (long)n)); }
+int lremovexattr(const char* p, const char* n) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(198, 15), (long)p, (long)n)); }
+int fremovexattr(int fd, const char* n) { return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_ARCH(199, 16), fd, (long)n)); }
 #endif
 int faccessat(int dirfd, const char* path, int mode, int flags) {
   return (int)__ftl_sysret(flags ? __builtin_syscall(__FTL_NR_faccessat2, dirfd, (long)path, mode, flags)
@@ -923,6 +1111,7 @@ struct sigevent {
     int _pad[12];
     int _tid;
     struct { void (*sigev_notify_function)(union sigval); void* sigev_notify_attributes; };
+    union { int _pad[12], _tid; struct { void (*_function)(union sigval); void* _attribute; } _sigev_thread; } _sigev_un;
   };
 };
 typedef void* timer_t;
@@ -1111,7 +1300,7 @@ int fexecve(int fd, char* const* argv, char* const* envp) {
 void closefrom(int fd) { __builtin_syscall(__FTL_NR_close_range, fd, ~0UL >> 32, 0); }
 int close_range(unsigned first, unsigned last, int flags) {
 #if defined(__ftl_host_os__)
-  if ((flags & ~2) || first > last) return errno = 22, -1;
+  if (flags || first > last) return errno = 22, -1;
 #endif
   return (int)__ftl_sysret(__builtin_syscall(__FTL_NR_close_range, (long)first, (long)last, flags));
 }
@@ -1198,7 +1387,17 @@ void siglongjmp(long* env, int v) {
   if (env[__FTL_SIGJMP_SAVE]) __builtin_syscall(__FTL_NR_rt_sigprocmask, 2, (long)&env[__FTL_SIGJMP_SAVE + 1], 0, 8);
   longjmp(env, v);
 }
+static int __ftl_clone_forked(void* p) {
+  struct __ftl_spawn_args* a = (struct __ftl_spawn_args*)p;
+  __ftl_fork_after(1);
+  int rc = ((int (*)(void*))a->at)((void*)a->path);
+  _exit(rc);
+}
 void __ftl_spawn_child(struct __ftl_spawn_args* a) {
+  if (a->fn) {
+    int rc = a->fn(a->fn_arg);
+    for (;;) __builtin_syscall(__FTL_NR_exit, rc);
+  }
   const posix_spawnattr_t* at = a->at;
   long r = 0;
   int flags = at ? at->__flags : 0;
@@ -1251,6 +1450,34 @@ long __ftl_spawn_clone(long flags, char* stack, int* ptid, int* ctid, char* tls,
   return __builtin_syscall(__FTL_NR_clone, flags, (long)stack, (long)ptid, (long)ctid, (long)tls);
 }
 #endif
+#if !defined(__ftl_host_os__)
+int clone(int (*fn)(void*), void* stack, int flags, void* arg, ...) {
+  if (!fn || !stack) {
+    errno = 22;
+    return -1;
+  }
+  va_list ap;
+  va_start(ap, arg);
+  int* ptid = flags & 0x101000 ? va_arg(ap, int*) : (int*)0;
+  if (!ptid && (flags & 0x1280000)) (void)va_arg(ap, int*);
+  char* tls = flags & 0x80000 ? va_arg(ap, char*) : (char*)0;
+  if (!tls && (flags & 0x1200000)) (void)va_arg(ap, char*);
+  int* ctid = flags & 0x1200000 ? va_arg(ap, int*) : (int*)0;
+  va_end(ap);
+  int shares = flags & 0x100;
+  if (!shares) {
+    if (__ftl_fflush_hook) __ftl_fflush_hook();
+    __ftl_flush();
+    __ftl_fork_prepare();
+  }
+  struct __ftl_spawn_args* a = (struct __ftl_spawn_args*)(((long)stack - (long)sizeof(struct __ftl_spawn_args)) & ~63L);
+  a->fn = fn, a->fn_arg = arg;
+  if (!shares) a->fn = __ftl_clone_forked, a->fn_arg = a, a->at = (const posix_spawnattr_t*)fn, a->path = (const char*)arg;
+  long r = __ftl_spawn_clone(flags, (char*)a, ptid, ctid, tls, a);
+  if (!shares) __ftl_fork_after(0);
+  return (int)__ftl_sysret(r);
+}
+#endif
 #if !defined(__ftl_windows__)
 int __ftl_spawn(int* pid, const char* path, const posix_spawn_file_actions_t* fa, const posix_spawnattr_t* at,
                 char* const* argv, char* const* envp, int search) {
@@ -1271,6 +1498,7 @@ int __ftl_spawn(int* pid, const char* path, const posix_spawn_file_actions_t* fa
     path = found;
   }
   struct __ftl_spawn_args a;
+  a.fn = 0;
   a.path = path;
   a.fa = fa;
   a.at = at;

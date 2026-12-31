@@ -125,7 +125,6 @@ class enable_shared_from_this : public __ftl_esft_base {
   ~enable_shared_from_this() noexcept {}
 };
 //@section *
-[[ftl::hooks(lib_str_resize = __ftl_str_resize)]];
 template <class T> void __ftl_destroy_nx(T* p, long n) noexcept;
 template <class T> void __ftl_vec_erase_mv(T* d, long size, long at, long n) {
   for (long k = at; n && k + n < size; k++) d[k] = static_cast<T&&>(d[k + n]);
@@ -135,7 +134,7 @@ struct __ftl_vraw {
   char* p;
   long n, cap;
 };
-template <class T, class X> T* __ftl_vec_insert_obs(void* vp, long at, X* val) {
+template <class T, class X, class F = void*> T* __ftl_vec_insert_obs(void* vp, long at, X* val, F make = nullptr) {
   constexpr bool rv = !is_const_v<X>;
   __ftl_vraw* v = (__ftl_vraw*)vp;
   T* d = (T*)v->p;
@@ -163,8 +162,25 @@ template <class T, class X> T* __ftl_vec_insert_obs(void* vp, long at, X* val) {
   }
   long nc = n ? 2 * n : 1;
   T* nb = (T*)(alignof(T) > 16 ? __ftl_alloc_aligned(alignof(T), nc * sizeof(T)) : __ftl_alloc_raw(nc * sizeof(T)));
-  if constexpr (rv) new (nb + at) T(static_cast<T&&>(*val));
-  else new (nb + at) T(*val);
+  if constexpr (!is_same_v<F, void*>) {
+    try {
+      make(nb + at);
+    } catch (...) {
+      ::free(nb);
+      throw;
+    }
+  } else if constexpr (rv ? is_nothrow_move_constructible_v<T> : is_nothrow_copy_constructible_v<T>) {
+    if constexpr (rv) new (nb + at) T(static_cast<T&&>(*val));
+    else new (nb + at) T(*val);
+  } else {
+    try {
+      if constexpr (rv) new (nb + at) T(static_cast<T&&>(*val));
+      else new (nb + at) T(*val);
+    } catch (...) {
+      ::free(nb);
+      throw;
+    }
+  }
   if constexpr (is_nothrow_move_constructible_v<T> || !is_copy_constructible_v<T>) {
     for (long k = 0; k < at; k++) {
       new (nb + k) T(static_cast<T&&>(d[k]));
@@ -218,6 +234,10 @@ template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at
   if constexpr (is_scalar_v<typename V::value_type>)
     if (End || !tail || (long)v.capacity() < old + k) {
       using E = typename V::value_type;
+      constexpr bool ok = is_constructible_v<E, decltype(src[0])>;
+      constexpr bool drops = is_pointer_v<E> && is_convertible_v<decltype(src[0]), const volatile remove_pointer_t<E>*>;
+      static_assert(ok || !drops, "invalid conversion of the range's element to the vector's pointer element type (it drops a qualifier)");
+      static_assert(ok || drops, "invalid conversion of the range's element to the vector's element type (no direct-initialization of the element from it)");
       auto put = [&](V& o) {
         __ftl_vraw* r = (__ftl_vraw*)(void*)&o;
         E* d = (E*)r->p + r->n;
@@ -235,13 +255,13 @@ template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at
     }
   if ((long)v.capacity() >= old + k) {
     if (tail > k) {
-      for (long i = old - k; i < old; i++) __ftl_vec_put(v, move(v[i]));
-      if constexpr (!End) for (long i = old - k - 1; i >= at; i--) v[i + k] = move(v[i]);
+      for (long i = old - k; i < old; i++) __ftl_vec_put(v, std::move(v[i]));
+      if constexpr (!End) for (long i = old - k - 1; i >= at; i--) v[i + k] = std::move(v[i]);
       if constexpr (!End) for (long i = 0; i < k; i++) v[at + i] = src[i];
     } else {
       try {
         for (long i = tail; i < k; i++) __ftl_vec_put(v, src[i]);
-        for (long i = at; i < old; i++) __ftl_vec_put(v, move(v[i]));
+        for (long i = at; i < old; i++) __ftl_vec_put(v, std::move(v[i]));
       } catch (...) {
         while ((long)v.size() > old) v.pop_back();
         throw;
@@ -255,11 +275,11 @@ template <bool End = false, class V, class It> void __ftl_insert_k(V& v, long at
   using E = remove_cvref_t<decltype(v[0])>;
   constexpr bool mv = is_nothrow_move_constructible_v<E> || !is_copy_constructible_v<E>;
   for (long i = 0; i < at; i++)
-    if constexpr (mv) __ftl_vec_put(nv, move(v[i]));
+    if constexpr (mv) __ftl_vec_put(nv, std::move(v[i]));
     else __ftl_vec_put(nv, static_cast<const E&>(v[i]));
   for (long i = 0; i < k; i++) __ftl_vec_put(nv, src[i]);
   for (long i = at; i < old; i++)
-    if constexpr (mv) __ftl_vec_put(nv, move(v[i]));
+    if constexpr (mv) __ftl_vec_put(nv, std::move(v[i]));
     else __ftl_vec_put(nv, static_cast<const E&>(v[i]));
   v.swap(nv);
 }
@@ -305,7 +325,7 @@ template <bool End = false, class V, class It> void __ftl_insert_range(V& v, lon
     if (!(src >= (const void*)v.data() && src < (const void*)(v.data() + old))) {
       using T = remove_cvref_t<decltype(*v.data())>;
       using E = remove_cvref_t<decltype(*f)>;
-      if constexpr (is_pointer_v<It> && is_trivially_copyable_v<T>
+      if constexpr (__ftl_direct_v<It> && is_trivially_copyable_v<T>
                     && (is_same_v<E, T> || (is_integral_v<E> && is_integral_v<T> && sizeof(E) == sizeof(T) && !is_same_v<T, bool>))) {
         __ftl_vec_insert_copy((char*)&v, at, (const char*)src, k, (long)sizeof(T));
         return;
@@ -322,24 +342,14 @@ template <bool End = false, class V, class It> void __ftl_insert_range(V& v, lon
     return;
   }
   V tmp;
-  for (; f != l; ++f) tmp.push_back(*f);
+  for (; f != l; ++f) tmp.emplace_back(*f);
   long k = tmp.size();
   if (!k) return;
   using T = remove_reference_t<decltype(*tmp.data())>;
-  if constexpr (is_copy_constructible_v<T>) __ftl_insert_k<End>(v, at, k, tmp.data());
+  constexpr bool safe_move = is_nothrow_move_constructible_v<T> && (End || is_nothrow_move_assignable_v<T>);
+  if constexpr (is_scalar_v<T> || (!safe_move && is_copy_constructible_v<T>)) __ftl_insert_k<End>(v, at, k, tmp.data());
   else __ftl_insert_k<End>(v, at, k, __ftl_mv_ptr<T>{tmp.data()});
 }
-[[ftl::hooks(lib_str_remove_prefix = __ftl_str_remove_prefix, lib_str_remove_suffix = __ftl_str_remove_suffix,
-             lib_str_starts_with = __ftl_str_starts_with, lib_str_ends_with = __ftl_str_ends_with,
-             lib_str_contains = __ftl_str_contains)]];
-void __ftl_str_remove_prefix(string& s, long n) { s.erase(0, n); }
-void __ftl_str_remove_suffix(string& s, long n) { s.resize(s.size() - n); }
-bool __ftl_str_starts_with(string_view s, string_view p) { return s.starts_with(p); }
-bool __ftl_str_starts_with(string_view s, char c) { return s.starts_with(c); }
-bool __ftl_str_ends_with(string_view s, string_view p) { return s.ends_with(p); }
-bool __ftl_str_ends_with(string_view s, char c) { return s.ends_with(c); }
-bool __ftl_str_contains(string_view s, string_view p) { return s.contains(p); }
-bool __ftl_str_contains(string_view s, char c) { return s.contains(c); }
 inline void __ftl_alloc_guard(long n, long esz);
 void __ftl_str_length_fail(const char* what);
 void __ftl_str_resize(string& s, long n, int c) {
@@ -353,22 +363,262 @@ void __ftl_str_resize(string& s, long n, int c) {
   }
   __ftl_ssetlen(r, n);
 }
+template <class V> concept __ftl_string_source = is_convertible_v<const V&, string_view>
+    && !is_convertible_v<const V&, const char*>;
 [[ftl::hooks(lib_str_members = __ftl_str_members)]];
 template <class C> struct __ftl_str_members {
+  using __ftl_lazy_members = void;
+  using N = unsigned long;
+  using P = const C*;
+  static constexpr N npos = (N)-1;
+  template <class A = allocator<C>> void __ftl_construct(N, C);
+  void __ftl_construct(P, N);
+  void __ftl_construct(const string&, N, N = -1);
+  template <class V> requires (is_convertible_v<const V&, string_view>) void __ftl_construct(const V&, N, N);
+  template <class It> requires (__ftl_iter_arg<It>) void __ftl_construct(It, It);
+  template <class R> requires (__ranges_input_range<R>) void __ftl_construct(from_range_t, R&&);
+  void __ftl_operand(C);
+  void __ftl_operand(P);
+  void __ftl_operand(const string&);
+  template <class V> requires (__ftl_string_source<V>) void __ftl_operand(const V&);
+  void push_back(C);
+  N length() const noexcept;
+  P c_str() const noexcept;
+  void shrink_to_fit() noexcept { __ftl_str_shrink(__r()); }
+  void reserve() { shrink_to_fit(); }
+  void reserve(N n) {
+    __ftl_str_len_check(n, 0, "basic_string::_M_create");
+    __ftl_alloc_guard(n, 1);
+    __ftl_str_reserve(__r(), n);
+  }
+  void resize(N n, C c = 0) { __ftl_str_resize(__s(), n, c); }
+  string substr(N pos = 0, N n = -1) const {
+    __ftl_str_range(pos, __s().size(), "substr");
+    string r;
+    __ftl_str_substr((__ftl_string*)(void*)&r, (__ftl_string*)(void*)&__s(), (long)pos, (long)n);
+    return r;
+  }
+  void remove_prefix(N n) { erase(0, n); }
+  void remove_suffix(N n) { resize(__s().size() - n); }
+  using I = __ftl_string_iter<C>;
+  using CI = __ftl_string_iter<const C>;
+  string& __splice(N at, N cut, string_view s) {
+    __ftl_str_range(at, __s().size(), "replace");
+    __ftl_str_len_check(s.size(), __s().size() - min(cut, __s().size() - at), "basic_string::_M_replace");
+    __ftl_str_splice(__r(), at, cut, s.data(), s.size(), 0);
+    return __s();
+  }
+  string& erase(N at = 0, N n = -1) {
+    __ftl_str_range(at, __s().size(), "erase");
+    __ftl_str_splice(__r(), at, n, nullptr, 0, 0);
+    return __s();
+  }
+  I erase(CI i) { return erase(i, i + 1); }
+  I erase(CI f, CI l) {
+    long at = f.p - __ftl_sdata(__r());
+    __ftl_str_splice(__r(), at, l - f, nullptr, 0, 0);
+    return I(__ftl_sdata(__r()) + at);
+  }
+  string& append(P p, N n) {
+    if (n > 0x3fffffffffffffffUL) __ftl_str_len_check(n, __s().size(), "basic_string::append");
+    __ftl_str_append_raw(__r(), p, (long)n);
+    return __s();
+  }
+  string& assign(P p, N n) {
+    __ftl_str_set(__r(), p, __ftl_str_len_check(n, 0, "basic_string::_M_replace"));
+    return __s();
+  }
+  string& append(N n, C c) {
+    if (n == 1) __ftl_str_push(__r(), c);
+    else {
+      __ftl_str_len_check(n, __s().size(), "basic_string::_M_replace_aux");
+      __s().resize(__s().size() + n, c);
+    }
+    return __s();
+  }
+  string& assign(N n, C c) {
+    __ftl_str_fill(__r(), __ftl_str_len_check(n, 0, "basic_string::_M_replace_aux"), c);
+    return __s();
+  }
+  string& append(P p) { return append(p, strlen(p)); }
+  string& append(const string& s) { return append(s.data(), s.size()); }
+  string& append(const string& s, N pos, N n = -1) {
+    __ftl_str_range(pos, s.size(), "append");
+    return append(s.data() + pos, min(n, s.size() - pos));
+  }
+  string& append(initializer_list<C> l) { return append(l.begin(), l.size()); }
+  template <class It> requires (__ftl_iter_arg<It>) string& append(It f, It l) {
+    if constexpr (__ftl_direct_v<It> && is_same_v<remove_cv_t<__ftl_elem_t<It>>, C>) return append(__ftl_raw_it(f), (N)(l - f));
+    else return append(string(f, l));
+  }
+  template <class V> requires (__ftl_string_source<V>) string& append(const V& v) {
+    string_view s(v);
+    return append(s.data(), s.size());
+  }
+  template <class V> requires (__ftl_string_source<V>) string& append(const V& v, N pos, N n = -1) {
+    return append(string_view(v).substr(pos, n));
+  }
+  string& assign(P p) { return assign(p, strlen(p)); }
+  string& assign(const string& s) { return assign(s.data(), s.size()); }
+  string& assign(const string& s, N pos, N n = -1) {
+    __ftl_str_range(pos, s.size(), "assign");
+    return assign(s.data() + pos, min(n, s.size() - pos));
+  }
+  string& assign(initializer_list<C> l) { return assign(l.begin(), l.size()); }
+  template <class It> requires (__ftl_iter_arg<It>) string& assign(It f, It l) {
+    if constexpr (__ftl_direct_v<It> && is_same_v<remove_cv_t<__ftl_elem_t<It>>, C>) return assign(__ftl_raw_it(f), (N)(l - f));
+    else return assign(string(f, l));
+  }
+  template <class V> requires (__ftl_string_source<V>) string& assign(const V& v) {
+    string_view s(v);
+    return assign(s.data(), s.size());
+  }
+  template <class V> requires (__ftl_string_source<V>) string& assign(const V& v, N pos, N n = -1) {
+    return assign(string_view(v).substr(pos, n));
+  }
+  string& assign(string&& s) noexcept { return __s() = static_cast<string&&>(s); }
+  string& insert(N i, const string& s) { return __splice(i, 0, s); }
+  string& insert(N i, const string& s, N pos, N n = -1) {
+    __ftl_str_range(pos, s.size(), "insert");
+    return __splice(i, 0, string_view(s).substr(pos, n));
+  }
+  string& insert(N i, P p) { return __splice(i, 0, p); }
+  string& insert(N i, P p, N n) { return __splice(i, 0, string_view(p, n)); }
+  string& insert(N i, N n, C c) {
+    __ftl_str_range(i, __s().size(), "insert");
+    return replace(i, 0, n, c);
+  }
+  I insert(CI i, C c) { return insert(i, 1, c); }
+  I insert(CI i, N n, C c) {
+    N at = i.p - __ftl_sdata(__r());
+    insert(at, n, c);
+    return I(__ftl_sdata(__r()) + at);
+  }
+  I insert(CI i, initializer_list<C> l) { return insert(i, l.begin(), l.end()); }
+  template <class It> requires (__ftl_iter_arg<It>) I insert(CI i, It f, It l) {
+    N at = i.p - __ftl_sdata(__r());
+    insert(at, string(f, l));
+    return I(__ftl_sdata(__r()) + at);
+  }
+  template <class V> requires (__ftl_string_source<V>) string& insert(N i, const V& s) { return __splice(i, 0, s); }
+  template <class V> requires (__ftl_string_source<V>) string& insert(N i, const V& s, N pos, N n = -1) {
+    return __splice(i, 0, string_view(s).substr(pos, n));
+  }
+  string& replace(N i, N k, const string& s, N pos, N n = -1) {
+    __ftl_str_range(pos, s.size(), "replace");
+    return __splice(i, k, string_view(s).substr(pos, n));
+  }
+  string& replace(N i, N k, const string& s) { return __splice(i, k, s); }
+  string& replace(N i, N k, P p) { return __splice(i, k, p); }
+  string& replace(N i, N k, P p, N n) { return __splice(i, k, string_view(p, n)); }
+  string& replace(N i, N k, N n, C c) {
+    N size = __s().size();
+    __ftl_str_range(i, size, "replace");
+    __ftl_str_len_check(n, size - min(k, size - i), "basic_string::_M_replace_aux");
+    __ftl_str_splice(__r(), i, k, nullptr, n, c);
+    return __s();
+  }
+  template <class V> requires (__ftl_string_source<V>) string& replace(N i, N k, const V& s) { return __splice(i, k, s); }
+  template <class V> requires (__ftl_string_source<V>) string& replace(N i, N k, const V& s, N pos, N n = -1) {
+    return __splice(i, k, string_view(s).substr(pos, n));
+  }
+  string& replace(CI f, CI l, const string& s) { return __splice(f.p - __ftl_sdata(__r()), l - f, s); }
+  string& replace(CI f, CI l, P p) { return __splice(f.p - __ftl_sdata(__r()), l - f, p); }
+  string& replace(CI f, CI l, P p, N n) { return __splice(f.p - __ftl_sdata(__r()), l - f, string_view(p, n)); }
+  string& replace(CI f, CI l, N n, C c) { return replace(f.p - __ftl_sdata(__r()), l - f, n, c); }
+  template <class V> requires (__ftl_string_source<V>) string& replace(CI f, CI l, const V& s) {
+    return __splice(f.p - __ftl_sdata(__r()), l - f, s);
+  }
+  template <class It> requires (__ftl_iter_arg<It>) string& replace(CI f, CI l, It a, It b) {
+    return __splice(f.p - __ftl_sdata(__r()), l - f, string(a, b));
+  }
+  string& replace(CI f, CI l, initializer_list<C> s) { return replace(f, l, s.begin(), s.end()); }
+  string_view __view() const { return __s(); }
+  string_view __part(N pos, N n) const {
+    __ftl_str_range(pos, __s().size(), "compare");
+    return __view().substr(pos, n);
+  }
+  int compare(const string& s) const { return __view().compare(s); }
+  int compare(N i, N k, const string& s) const { return __part(i, k).compare(s); }
+  int compare(N i, N k, const string& s, N pos, N n = -1) const {
+    auto part = __part(i, k);
+    __ftl_str_range(pos, s.size(), "compare");
+    return part.compare(string_view(s).substr(pos, n));
+  }
+  int compare(P s) const noexcept { return __view().compare(s); }
+  int compare(N i, N k, P s) const { return __part(i, k).compare(s); }
+  int compare(N i, N k, P s, N n) const { return __part(i, k).compare(string_view(s, n)); }
+  template <class V> requires (__ftl_string_source<V>) int compare(const V& s) const noexcept(is_same_v<V, string_view>) { return __view().compare(string_view(s)); }
+  template <class V> requires (__ftl_string_source<V>) int compare(N i, N k, const V& s) const { return __part(i, k).compare(string_view(s)); }
+  template <class V> requires (__ftl_string_source<V>) int compare(N i, N k, const V& s, N pos, N n = -1) const {
+    return __part(i, k).compare(string_view(s).substr(pos, n));
+  }
+  N find(const string& s, N i = 0) const noexcept { return __view().find(string_view(s), i); }
+  N find(P s, N i = 0) const noexcept { return __view().find(s, i); }
+  N find(P s, N i, N n) const noexcept { return __view().find(s, i, n); }
+  N find(C c, N i = 0) const noexcept { return __view().find(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N find(const V& s, N i = 0) const noexcept(is_same_v<V, string_view>) {
+    return __view().find(string_view(s), i);
+  }
+  N rfind(const string& s, N i = -1) const noexcept { return __view().rfind(string_view(s), i); }
+  N rfind(P s, N i = -1) const noexcept { return __view().rfind(s, i); }
+  N rfind(P s, N i, N n) const noexcept { return __view().rfind(s, i, n); }
+  N rfind(C c, N i = -1) const noexcept { return __view().rfind(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N rfind(const V& s, N i = -1) const noexcept(is_same_v<V, string_view>) {
+    return __view().rfind(string_view(s), i);
+  }
+  N find_first_of(const string& s, N i = 0) const noexcept { return __view().find_first_of(string_view(s), i); }
+  N find_first_of(P s, N i = 0) const noexcept { return __view().find_first_of(s, i); }
+  N find_first_of(P s, N i, N n) const noexcept { return __view().find_first_of(s, i, n); }
+  N find_first_of(C c, N i = 0) const noexcept { return __view().find_first_of(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N find_first_of(const V& s, N i = 0) const noexcept(is_same_v<V, string_view>) {
+    return __view().find_first_of(string_view(s), i);
+  }
+  N find_last_of(const string& s, N i = -1) const noexcept { return __view().find_last_of(string_view(s), i); }
+  N find_last_of(P s, N i = -1) const noexcept { return __view().find_last_of(s, i); }
+  N find_last_of(P s, N i, N n) const noexcept { return __view().find_last_of(s, i, n); }
+  N find_last_of(C c, N i = -1) const noexcept { return __view().find_last_of(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N find_last_of(const V& s, N i = -1) const noexcept(is_same_v<V, string_view>) {
+    return __view().find_last_of(string_view(s), i);
+  }
+  N find_first_not_of(const string& s, N i = 0) const noexcept { return __view().find_first_not_of(string_view(s), i); }
+  N find_first_not_of(P s, N i = 0) const noexcept { return __view().find_first_not_of(s, i); }
+  N find_first_not_of(P s, N i, N n) const noexcept { return __view().find_first_not_of(s, i, n); }
+  N find_first_not_of(C c, N i = 0) const noexcept { return __view().find_first_not_of(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N find_first_not_of(const V& s, N i = 0) const noexcept(is_same_v<V, string_view>) {
+    return __view().find_first_not_of(string_view(s), i);
+  }
+  N find_last_not_of(const string& s, N i = -1) const noexcept { return __view().find_last_not_of(string_view(s), i); }
+  N find_last_not_of(P s, N i = -1) const noexcept { return __view().find_last_not_of(s, i); }
+  N find_last_not_of(P s, N i, N n) const noexcept { return __view().find_last_not_of(s, i, n); }
+  N find_last_not_of(C c, N i = -1) const noexcept { return __view().find_last_not_of(c, i); }
+  template <class V> requires (__ftl_string_source<V>) N find_last_not_of(const V& s, N i = -1) const noexcept(is_same_v<V, string_view>) {
+    return __view().find_last_not_of(string_view(s), i);
+  }
+  bool starts_with(C c) const noexcept { return __view().starts_with(c); }
+  bool starts_with(P p) const noexcept { return __view().starts_with(p); }
+  bool starts_with(string_view s) const noexcept { return __view().starts_with(s); }
+  bool ends_with(C c) const noexcept { return __view().ends_with(c); }
+  bool ends_with(P p) const noexcept { return __view().ends_with(p); }
+  bool ends_with(string_view s) const noexcept { return __view().ends_with(s); }
+  bool contains(C c) const noexcept { return __view().contains(c); }
+  bool contains(P p) const noexcept { return __view().contains(p); }
+  bool contains(string_view s) const noexcept { return __view().contains(s); }
   C* __p;
   long __n, __cap;
   __ftl_string* __r() { return (__ftl_string*)(void*)this; }
-  string_view __v() const { return string_view(*(const string*)(const void*)this); }
+  const string& __s() const { return *(const string*)(const void*)this; }
   unsigned long max_size() const noexcept { return 0x7fffffffffffffffUL / sizeof(C) - 1; }
   allocator<C> get_allocator() const noexcept { return allocator<C>(); }
   unsigned long copy(char* d, unsigned long n, unsigned long pos = 0) const {
-    string_view s = __v();
-    if (pos > s.size()) return 0;
+    __ftl_str_range(pos, __s().size(), "copy");
+    string_view s = __s();
     if (n > s.size() - pos) n = s.size() - pos;
     memcpy(d, s.data() + pos, n);
     return n;
   }
   template <class Op> void resize_and_overwrite(unsigned long n, Op op) {
+    if (n > __s().max_size()) throw length_error("basic_string::_M_create");
     if ((long)n > __ftl_slen(__r())) __ftl_str_reserve(__r(), (long)n);
     long k = (long)static_cast<Op&&>(op)(__ftl_sdata(__r()), static_cast<unsigned long&&>(n));
     if (__r()->cap < 0) __ftl_ssetlen(__r(), k);
@@ -388,18 +638,22 @@ template <class C> struct __ftl_str_members {
     if constexpr (requires { string_view(r.data(), r.size()); }) return __s().assign(string(r.data(), r.size()));
     else return __s().assign(__gather(r));
   }
-  template <class R> C* insert_range(const C* pos, R&& r) {
-    long at = pos - __ftl_sdata(__r());
+  template <class Range> I insert_range(CI pos, Range&& r) {
+    long at = pos.p - __ftl_sdata(__r());
     if constexpr (requires { string_view(r.data(), r.size()); }) __s().insert((unsigned long)at, string(r.data(), r.size()));
     else __s().insert((unsigned long)at, __gather(r));
-    return __ftl_sdata(__r()) + at;
+    return I(__ftl_sdata(__r()) + at);
   }
-  template <class R> string& replace_with_range(const C* a, const C* b, R&& r) {
-    unsigned long at = (unsigned long)(a - __ftl_sdata(__r())), n = (unsigned long)(b - a);
+  template <class Range> string& replace_with_range(CI a, CI b, Range&& r) {
+    unsigned long at = (unsigned long)(a.p - __ftl_sdata(__r())), n = (unsigned long)(b - a);
     if constexpr (requires { string_view(r.data(), r.size()); }) return __s().replace(at, n, string(r.data(), r.size()));
     else return __s().replace(at, n, __gather(r));
   }
 };
+template <class T> void __ftl_reverse_any(__ftl_contig_iter<T> f, __ftl_contig_iter<T> l) {
+  static_assert(!is_const_v<T> || is_move_assignable_v<T>, "reversing requires writable elements");
+  std::reverse(f.p, l.p);
+}
 template <class It> void __ftl_reverse_any(It first, It last) {
   while (first != last) {
     --last;
@@ -477,9 +731,10 @@ inline const error_category& system_category() noexcept {
   static const error_category* c = new (b) __ftl_system_category();
   return *c;
 }
-template <class T> struct is_error_code_enum { static constexpr bool value = false; };
-template <class T> struct is_error_condition_enum { static constexpr bool value = false; };
-template <> struct is_error_condition_enum<errc> { static constexpr bool value = true; };
+enum class io_errc;
+enum class future_errc;
+template <class T> struct is_error_code_enum : bool_constant<is_same_v<T, io_errc> || is_same_v<T, future_errc>> {};
+template <class T> struct is_error_condition_enum : bool_constant<is_same_v<T, errc>> {};
 template <class T> inline constexpr bool is_error_code_enum_v = is_error_code_enum<T>::value;
 template <class T> inline constexpr bool is_error_condition_enum_v = is_error_condition_enum<T>::value;
 //@expand
@@ -537,7 +792,6 @@ class system_error : public runtime_error {
   const error_code& code() const { return __ec; }
 };
 enum class io_errc { stream = 1 };
-template <> struct is_error_code_enum<io_errc> { static constexpr bool value = true; };
 struct __ftl_iostream_category final : error_category {
   const char* name() const noexcept override { return "iostream"; }
   string message(int ev) const override { return ev == 1 ? "iostream error" : "Unknown error"; }
@@ -609,6 +863,18 @@ inline void* __ftl_new_handled(unsigned long n, unsigned long a, bool nothrow) {
     else if (!__ftl_new_handler_nothrow()) return nullptr;
   }
 }
+inline void* __ftl_opnew(unsigned long n) { return __ftl_new_handled(n, 0, false); }
+inline void* __ftl_opnew(unsigned long n, const nothrow_t&) noexcept { return __ftl_new_handled(n, 0, true); }
+inline void* __ftl_opnew(unsigned long n, align_val_t a) { return __ftl_new_handled(n, (unsigned long)a, false); }
+inline void* __ftl_opnew(unsigned long n, align_val_t a, const nothrow_t&) noexcept { return __ftl_new_handled(n, (unsigned long)a, true); }
+inline void* __ftl_opnew(unsigned long, void* p) noexcept { return p; }
+inline void __ftl_opdel(void* p) noexcept { free(p); }
+inline void __ftl_opdel(void* p, unsigned long) noexcept { free(p); }
+inline void __ftl_opdel(void* p, const nothrow_t&) noexcept { free(p); }
+inline void __ftl_opdel(void* p, align_val_t) noexcept { free(p); }
+inline void __ftl_opdel(void* p, unsigned long, align_val_t) noexcept { free(p); }
+inline void __ftl_opdel(void* p, align_val_t, const nothrow_t&) noexcept { free(p); }
+inline void __ftl_opdel(void*, void*) noexcept {}
 inline void* __ftl_new_nothrow_via(void* (*f)(unsigned long), unsigned long n) noexcept {
   try {
     return f(n);
@@ -673,7 +939,9 @@ void __ftl_throw_bad_function_call() { throw bad_function_call(); }
 [[ftl::hooks(rt_callable_manage = __ftl_callable_manage)]];
 void* __ftl_callable_manage(long id, void* obj, int op);
 class type_info;
-[[ftl::hooks(fn_base = __ftl_function_base, fn_id = __id, fn_obj = __obj, fn_x = __x)]];
+[[ftl::hooks(fn_base = __ftl_function_base, fn_ttp = __ftl_function_ttp, fn_move_ttp = __ftl_move_function_ttp, fn_id = __id, fn_obj = __obj, fn_x = __x)]];
+template <class S> struct __ftl_function_ttp;
+template <class S> struct __ftl_move_function_ttp;
 template <class S> struct __ftl_function_base;
 template <class R, class... A> struct __ftl_function_base<R(A...)> {
   using __ftl_relocatable = void;
@@ -1006,13 +1274,16 @@ template <int Op, class M> bool __ftl_seq_relop(const M& a, const M& b) {
 //@section *
 template <class It, class P> It stable_partition(It first, It last, P p) {
   using V = typename iterator_traits<It>::value_type;
-  vector<V> yes, no;
-  for (It i = first; i != last; ++i) {
-    if (p(*i)) yes.push_back(static_cast<V&&>(*i));
-    else no.push_back(static_cast<V&&>(*i));
-  }
+  vector<V> no;
+  no.reserve(std::distance(first, last));
   It out = first;
-  for (long k = 0; k < (long)yes.size(); k++, (void)++out) *out = static_cast<V&&>(yes[k]);
+  for (It i = first; i != last; ++i) {
+    if (!p(*i)) no.push_back(static_cast<V&&>(*i));
+    else {
+      if (out != i) *out = static_cast<V&&>(*i);
+      ++out;
+    }
+  }
   It mid = out;
   for (long k = 0; k < (long)no.size(); k++, (void)++out) *out = static_cast<V&&>(no[k]);
   return mid;
@@ -1029,7 +1300,7 @@ template <class It, class P> It partition(It first, It last, P p) {
         if (first == last) return first;
         if (p(*last)) break;
       }
-      iter_swap(first, last);
+      std::iter_swap(first, last);
       ++first;
     }
   } else {
@@ -1038,7 +1309,7 @@ template <class It, class P> It partition(It first, It last, P p) {
     It scan = first;
     for (++scan; scan != last; ++scan)
       if (p(*scan)) {
-        iter_swap(first, scan);
+        std::iter_swap(first, scan);
         ++first;
       }
     return first;

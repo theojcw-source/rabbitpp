@@ -581,6 +581,11 @@ double erfc(double x) {
   double ax = __builtin_fabs(x), l, h;
   if (x != x) return x + x;
   if (ax < 0x1p-60) return 1 - x;
+  if (ax < 0x1p-5) {
+    double v = x * x, xh = (float)x, xl = x - xh, r = 1 - xh * 0x1.20dd76p+0;
+    double e = ((1 - r) - xh * 0x1.20dd76p+0) - xl * 0x1.20dd76p+0;
+    return r + (e - x * (-0x1.f7ac925dca38bp-25 + 0x1.20dd750429b6dp+0 * v * (-0x1.5555555555555p-2 + v * (0x1.999999999999ap-4 + v * (-0x1.8618618618618p-6 + v * (0x1.2f684bda12f68p-8 + v * (-0x1.8d3018d3018d3p-11)))))));
+  }
   if (ax < 0.5) {
     h = __ftl_erf_near0(x, &l);
     double r = 1 - h;

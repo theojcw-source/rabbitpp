@@ -6,6 +6,8 @@
 
 namespace Ftl::IR {
 
+static bool narrow_pointer(const Type* t) { return target_ptr_size == 4 && t->kind == TypeKind::Ptr; }
+
 // A counted pointer to an object: the host sees the pointer.
 bool host_object(const Type* t) {
     return t->is_struct() && t->sd && t->size == 8 && interner().name(t->sd->name).starts_with("__ftl_strong");
@@ -25,21 +27,25 @@ bool host_callable(const Func* f) {
         && std::ranges::all_of(f->ty->params, fits);
 }
 
-static Function* host_wrapper(Function* f, bool extend = true) {
+static Function* host_wrapper(Function* f, const Type* ft, bool extend = true) {
     Function* w = arena().make<Function>();
     w->name = "__ftl_export." + f->name;
     w->params = f->params, w->ret_ty = f->ret_ty, w->ret_bool = f->ret_bool;
     IRBuilder b(*w, w->new_block());
-    Inst* call = b.make(Op::Call, f->ret_ty);
-    call->callee = f;
+    Vec<Inst*> args;
     for (usize k = 0; k < f->params.size(); ++k) {
         bool narrow = extend && arch_info.arch == Arch::A64
             && f->params[k] == Ty::I32;
-        Inst* arg = w->new_inst(Op::Arg, narrow ? w->params[k] = Ty::I64 : f->params[k]);
+        bool pointer = k < ft->params.size() && narrow_pointer(ft->params[k]);
+        Inst* arg = w->new_inst(Op::Arg, narrow ? w->params[k] = Ty::I64 : pointer ? w->params[k] = Ty::I32 : f->params[k]);
         arg->imm = i64(k);
         w->blocks[0]->insert_at(k, arg);
-        call->ops.push_back(narrow ? b.make(Op::Trunc, Ty::I32, {arg}) : arg);
+        args.push_back(narrow ? b.make(Op::Trunc, Ty::I32, {arg}) : pointer ? b.make(Op::ZExt, Ty::I64, {arg}) : arg);
     }
+    Inst* call = b.make(Op::Call, f->ret_ty);
+    call->callee = f;
+    for (Inst* arg : args) call->ops.push_back(arg);
+    if (narrow_pointer(ft->base)) w->ret_ty = Ty::I32, call = b.make(Op::Trunc, Ty::I32, {call});
     if (f->ret_ty == Ty::None) b.make(Op::Ret, Ty::None);
     else b.make(Op::Ret, Ty::None, {call});
     return w;
@@ -118,22 +124,25 @@ void lower_host_names(const Program& prog, Module& mod, Function* (*irf_of)(cons
             }
             mod.host_imports[target] = {names[0] ? text(names[0]) : String("env"),
                                         names[1] ? text(names[1]) : irf->name};
+            for (usize k = 0; k < f->ty->params.size(); ++k)
+                if (narrow_pointer(f->ty->params[k])) irf->params[k] = Ty::I32;
+            if (narrow_pointer(f->ty->base)) irf->ret_ty = Ty::I32;
         }
         if (f->body && names[2]) {
-            Function* w = host_wrapper(irf);
+            Function* w = host_wrapper(irf, f->ty);
             mod.funcs.push_back(w);
             mod.host_exports.push_back({w, text(names[2])});
         }
     }
     if constexpr (target_os_macos) {
         for (const String& l : prog.host_libraries) mod.host_libraries.push_back(l);
-        for (const Func* f : prog.func_ids) {
+        for (const Func* f : prog.fn_by_id) {
             Module::HostAbi& abi = mod.host_callbacks.emplace_back();
             Function* irf = prog.host_calls_back && host_callable(f) ? irf_of(f) : nullptr;
             if (!irf) {
                 continue;
             }
-            abi.target = host_wrapper(irf, false);
+            abi.target = host_wrapper(irf, f->ty, false);
             mod.funcs.push_back(abi.target);
             const bool sret = f->ty->base->is_struct();
             if (sret) abi.ret = host_value(f->ty->base);

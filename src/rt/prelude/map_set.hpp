@@ -30,11 +30,11 @@ template <bool mv, class K> inline void __ftl_node_key(void* nd, long sz, void* 
   if constexpr (mv && !is_move_constructible_v<K>) {
     __builtin_unreachable();
   } else if constexpr (mv ? is_nothrow_move_constructible_v<K> : is_nothrow_copy_constructible_v<K>) {
-    if constexpr (mv) new (dst) K(move(*const_cast<K*>(&k)));
+    if constexpr (mv) new (dst) K(std::move(*const_cast<K*>(&k)));
     else new (dst) K(k);
   } else {
     __ftl_node_guard g{(char*)nd, sz};
-    if constexpr (mv) new (dst) K(move(*const_cast<K*>(&k)));
+    if constexpr (mv) new (dst) K(std::move(*const_cast<K*>(&k)));
     else new (dst) K(k);
     g.p = nullptr;
   }
@@ -798,8 +798,8 @@ struct __ftl_assoc {
     bool added = t.n != before;
     if constexpr (!__set) {
       if (added) {
-        if constexpr (is_nothrow_move_constructible_v<V>) new (&nd->kv.second) V(move(v.second));
-        else t.make_value(nd, move(v.second));
+        if constexpr (is_nothrow_move_constructible_v<V>) new (&nd->kv.second) V(std::move(v.second));
+        else t.make_value(nd, std::move(v.second));
       }
     }
     return pair<I, bool>(mk(nd), added);
@@ -904,7 +904,13 @@ struct __ftl_assoc {
   __ftl_rev_it<CI> crbegin() const requires(__ord) { return rbegin(); }
   __ftl_rev_it<CI> crend() const requires(__ord) { return rend(); }
   static constexpr bool __transp = requires { typename C::is_transparent; } && (__ord || requires { typename E::is_transparent; });
-  template <class Q> static constexpr bool __key_like = is_same_v<Q, K> || __transp || (!__ord && is_convertible_v<const Q&, K>);
+  template <class Q> static constexpr bool __is_key_like() {
+    if constexpr (is_same_v<Q, K> || __transp) return true;
+    else if constexpr (__ord) return false;
+    else if constexpr (Core::template __chars_probe<Q>) return is_convertible_v<const Q&, K>;
+    else return false;
+  }
+  template <class Q> static constexpr bool __key_like = __is_key_like<Q>();
   template <class Q> requires(__key_like<Q>) I find(const Q& k) {
     if constexpr (!__ord) return mk(t.__findq(k));
     else {
@@ -1261,10 +1267,10 @@ struct __ftl_assoc {
   X(initializer_list<value_type> il, const Cmp& c, const allocator_type&) : X(il, c) {}                                \
   X(const X& o, const type_identity_t<allocator_type>&) : X(o) {}                                                      \
   X(X&& o, const type_identity_t<allocator_type>&) : X(static_cast<X&&>(o)) {}                                         \
-  template <class R> X(from_range_t, R&& r, const allocator_type&) : X(from_range, static_cast<R&&>(r)) {}             \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const allocator_type&) : X(from_range, static_cast<R&&>(r)) {}             \
   template <class It> X(It f, It l) { this->__put_range(f, l); }                                                       \
   template <class It> X(It f, It l, const Cmp& c) : B(c) { this->__put_range(f, l); }                                  \
-  template <class R> X(from_range_t, R&& r, const Cmp& c = Cmp()) : B(c) {                                             \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const Cmp& c = Cmp()) : B(c) {                                             \
     this->__put_range(__ftl_rb(r), __ftl_re(r));                                                                       \
   }                                                                                                                    \
   X& operator=(initializer_list<value_type> il) { \
@@ -1873,8 +1879,8 @@ struct __ftl_oalloc : __ftl_assoc<K, V, Tr, I, CI, M, S, C> {
   explicit X(const Al& a) : B(Cmp(), a) {}                                                                             \
   template <class It> X(It f, It l, const Cmp& c = Cmp(), const Al& a = Al()) : B(c, a) { this->__put_range(f, l); }   \
   template <class It> X(It f, It l, const Al& a) : B(Cmp(), a) { this->__put_range(f, l); }                            \
-  template <class R> X(from_range_t, R&& r, const Cmp& c = Cmp(), const Al& a = Al()) : B(c, a) { this->insert_range(r); } \
-  template <class R> X(from_range_t, R&& r, const Al& a) : B(Cmp(), a) { this->insert_range(r); }                      \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const Cmp& c = Cmp(), const Al& a = Al()) : B(c, a) { this->insert_range(r); } \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const Al& a) : B(Cmp(), a) { this->insert_range(r); }                      \
   X(initializer_list<value_type> il, const Cmp& c = Cmp(), const Al& a = Al()) : B(c, a) {                             \
     this->__put_range(il.begin(), il.end());                                                                           \
   }                                                                                                                    \

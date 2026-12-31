@@ -125,7 +125,8 @@ static u32 vector_object_align(const Type* t, u64 isa = target_isa_bits, int dep
 bool flatten_ret(Type* t, u32 off, SmallVec<Function::RetPiece, 2>& out, u32 limit) {
     if (t->is_struct()) {
         const StructDef* sd = t->sd;
-        if (!sd || sd->dtor || sd->polymorphic || !sd->vbases.empty()) return false;
+        if (!sd || sd->polymorphic || !sd->vbases.empty()) return false;
+        if ((sd->dtor && !sd->dtor->defaulted) || sd->sm.del(SmCopyCtor)) return false;
         if (sd->is_union) {
             UnionScalar one;
             for (const Field& fl : sd->fields) {
@@ -391,6 +392,7 @@ class Lowerer {
         for (Var* g : prog.globals) {
             Global& gl = mod.globals.emplace_back();
             gl.name = String(interner().name(g->name));
+            if (g->own_name && gl.name == "environ") gl.name += '.';
             if (!g->cdata().empty()) gl.data = std::move(g->data());
             gl.size = u32(max<usize>(g->ty->size, gl.data.size()));
             u32 by_size = gl.size >= 64 ? 64 : gl.size >= 16 ? 16 : 1;
@@ -472,16 +474,29 @@ class Lowerer {
         lower_host_names(prog, mod,
                          [](const Func* f) { return f->lower_node ? LowerShared::node_of(f).irf : nullptr; });
 #endif
+        for (auto [address, f] : prog.callbacks)
+            if (address->lower_node && f->lower_node)
+                mod.callbacks.push_back({LowerShared::node_of(address).irf, LowerShared::node_of(f).irf});
+        auto elsewhere = [&](Function* f) {
+            return mod.host_imports.contains(f) || mod.host_abis.contains(f) || mod.host_address == f || any_of(mod.callbacks, [&](const auto& c) { return c.first == f; });
+        };
         if (prog.large_strings) [[unlikely]]
             for (usize k = 0; k < mod.strings.size(); ++k)
                 if (mod.strings[k].capacity() >= Program::large_string && !mod.string_used[k])
                     String().swap(mod.strings[k]);
         if (!undefined_vars.empty() && opts.link) report_undefined_vars(undefined_vars);
+        UnorderedSet<const Func*> uncallable;
+        if (!undefined.empty()) uncallable = never_taken(sh, mod, seen, undefined);
         for (auto [g, u] : undefined) {
             Function* irf = LowerShared::node_of(g).irf;
+            if (uncallable.contains(g) && !elsewhere(irf)) {
+                trap_body(irf);
+                mod.funcs.push_back(irf);
+                continue;
+            }
             irf->undefined = true;
             if (g->runtime && target_host_function(irf->name)) continue;
-            if (mod.host_imports.contains(irf) || mod.host_abis.contains(irf) || mod.host_address == irf) continue;
+            if (elsewhere(irf)) continue;
             opts.undefined->push_back({g, u, irf});
         }
         if (opts.debug) {
@@ -552,7 +567,67 @@ class Lowerer {
             return l;
         return SrcLoc{l.line, u32(k + 1)};
     }
+    static bool calls_by_id(const Func* f) { return f->dispatcher || f->fp_thunk || f->fp_wide; }
+
+    static UnorderedSet<const Func*> never_taken(LowerShared& sh, const Module& mod, const Vec<u8>& seen,
+                                                 const Vec<Pair<Func*, Func*>>& undefined) {
+        UnorderedSet<const Func*> out;
+        UnorderedMap<i64, const Func*> ids;
+        const Program& prog = sh.prog;
+        for (auto [g, u] : undefined)
+            if (!g->runtime && !g->hidden && !(g->attrs & FnAttr::Weak) && u && calls_by_id(u))
+                out.insert(g);
+        if (out.empty()) return out;
+        UnorderedSet<const Func*> reached;
+        for (usize nd = 0; nd < seen.size(); ++nd)
+            if (const Func* f = sh.node[nd].f; seen[nd] && f->body && !calls_by_id(f)) {
+                reached.insert(f);
+                for (u32 to : sh.node[nd].refs->nodes) out.erase(sh.node[to].f);
+            }
+        auto idle = [&](const Func* g) {
+            auto it = prog.fn_takers.find(g);
+            return it != prog.fn_takers.end() && std::all_of(it->second.begin(), it->second.end(), [&](const Func* f) {
+                return f && f->body && !f->referenced && !f->address_used && !reached.contains(f);
+            });
+        };
+        for (usize k = 0; k < prog.fn_by_id.size(); ++k)
+            if (out.contains(prog.fn_by_id[k]) && !idle(prog.fn_by_id[k])) ids[prog.first_fn_id + i64(k)] = prog.fn_by_id[k];
+        auto taken = [&](i64 v) {
+            if (auto it = ids.find(v); it != ids.end()) out.erase(it->second), ids.erase(it);
+        };
+        for (const Function* f : mod.funcs) {
+            if (ids.empty()) break;
+            if (f->dispatch_arg >= 0 || f->fnptr_thunk) continue;
+            for (const Inst* i : insts_of(*f))
+                if (i->op == Op::Const) taken(i->imm);
+        }
+        auto scan = [&](const auto& data) {
+            for (usize at = 0; at + 4 <= data.size() && !ids.empty(); ++at) {
+                u32 v;
+                std::memcpy(&v, data.data() + at, 4);
+                taken(i64(v));
+            }
+        };
+        for (const Var* g : prog.globals) scan(g->cdata());
+        for (const auto& g : mod.globals) scan(g.data);
+        for (const String& s : mod.strings) scan(s);
+        return out;
+    }
+
+    static void trap_body(Function* f) {
+        Block* b = f->new_block();
+        auto add = [&](Op op, Ty ty) {
+            Inst* i = f->new_inst(op, ty);
+            i->block = b;
+            b->insts.push_back(i);
+            return i;
+        };
+        add(Op::Syscall, Ty::I64)->imm = asm_imm(AsmOp::Trap);
+        add(Op::Unreachable, Ty::None);
+    }
+
     [[noreturn]] static void report_undefined_vars(const Vec<Pair<const Var*, Func*>>& uses) {
+        if (undefined_vars_hook) undefined_vars_hook();
         UnorderedSet<const Var*> said;
         for (auto [v, user] : uses) {
             if (diag_error_limit_reached()) break;
@@ -566,13 +641,13 @@ class Lowerer {
     }
     static void report_one_undefined(Program& prog, Func* g, Func* user, const Vec<String>* units) {
         if (diag_error_limit_reached()) return;
-        String sig = Types::signature(g);
+        String sig = Types::signature(g, true);
         StringView name = interner().name(g->name);
         const Expr* use = user && !user->runtime ? use_in(user->body, g) : nullptr;
         if (use && !use->loc.line) use = nullptr;
         if (const AbsentFacility* what = g->runtime || !g->cls ? absent_facility(name) : nullptr)
             fatal_absent(use ? name_loc(use->loc, g) : SrcLoc{}, name, *what,
-                         user && user->runtime ? Types::signature(user).c_str() : nullptr);
+                         user && user->runtime ? Types::signature(user, true).c_str() : nullptr);
         Func* best = nullptr;
         auto dist = [&](const Func* f) {
             return std::abs(long(f->ty->params.size()) - long(g->ty->params.size()));
@@ -595,7 +670,7 @@ class Lowerer {
                     }
         }
         if (best) {
-            String bsig = Types::signature(best);
+            String bsig = Types::signature(best, true);
             SrcLoc def = best->def_loc.line ? best->def_loc : best->loc;
             if (bsig == sig)
                 diag_help(
@@ -610,7 +685,7 @@ class Lowerer {
         if (!best && !g->runtime && dot != StringView::npos && file.substr(dot + 1).starts_with('h'))
             diag_help("if a library defines it, add the library's sources to the command (FTLC does not link prebuilt "
                       "libraries)");
-        if (use) diag_secondary(name_loc(use->loc, g), 0, "used here, in '{}'", Types::signature(user));
+        if (use) diag_secondary(name_loc(use->loc, g), 0, "used here, in '{}'", Types::signature(user, true));
         if (units && !units->empty()) {
             String list;
             for (usize k = 0; k < units->size() && k < 4; ++k) list += (k ? ", " : "") + (*units)[k];
@@ -2956,6 +3031,7 @@ class Lowerer {
                     i->imm = fp_to_u64;
                     return i;
                 }
+            i->nsw = tt == Ty::I32;
             if (tt == Ty::I64 && to->is_unsigned()) {
                 Inst* hi = emit(Op::FToSI, Ty::I64, {emit(Op::FSub, Ty::F64, {v, fconst(9223372036854775808.0)})});
                 Inst* big = emit(Op::Sar, Ty::I64, {i, iconst(63, Ty::I64)});
@@ -3244,7 +3320,8 @@ class Lowerer {
                 f_->calls_vec_alloc |= callee->vec_alloc;
                 Inst* c = mark_narrow(f_->new_inst(Op::Call, callee->ret_ty), e->fn->ty->base);
                 if (e->bit_offset == Expr::musttail_call) [[unlikely]] mark_musttail(*f_, c, e->loc);
-                if (callee->is_runtime && callee->name == "__ftl_fnptr_raw")
+                bool raw_call = callee->is_runtime && callee->name.starts_with("__ftl_fnptr_raw");
+                if (raw_call)
                     c->ty = e->ty->kind == TypeKind::Void ? Ty::None : abi_ty(e->ty);
                 bool checked = e->b && prog_.exc_active && e->fn->may_throw && handlers();
                 Inst *ret_dst = nullptr, *ret_tmp = nullptr;
@@ -3295,8 +3372,11 @@ class Lowerer {
                         ret_dst = v;
                         v = ret_tmp = new_alloca(e->fn->ty->base->size, e->fn->ty->base->align);
                     }
-                    if (k < callee->params.size() && callee->params[k] == Ty::F32 && v->ty == Ty::F64)
+                    bool f32 = k < callee->params.size() ? callee->params[k] == Ty::F32
+                        : a->ty->kind == TypeKind::Float && callee->is_runtime && callee->name == "__ftl_fnptr_raw";
+                    if (f32 && v->ty == Ty::F64)
                         v = to_f32(v);
+                    if (raw_call && k && v->ty == Ty::F64 && a->ty->is_float() && a->ty->size == 4) v = to_f32(v);
                     c->ops.push_back(v);
                 }
                 for (usize k = c->ops.size(); e->fn->link && k < callee->params.size(); ++k)
@@ -3478,30 +3558,12 @@ class Lowerer {
             if (has_side_effects(x)) return true;
         return has_side_effects(e->a) || has_side_effects(e->b) || has_side_effects(e->third());
     }
-    static bool scalar_temporaries_only(const Expr* e) {
-        if (!e) return true;
-        switch (e->kind) {
-            case ExprKind::StmtExpr:
-            case ExprKind::InitList: return false;
-            case ExprKind::Call:
-                if (e->ty->is_aggregate() || (e->fn && (e->fn->is_ctor || e->fn->ty->base->is_aggregate())))
-                    return false;
-                break;
-            case ExprKind::Assign:
-            case ExprKind::Cond:
-                if (e->ty->is_aggregate()) return false;
-                break;
-            default: break;
-        }
-        for (const Expr* x : e->cargs())
-            if (!scalar_temporaries_only(x)) return false;
-        return scalar_temporaries_only(e->a) && (e->kind == ExprKind::Call || scalar_temporaries_only(e->b))
-            && scalar_temporaries_only(e->third());
-    }
 
     Inst* conditional_value(Expr* e) {
         Ty ty = value_ty(e->ty);
         if (e->ty->kind == TypeKind::Void) ty = Ty::None;
+        if (e->kind == ExprKind::Cond && e->eager_select)
+            return emit(Op::Select, ty, {value(e->a), value(e->b), value(e->c)});
         if (e->kind == ExprKind::Cond && (ty == Ty::I32 || ty == Ty::I64) && e->b->kind == ExprKind::Int
             && e->c->kind == ExprKind::Int && e->a->kind == ExprKind::Var && !e->a->ty->is_float() && in_loop_cond_) {
             return emit(Op::Select, ty, {zero_test(value(e->a)),iconst(e->b->ival, ty), iconst(e->c->ival, ty)});
@@ -3548,6 +3610,22 @@ Module lower(Program& prog, const LowerOptions& opts) { return Lowerer::run(prog
 void report_undefined(Program& prog, const Vec<UndefinedUse>& undefined, const Vec<String>* units) {
     for (const UndefinedUse& u : undefined) Lowerer::report_one_undefined(prog, u.fn, u.user, units);
     diag_finish();
+}
+
+int sysv_words(Type* t, char* w) {
+    using enum SysvClass;
+    if (!t->is_struct() || !t->size) return -1;
+    if (t->size > 16) return t->align > 16 ? -1 : 0;
+    SysvClass cls[2] = {None, None};
+    sysv_classify(t, 0, cls);
+    int n = t->size > 8 ? 2 : 1;
+    for (int k = 0; k < n; ++k)
+        if (cls[k] == Memory) return 0;
+    for (int k = 0; k < n; ++k) {
+        if (cls[k] != Integer && cls[k] != Sse) return -1;
+        w[k] = cls[k] == Integer ? 'i' : 's';
+    }
+    return n;
 }
 
 }

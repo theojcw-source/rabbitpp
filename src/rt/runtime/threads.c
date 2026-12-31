@@ -13,10 +13,17 @@ long __ftl_futex_wait_ns(volatile void* a, int v, long ns);
 void __ftl_futex_wake(volatile void* a, int n);
 long __ftl_now_ns(void) {
   long ts[2];
+#if defined(__APPLE__)
+  __ftl_clock_gettime(4, ts);
+#else
   __ftl_clock_gettime(1, ts);
+#endif
   return ts[0] * 1000000000 + ts[1];
 }
-void* __ftl_self_tp(void) { return (void*)__builtin_ftl_asm(19); }
+void* __ftl_self_tp(void) {
+  if (__builtin_ftl_glibc_bridge()) return __builtin_ftl_glibc_bridge_self();
+  return (void*)__builtin_ftl_asm(19);
+}
 int sched_yield(void);
 void __ftl_mutex_lock_slow(int* m) {
   for (int spin = 0; spin < 100; spin++) {
@@ -47,19 +54,20 @@ long __ftl_cond_sleep(long* c, long* node, long ns) {
   int v;
   while ((v = __FTL_LOAD4(w)) != 1) {
     long left = ns > 0 ? end - __ftl_now_ns() : 0;
-    if (ns < 0 || v) __ftl_futex_wait(w, v);
-    else if (left > 0) __ftl_futex_wait_ns(w, v, left);
+    if (v == 2 || (!v && ns < 0)) __ftl_futex_wait(w, v);
+    else if (!v && left > 0) __ftl_futex_wait_ns(w, v, left);
     else {
       __ftl_mutex_lock((int*)c);
-      int timed = __FTL_LOAD4(w) == 0;
-      if (timed) {
+      int state = __FTL_LOAD4(w);
+      if (state == 0 || state == 3) {
         if (n->prev) n->prev->next = n->next;
         else c[1] = (long)n->next;
         if (n->next) n->next->prev = n->prev;
         else c[2] = (long)n->prev;
       }
       __ftl_mutex_unlock((int*)c);
-      if (timed) return -110;
+      if (state == 3) return -125;
+      if (state == 0) return -110;
     }
   }
   return 0;
@@ -82,7 +90,7 @@ void __ftl_cond_notify(long* c, int all) {
     if (last->next) last->next->prev = 0;
     else c[2] = 0;
     for (__ftl_cw* p = n;; p = p->next) {
-      p->state = 2;
+      __FTL_STORE4(&p->state, 2);
       if (p == last) break;
     }
   }
@@ -184,6 +192,11 @@ struct __ftl_thread {
   long map_size;
   struct __ftl_thread* next_dead;
   unsigned long sigmask;
+#if defined(__linux__)
+  long stack_top, stack_size;
+  int cancel_lock, cancel_pending;
+  int* cancel_wait;
+#endif
 };
 __thread struct __ftl_thread* __ftl_self_thread;
 struct __ftl_thread __ftl_main_thread = {-1};
@@ -391,10 +404,10 @@ void __ftl_fork_after(int child) {
     __ftl_out_mu = 0;
     __ftl_tid = 0;
     __ftl_par_workers = -1, __ftl_par_users = 0, __ftl_par_lock = 0, __ftl_par_cur = 0;
-    extern struct __ftl_flock { int owner, depth, waiters; } __ftl_flocks[257];
+    extern struct __ftl_flock { int owner, depth, waiters; } __ftl_flocks[__FTL_STREAMS + 1];
     memset(__ftl_flocks, 0, sizeof __ftl_flocks);
     if (__ftl_threaded)
-      for (int i = 0; i < 256; i++) __ftl_files[i].wmu = 0;
+      for (int i = 0; i < __FTL_STREAMS; i++) __ftl_files[i].wmu = 0;
     __ftl_exit_mu = 0;
   } else {
     __ftl_mutex_unlock(&__ftl_tz_mu);
@@ -408,10 +421,19 @@ void __ftl_fork_after(int child) {
     if (f) f();
   }
 }
+#if defined(__linux__)
+struct __ftl_thread* __ftl_thread_create_stack(void* (*fn)(void*), void* arg, long stack, unsigned long* out, long top);
+#endif
 extern pthread_attr_t __ftl_default_attr;
 int pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*f)(void*), void* arg) {
   if (a && (unsigned long)a->__stack > (1UL << 62)) return 22;
-  struct __ftl_thread* h = __ftl_thread_create(f, arg, a && a->__stack ? a->__stack : __ftl_default_attr.__stack, t);
+  long stack = a && a->__stack ? a->__stack : __ftl_default_attr.__stack;
+  struct __ftl_thread* h;
+#if defined(__linux__)
+  if (a && a->__r[1]) h = __ftl_thread_create_stack(f, arg, stack, t, a->__r[1]);
+  else
+#endif
+    h = __ftl_thread_create(f, arg, stack, t);
   if (!h) return 11;
   if (a && a->__detach) __ftl_thread_detach(h);
   return 0;
@@ -574,7 +596,17 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t* a) {
   if (h == &__ftl_main_thread) {
     a->__r[0] = 0;
     __ftl_main_stack(&lo, &hi);
-  } else lo = (long)h->map + 4096, hi = (long)h->map + h->map_size;
+  }
+#if defined(__linux__)
+  else if (h->stack_top) {
+    a->__r[0] = 0;
+    a->__r[1] = h->stack_top;
+    a->__stack = h->stack_size;
+    return 0;
+  }
+#endif
+  else if (__builtin_ftl_glibc_bridge()) __builtin_ftl_glibc_bridge_stack(h, &lo, &hi);
+  else lo = (long)h->map + 4096, hi = (long)h->map + h->map_size;
   a->__stack = hi > lo ? hi - lo : __ftl_thread_stack;
   a->__r[1] = lo + a->__stack;
   return 0;
@@ -596,7 +628,20 @@ int pthread_setconcurrency(int n) {
   __ftl_concurrency = n;
   return 0;
 }
-int pthread_cancel(pthread_t t) { return 38; }
+int pthread_cancel(pthread_t t) {
+#if defined(__linux__)
+  struct __ftl_thread* h = (struct __ftl_thread*)t;
+  if (!h) return 3;
+  __ftl_mutex_lock(&h->cancel_lock);
+  __FTL_STORE4(&h->cancel_pending, 1);
+  if (h->cancel_wait && __FTL_CAS4(h->cancel_wait, 0, 3) == 0)
+    __ftl_futex_wake(h->cancel_wait, 1);
+  __ftl_mutex_unlock(&h->cancel_lock);
+  return 0;
+#else
+  return 38;
+#endif
+}
 __thread int __ftl_cancel_state;
 __thread int __ftl_cancel_type;
 int pthread_setcancelstate(int s, int* old) {
@@ -611,7 +656,15 @@ int pthread_setcanceltype(int s, int* old) {
   __ftl_cancel_type = s;
   return 0;
 }
-void pthread_testcancel(void) {}
+void pthread_testcancel(void) {
+#if defined(__linux__)
+  struct __ftl_thread* h = __FTL_HANDLE(__ftl_self_thread);
+  if (!__ftl_cancel_state && __FTL_LOAD4(&h->cancel_pending)) {
+    __ftl_cancel_state = 1;
+    pthread_exit((void*)-1L);
+  }
+#endif
+}
 typedef struct { void (*__f)(void*); void* __a; } __ftl_cleanup_t;
 __thread __ftl_cleanup_t __ftl_cleanups[32];
 __thread int __ftl_cleanup_n;
@@ -631,6 +684,7 @@ void __ftl_cleanup_unwind(void) {
 }
 int pthread_yield(void) { return sched_yield(); }
 int __ftl_thread_tid(pthread_t t) {
+  if (__builtin_ftl_glibc_bridge() && t != (pthread_t)&__ftl_main_thread) return __builtin_ftl_glibc_bridge_tid((struct __ftl_thread*)t);
   if (t != (pthread_t)&__ftl_main_thread) return ((struct __ftl_thread*)t)->tid;
   return __FTL_LOAD4(&__ftl_main_thread.tid) ? (int)__builtin_syscall(__FTL_NR_getpid) : 0;
 }
@@ -801,18 +855,40 @@ int pthread_cond_broadcast(pthread_cond_t* c) {
   else __ftl_cond_notify(c->__c, 1);
   return 0;
 }
-static long __ftl_pthread_cond_wait_ns(pthread_cond_t* c, pthread_mutex_t* m, long ns) {
+static long __ftl_pthread_cond_wait_ns(pthread_cond_t* c, pthread_mutex_t* m, long ns, int cancelable) {
+#if defined(__linux__)
+  if (cancelable) pthread_testcancel();
+#endif
   long owner = m->__owner;
   int count = m->__count;
   m->__owner = 0;
-  long r = c->__clock & 256 ? __ftl_pcond_wait_ns((int*)c->__r, &m->__lock, ns)
-                            : __ftl_cond_wait_ns(c->__c, &m->__lock, ns);
+  long r;
+#if defined(__linux__)
+  if (cancelable && !__ftl_cancel_state && !(c->__clock & 256)) {
+    struct __ftl_thread* h = __FTL_HANDLE(__ftl_self_thread);
+    long node[3];
+    __ftl_cond_enter(c->__c, node);
+    __ftl_mutex_lock(&h->cancel_lock);
+    h->cancel_wait = &((__ftl_cw*)node)->state;
+    if (__FTL_LOAD4(&h->cancel_pending)) __FTL_CAS4(h->cancel_wait, 0, 3);
+    __ftl_mutex_unlock(&h->cancel_lock);
+    __ftl_mutex_unlock(&m->__lock);
+    r = __ftl_cond_sleep(c->__c, node, ns);
+    __ftl_mutex_lock(&h->cancel_lock);
+    h->cancel_wait = 0;
+    __ftl_mutex_unlock(&h->cancel_lock);
+    __ftl_mutex_lock(&m->__lock);
+  } else
+#endif
+    r = c->__clock & 256 ? __ftl_pcond_wait_ns((int*)c->__r, &m->__lock, ns)
+                          : __ftl_cond_wait_ns(c->__c, &m->__lock, ns);
   m->__owner = owner;
   m->__count = count;
+  if (r == -125) pthread_testcancel();
   return r;
 }
 int pthread_cond_wait(pthread_cond_t* c, pthread_mutex_t* m) {
-  __ftl_pthread_cond_wait_ns(c, m, -1);
+  __ftl_pthread_cond_wait_ns(c, m, -1, 1);
   return 0;
 }
 long __ftl_clock_rel_ns(long clk, long sec, long nsec) {
@@ -825,11 +901,14 @@ long __ftl_clock_rel_ns(long clk, long sec, long nsec) {
   long d = (sec - ts[0]) * 1000000000 + (nsec - ts[1]);
   return d > 0 ? d : 0;
 }
-int pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int clk, const void* abstime) {
+static int __ftl_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int clk, const void* abstime, int cancelable) {
   const long* t = (const long*)abstime;
   long ns = __ftl_clock_rel_ns(clk, t[0], t[1]);
   if (ns < 0) return 22;
-  return __ftl_pthread_cond_wait_ns(c, m, ns) == -110 ? 110 : 0;
+  return __ftl_pthread_cond_wait_ns(c, m, ns, cancelable) == -110 ? 110 : 0;
+}
+int pthread_cond_clockwait(pthread_cond_t* c, pthread_mutex_t* m, int clk, const void* abstime) {
+  return __ftl_cond_clockwait(c, m, clk, abstime, 1);
 }
 int pthread_cond_timedwait(pthread_cond_t* c, pthread_mutex_t* m, const void* abstime) {
   return pthread_cond_clockwait(c, m, (int)c->__clock & 0xff, abstime);
@@ -880,7 +959,7 @@ int pthread_rwlock_rdlock(pthread_rwlock_t* l) {
   pthread_mutex_lock(&l->__m);
   while (__FTL_RD_BLOCKED(l)) {
     if (__ftl_rw_self(l)) return pthread_mutex_unlock(&l->__m), 35;
-    pthread_cond_wait(&l->__c, &l->__m);
+    __ftl_pthread_cond_wait_ns(&l->__c, &l->__m, -1, 0);
   }
   l->__readers++;
   pthread_mutex_unlock(&l->__m);
@@ -891,7 +970,7 @@ int pthread_rwlock_wrlock(pthread_rwlock_t* l) {
   l->__wwait++;
   while (l->__writer || l->__readers) {
     if (__ftl_rw_self(l)) return l->__wwait--, pthread_mutex_unlock(&l->__m), 35;
-    pthread_cond_wait(&l->__c, &l->__m);
+    __ftl_pthread_cond_wait_ns(&l->__c, &l->__m, -1, 0);
   }
   l->__wwait--;
   l->__writer = __ftl_gettid();
@@ -902,7 +981,7 @@ int pthread_rwlock_clockrdlock(pthread_rwlock_t* l, int clk, const void* abstime
   int r = 0;
   pthread_mutex_lock(&l->__m);
   while (__FTL_RD_BLOCKED(l) && r == 0)
-    if (!(r = __FTL_RW_SELF_TIMED(l, clk, (const long*)abstime))) r = pthread_cond_clockwait(&l->__c, &l->__m, clk, abstime);
+    if (!(r = __FTL_RW_SELF_TIMED(l, clk, (const long*)abstime))) r = __ftl_cond_clockwait(&l->__c, &l->__m, clk, abstime, 0);
   if (!__FTL_RD_BLOCKED(l)) l->__readers++, r = 0;
   pthread_mutex_unlock(&l->__m);
   return r;
@@ -912,7 +991,7 @@ int pthread_rwlock_clockwrlock(pthread_rwlock_t* l, int clk, const void* abstime
   pthread_mutex_lock(&l->__m);
   l->__wwait++;
   while ((l->__writer || l->__readers) && r == 0)
-    if (!(r = __FTL_RW_SELF_TIMED(l, clk, (const long*)abstime))) r = pthread_cond_clockwait(&l->__c, &l->__m, clk, abstime);
+    if (!(r = __FTL_RW_SELF_TIMED(l, clk, (const long*)abstime))) r = __ftl_cond_clockwait(&l->__c, &l->__m, clk, abstime, 0);
   l->__wwait--;
   if (!l->__writer && !l->__readers) l->__writer = __ftl_gettid(), r = 0;
   pthread_mutex_unlock(&l->__m);
@@ -975,7 +1054,7 @@ int pthread_barrier_wait(pthread_barrier_t* b) {
     __FTL_XADD4(&b->__inside, -1);
     return -1;
   }
-  while (ph == b->__phase) pthread_cond_wait(&b->__c, &b->__m);
+  while (ph == b->__phase) __ftl_pthread_cond_wait_ns(&b->__c, &b->__m, -1, 0);
   pthread_mutex_unlock(&b->__m);
   __FTL_XADD4(&b->__inside, -1);
   return 0;

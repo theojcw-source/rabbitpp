@@ -58,7 +58,12 @@ static double __ftl_exp_special(double tmp, unsigned long long sbits, unsigned l
     return FMA(sc.d, tmp, sc.d);                                                                     \
   }
 __FTL_EXP_CORE(__ftl_exp_hw, __builtin_ftl_fma)
-__FTL_EXP_CORE(__ftl_exp_sw, __FTL_SW_FMA)
+#if defined(__wasm__)
+#define __FTL_WFMA __FTL_SW_FMA
+#else
+#define __FTL_WFMA __builtin_fma
+#endif
+__FTL_EXP_CORE(__ftl_exp_sw, __FTL_WFMA)
 double exp2(double x) {
   union { double d; unsigned long long u; } b = {x}, kb, tl, sc;
   unsigned abstop = (unsigned)(b.u >> 52) & 0x7ff;
@@ -87,7 +92,7 @@ double exp2(double x) {
   return sc.d + sc.d * tmp;
 }
 //@expand
-#define __FTL_LOG_CORE(name, FMA)                                                                \
+#define __FTL_LOG_CORE(name, FMA, RFMA)                                                          \
   static double name(double x) {                                                                    \
     union { double d; unsigned long long u; } b = {x}, zb;                                          \
     unsigned long long ix = b.u;                                                                    \
@@ -116,7 +121,7 @@ double exp2(double x) {
     int i = (int)((tmp >> 45) % 128);                                                               \
     double kd = (double)((long long)tmp >> 52);                                                     \
     zb.u = ix - (tmp & 0xfffULL << 52);                                                             \
-    double r = FMA(zb.d, T[2 * i], -1.0);                                                           \
+    double r = RFMA(zb.d, T[2 * i], -1.0);                                                          \
     double w = FMA(kd, 0x1.62e42fefa3800p-1, T[2 * i + 1]), hi = w + r;                             \
     double lo = FMA(kd, 0x1.ef35793c76730p-45, w - hi + r), r2 = r * r;                             \
     double p = FMA(r2, FMA(r, -0x1.55575e506c89fp-3, 0x1.999b324f10111p-3), FMA(r, -0x1.fffffffeb459p-3, 0x1.555555551305bp-2)); \
@@ -191,8 +196,8 @@ static const double* __ftl_log_tab(void) {
   };
   return t;
 }
-__FTL_LOG_CORE(__ftl_log_hw, __builtin_ftl_fma)
-__FTL_LOG_CORE(__ftl_log_sw, __FTL_SW_FMA)
+__FTL_LOG_CORE(__ftl_log_hw, __builtin_ftl_fma, __builtin_ftl_fma)
+__FTL_LOG_CORE(__ftl_log_sw, __FTL_WFMA, __FTL_SW_FMA)
 static const double* __ftl_log2_tab(void) {
   static const double t[128] = {
     0x1.724286bb1acf8p+0, -0x1.1095feecdb000p-1, 0x1.6e1f766d2cca1p+0, -0x1.08494bd76d000p-1,
@@ -596,9 +601,30 @@ float fmaf(float a, float b, float c) {
   }
   return (float)v.d;
 }
-float scalbnf(float x, int n) { return (float)__ftl_ldexp(x, n); }
-float ldexpf(float x, int n) { return (float)__ftl_ldexp(x, n); }
-float frexpf(float x, int* e) { return (float)frexp(x, e); }
+static float __ftl_ldexpf(float x, int n) {
+  unsigned u = *(unsigned*)&x, e = (u >> 23) & 255;
+  if (__builtin_expect(e - 1 < 254 && e + (unsigned)n - 1 < 254, 1)) {
+    u += (unsigned)n << 23;
+    return *(float*)&u;
+  }
+  return (float)__ftl_ldexp(x, n);
+}
+float scalbnf(float x, int n) { return __ftl_ldexpf(x, n); }
+float ldexpf(float x, int n) { return __ftl_ldexpf(x, n); }
+float frexpf(float x, int* e) {
+  unsigned b = *(unsigned*)&x;
+  int ex = (int)(b >> 23) & 255;
+  if (__builtin_expect((unsigned)ex - 1 >= 254, 0)) {
+    if (ex == 255) return (float)frexp(x, e);
+    if (!(b << 1)) { *e = 0; return x; }
+    int shift = __builtin_clz(b << 1) - 7;
+    b = (b & (1U << 31)) | (b << shift);
+    ex = 1 - shift;
+  }
+  *e = ex - 126;
+  b = (b & 0x807fffffU) | (126U << 23);
+  return *(float*)&b;
+}
 float modff(float x, float* ip) { double d; double f = modf(x, &d); *ip = (float)d; return (float)f; }
 float rintf(float x) { return (float)rint(x); }
 float nearbyintf(float x) { return (float)nearbyint(x); }
@@ -622,10 +648,20 @@ long lrintl(long double x) { return lrint(__FTL_LDD x); }
 long long llrintl(long double x) { return lrint(__FTL_LDD x); }
 long double remquol(long double x, long double y, int* quo) { return remquo(__FTL_LDD x, __FTL_LDD y, quo); }
 float scalblnf(float x, long n) { return (float)scalbln(x, n); }
-long double scalbnl(long double x, int n) { return scalbn(__FTL_LDD x, n); }
+long double scalbnl(long double x, int n) { return __FTL_LDF(ldexp)(__FTL_LDD x, n); }
 long double scalblnl(long double x, long n) { return scalbln(__FTL_LDD x, n); }
-int ilogbf(float x) { return ilogb(x); }
-float logbf(float x) { return (float)logb(x); }
+int ilogbf(float x) {
+  unsigned m = *(unsigned*)&x << 1, e = m >> 24;
+  if (__builtin_expect(e - 1 < 254, 1)) return (int)e - 127;
+  if (e == 0 && m) return -119 - __builtin_clz(m);
+  return ilogb(x);
+}
+float logbf(float x) {
+  unsigned m = *(unsigned*)&x << 1, e = m >> 24;
+  if (__builtin_expect(e - 1 < 254, 1)) return (float)((int)e - 127);
+  if (e == 0 && m) return (float)(-119 - __builtin_clz(m));
+  return (float)logb(x);
+}
 double __ftl_nan_tag(const char* s, int fl);
 float nanf(const char* s) { return (float)__ftl_nan_tag(s, 1); }
 float remquof(float x, float y, int* q) { return (float)remquo(x, y, q); }

@@ -18,7 +18,7 @@ static C __ftl_cdiv_k##S(T a, T b, T c, T d) { \
   if (cd >= HALF) g *= 0.5, h *= 0.5, cd *= 0.5, e -= 1; \
   if (ab <= LOW) p *= BE, q *= BE, ab *= BE, e -= BEXP; \
   if (cd <= LOW) g *= BE, h *= BE, cd *= BE, e += BEXP; \
-  if (ab != 0 && ab < cd && isfinite(cd) && (k = ilogb##S(cd) - ilogb##S(ab) - 2) > 0) \
+  if (ab != 0 && ab < cd * 0.25 && isfinite(cd) && (k = ilogb##S(cd) - ilogb##S(ab) - 2) > 0) \
     p = ldexp##S(p, k), q = ldexp##S(q, k), e -= k; \
   r = h / g, t = g + h * r; \
   for (i = 0; i < 2; i++) \
@@ -37,7 +37,7 @@ static C __ftl_cdiv_k##S(T a, T b, T c, T d) { \
       x[0] = 0 * (a * c + b * d), x[1] = 0 * (b * c - a * d); \
     } \
   } \
-  return MK(ldexp##S(x[0], e), ldexp##S(x[1], e)); \
+  return e ? MK(ldexp##S(x[0], e), ldexp##S(x[1], e)) : MK(x[0], x[1]); \
 }
 __FTL_CDIV(double, , struct __ftl_cplx, __ftl_cmk, 0x1.fffffffffffffp1022, 0x1p-1022, 0x1p-968, 0x1p107, 107)
 struct __ftl_cplx __ftl_cdiv(struct __ftl_cplx z, struct __ftl_cplx w) {

@@ -49,7 +49,7 @@ usize Parser::lambda_brace_at(usize k) {
 
 bool Parser::coroutine_body(usize* resume) {
     bool fn_try = is_ident(S_try) && peek(1).kind == Tok::LBrace;
-    if (!fn_ || !(is(Tok::LBrace) || fn_try)) return false;
+    if (!cxx() || !fn_ || !(is(Tok::LBrace) || fn_try)) return false;
     usize open = pos_, close = pos_ + fn_try;
     bool coro = false;
     Vec<usize> class_bodies;
@@ -109,11 +109,16 @@ bool Parser::coroutine_body(usize* resume) {
     bool member = this_var_ && fn_->cls && !fn_->cls->sd->is_closure && !fn_->is_static;
     String traits = "typename std::coroutine_traits<__ftl_coR";
     bool closure = fn_->cls && fn_->cls->sd->is_closure && !fn_->is_static && !fn_->static_lambda && !fn_->xobj;
+    String self;
     if (member || closure) {
         declare(interner().intern("__ftl_coC"), EntryKind::Type, fn_->cls, 0, loc);
-        traits += (member ? fn_->const_method : !fn_->mutable_lambda) ? ", const __ftl_coC" : ", __ftl_coC";
-        traits += fn_->ref_qual == 2 ? "&&" : "&";
+        self = (member ? fn_->const_method : !fn_->mutable_lambda) ? "const __ftl_coC" : "__ftl_coC";
+        traits += ", " + self + (fn_->ref_qual == 2 ? "&&" : "&");
     }
+    if (closure)
+        for (Var* p : fn_->params)
+            if (p->name == S_this || p->name == sym_closure_)
+                declare(interner().intern("__ftl_coS"), EntryKind::Var, p, 0, loc);
     usize n_arg = 0;
     for (usize i = 0; i < fn_->params.size(); ++i)
         if (Var* p = fn_->params[i]; !p->name && p != fn_->va) {
@@ -134,14 +139,12 @@ bool Parser::coroutine_body(usize* resume) {
     usize lambda_at = tk.size() - 1;
     bool first = true;
     Vec<u32> promise_args;
-    Vec<u32> movable;
     for (Var* p : fn_->params) {
         if (!p->name || p->name == sym_ret_ || p->name == S_this || p->name == sym_closure_ || p == fn_->va)
             continue;
         if (!first) src(",");
         first = false;
         promise_args.push_back(p->name);
-        if (p->ty->kind != TypeKind::Ref || p->ty->copy_in || p->ty->rref) movable.push_back(p->name);
         if (p->ty->kind == TypeKind::Ref && !p->ty->copy_in) {
             src("&");
             ident(p->name);
@@ -160,6 +163,7 @@ bool Parser::coroutine_body(usize* resume) {
     src("& __ftl_pr, __ftl_co_hdr* __ftl_h) mutable -> void {");
     src("if (__ftl_h->spare) { __ftl_co_make_promise(__ftl_pr");
     if (member) src(", *this");
+    if (closure) src(", *(" + self + "*)__ftl_h->req_aw");
     for (u32 a : promise_args) {
         src(",");
         ident(a);
@@ -246,15 +250,6 @@ bool Parser::coroutine_body(usize* resume) {
             } else {
                 src(toks_[k + 1].kind == Tok::LBrace ? "{ __ftl_pr.return_value(" : "{ __ftl_co_ret_kw(");
                 pend.push_back({d, false});
-                if (toks_[k + 1].kind == Tok::Ident && toks_[k + 2].kind == Tok::Semi
-                    && contains(movable, toks_[k + 1].sym)) {
-                    src("static_cast<std::remove_reference_t<decltype(");
-                    ident(toks_[k + 1].sym);
-                    src(")>&&>(");
-                    ident(toks_[k + 1].sym);
-                    src(")");
-                    ++k;
-                }
             }
             continue;
         }
@@ -291,6 +286,7 @@ bool Parser::coroutine_body(usize* resume) {
             "(__ftl_h->spare != 2) { __ftl_co_escaped = 1; __ftl_co_exc = current_exception(); } }");
     src("}; }");
     if (member) src(", *this");
+    if (closure) src(", *__ftl_coS");
     for (u32 a : promise_args) {
         src(",");
         ident(a);
@@ -362,7 +358,12 @@ Expr* Parser::co_return_expr(SrcLoc) {
     if (first == last && toks_[first].kind == Tok::Ident && a->ty->kind != TypeKind::Array
         && !(a->ty->cv & Type::cv_volatile)) {
         MoveSource ms = move_source(a);
-        if (ms.kind == MoveSource::Local || ms.kind == MoveSource::RRef) a->xvalue = true;
+        const LambdaCtx* body = lambdas_.back();
+        const Entry* e = lookup(toks_[first].sym);
+        bool param = body->coro_body && e && e->kind == EntryKind::Var
+            && (std::ranges::contains(body->init_exprs, static_cast<Var*>(e->p), &Pair<Var*, Expr*>::first)
+                || (static_cast<Var*>(e->p)->ty->rref && contains(body->explicit_caps, Pair{static_cast<Var*>(e->p), true})));
+        if (param || ms.kind == MoveSource::Local || ms.kind == MoveSource::RRef) a->xvalue = true;
     }
     expect(Tok::RParen);
     bool v = a->ty->kind == TypeKind::Void;

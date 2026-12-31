@@ -258,7 +258,8 @@ bool hoist_common_arm_code(Function& f) {
             total += n;
         }
         if (!convertible || total > lim.total_insts) continue;
-        bool before_cond = a->insts.size() >= 2 && a->insts[a->insts.size() - 2] == cond && cond->op != Op::Phi;
+        bool before_cond = a->insts.size() >= 2 && a->insts[a->insts.size() - 2] == cond && cond->op != Op::Phi
+            && !has_side_effects(cond->op);
         for (auto [x, y] : pairs) {
             x->nsw = x->nsw && y->nsw;
             x->inbounds = x->inbounds && y->inbounds;

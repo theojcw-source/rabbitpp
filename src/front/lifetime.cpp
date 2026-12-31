@@ -144,7 +144,7 @@ void Parser::note_move(Expr* x) {
                               "any", "future", "shared_future", "promise", "packaged_task"})
             if (tn == n) return;
     }
-    bool observable = t->is_string() || t->is_vector()
+    bool observable = t->is_owning()
         || (t->is_struct() && t->sd && !t->sd->is_closure && any_of(t->sd->methods, [&](const Func* m) {
                return m->is_ctor && m->ty->params.size() == 2u && m->ty->params[1]->kind == TypeKind::Ref
                    && m->ty->params[1]->rref && m->ty->params[1]->base->is_struct()
@@ -194,7 +194,8 @@ void Parser::check_moves(Func* f) {
         }
         for (usize k = c.at, opened = 0; ok && k > 1; --k) {
             Tok t = toks_[k - 1].kind;
-            if (t == Tok::Semi || t == Tok::LBrace || t == Tok::RBrace) break;
+            bool arg = opened || (t == Tok::RBrace && (toks_[k].kind == Tok::Comma || toks_[k].kind == Tok::RParen));
+            if (t == Tok::Semi || (!arg && (t == Tok::LBrace || t == Tok::RBrace))) break;
             if (closes(t)) ++opened;
             else if (opens(t) && opened) --opened;
             else if (t == Tok::LParen && tok_named(k - 2, "try_emplace")) ok = false;

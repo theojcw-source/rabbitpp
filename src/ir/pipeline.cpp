@@ -386,6 +386,7 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
             eliminate_dead_code(f);
             sroa(f, {.vectors = false, .promote = true});
             simplify(f);
+            eliminate_dead_code(f);
             if_convert_rounds(2);
         }
         if (GATED(loops, evaluate_constant_loops(f))) clean();
@@ -581,6 +582,8 @@ static void optimize_function(const Module& m, Function& f, int level, Function*
         if (reload_constant_loads(m, f)) eliminate_dead_code(f);
         sink_into_arms(f);
         if (drop_stores_of_loaded_values(f)) drop_dead(f), eliminate_dead_code(f);
+        if constexpr (arch_info.arch == Arch::A64)
+            if (fold_packed_bytes(f)) eliminate_dead_code(f);
         sink_single_uses(f);
     }
     realign_locals(f);

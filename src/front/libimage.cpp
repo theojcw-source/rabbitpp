@@ -637,7 +637,9 @@ void find_cxx_records(const LexResult& lr, Droppable& d, bool gated) {
             continue;
         }
         usize ns = k == Tok::KwInline && kind(s + 1) == Tok::KwNamespace ? s + 1 : s;
-        if (t[ns].kind == Tok::KwNamespace) {
+        bool ns_gate = k == Tok::KwNamespace && !ns_depth && kind(s + 1) == Tok::Ident
+                    && kind(s + 2) == Tok::LBrace && contains(d.gate_words, t[s + 1].sym);
+        if (t[ns].kind == Tok::KwNamespace && !ns_gate) {
             usize q = ns + 1;
             while (kind(q) == Tok::Ident || kind(q) == Tok::ColonColon || kind(q) == Tok::KwInline) ++q;
             if (kind(q) == Tok::LBrace) {
@@ -736,7 +738,9 @@ void find_cxx_records(const LexResult& lr, Droppable& d, bool gated) {
             return t[p].kind == Tok::Ident ? i64(t[p].sym) : -1;
         };
         bool semi = t[e - 1].kind == Tok::Semi;
-        if (word(j, "static_assert")) {
+        if (ns_gate) {
+            add(t[j + 1].sym);
+        } else if (word(j, "static_assert")) {
             if (semi) add(0, 1);
         } else if (t[j].kind == Tok::KwUsing) {
             bool op = false;
@@ -932,7 +936,15 @@ void record_uses(SegSource& g, const Vec<u8>& is_key) {
         if (i == 0 || i + 1 >= toks.size()) return false;
         if (toks[i + 1].kind == Tok::LParen) {
             usize j = matching_close(toks, i + 1, Tok::LParen, Tok::RParen);
-            while (++j < toks.size() && (toks[j].kind == Tok::KwConst || toks[j].kind == Tok::Ident)) {}
+            while (++j < toks.size() && (toks[j].kind == Tok::KwConst || toks[j].kind == Tok::Ident))
+                if (toks[j].kind == Tok::Ident && toks[j].sym == S_requires) {
+                    for (int depth = 0; ++j < toks.size();) {
+                        Tok k = toks[j].kind;
+                        depth += k == Tok::LParen ? 1 : k == Tok::RParen ? -1 : 0;
+                        if (depth == 0 && (k == Tok::LBrace || k == Tok::LazyBody || k == Tok::Semi)) break;
+                    }
+                    break;
+                }
             if (j >= toks.size() || (toks[j].kind != Tok::LBrace && toks[j].kind != Tok::LazyBody)) return false;
         } else if (toks[i + 1].kind != Tok::Assign) {
             return false;
@@ -2407,6 +2419,18 @@ struct Filter {
                 String c = "c" + (n[0] == 'f' ? n.substr(1) : n);
                 for (const String& t : {n + "f", n + "l", c, c + "f", c + "l"}) want_name(t);
             }
+        for (const String& h : lx.includes) {
+            if (!h.starts_with("linux/")) continue;
+            bool netlink = h == "linux/netlink.h" || h == "linux/neighbour.h" || h == "linux/genetlink.h";
+            StringView names = h == "linux/rtnetlink.h" ? " nlmsghdr rtattr rtmsg rtnexthop tcmsg ifinfomsg ifaddrmsg "
+                             : h == "linux/if_link.h"   ? " nlmsghdr rtattr ifinfomsg "
+                             : h == "linux/if_addr.h"   ? " nlmsghdr rtattr ifaddrmsg "
+                             : netlink                  ? " nlmsghdr "
+                             : h == "linux/input.h"     ? " input_absinfo "
+                                                        : "";
+            for (StringView w : split(names, ' '))
+                if (!w.empty()) want_name(w);
+        }
         for (usize i = first; i < f.work.size(); ++i) builtin(f.work[i]);
         for (u32 s = max(f.nsym, f.syms_seen); s < interner().size(); ++s) builtin(s);
         f.syms_seen = interner().size();
@@ -2514,7 +2538,7 @@ struct Filter {
             prefault(out.data(), count * sizeof(Token));
         } else {
             SmallPages small((count + unit) * sizeof(Token) < (320u << 10));
-            out.reserve(room_for);
+            out.reserve(room_for + (lex_options.cxx ? template_room_beside(room_for) : 0));
             small.keep(out.data(), out.capacity() * sizeof(Token));
         }
         lx.c_shared_lib.clear();

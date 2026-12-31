@@ -458,6 +458,9 @@ extern bool musttail_marked;
 [[nodiscard]] inline bool has_musttail(const Function& f) {
     return std::atomic_ref<bool>(musttail_marked).load(std::memory_order_relaxed) && musttail_of(f);
 }
+[[nodiscard]] inline bool returns_twice(const String& n) {
+    return n == "setjmp" || n == "sigsetjmp" || n == "_setjmp" || n == "__sigsetjmp" || n == "vfork";
+}
 inline void missed_tail(ThinVec<MustTail>& list, const Inst* c, TailMiss why) {
     for (MustTail& x : list)
         if (x.call == c && x.why == TailMiss::None) x.why = why;
@@ -892,6 +895,7 @@ struct Module {
     bool coroutines = false;
     bool gnu_vectors = false;
     bool reactor = false;
+    bool strip = false;
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     // How an imported function takes and returns the structures of its C declaration. FTLC passes them by address,
@@ -917,6 +921,7 @@ struct Module {
     i64 callbacks_at = -1, callbacks_end = -1;      // where what the host calls is, in the code
     Vec<String> host_libraries;  // loaded even if nothing is imported from them
     Vec<Pair<Function*, String>> host_exports;
+    Vec<Pair<Function*, Function*>> callbacks;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

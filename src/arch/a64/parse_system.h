@@ -27,7 +27,8 @@ Stmt* Parser::a64_system_asm(StringView t, const Vec<AsmOperand>& outs, const Ve
         return expr_stmt(cast(asm_expr(AsmOp::A64Word, w, {}, loc), void_type), loc);
     bool sync = t.starts_with("isb mrs ");
     if (sync) t.remove_prefix(4);
-    bool read = t.starts_with("mrs "), write = t.starts_with("msr fp");
+    bool move = t.starts_with("mov ");
+    bool read = move || t.starts_with("mrs "), write = t.starts_with("msr fp");
     const Vec<AsmOperand>& one = read ? outs : ins;
     if ((!read && !write) || one.size() != 1 || outs.size() + ins.size() != 1) return nullptr;
     const AsmOperand& o = one[0];
@@ -36,12 +37,14 @@ Stmt* Parser::a64_system_asm(StringView t, const Vec<AsmOperand>& outs, const Ve
         return nullptr;
     StringView left = t.substr(4, comma_at - 4), right = t.substr(comma_at + 1), arg = read ? left : right;
     i64 reg = a64_system_register(read ? right : left);
+    if (move ? right != "sp" : reg < 0) return nullptr;
     String name = "%[" + o.name + "]";
     ascii_lower(name);
     bool named = !o.name.empty() && (arg == name || (arg.starts_with("%x") && arg.substr(2) == name.substr(1)));
-    if (reg < 0 || (arg != "%0" && arg != "%x0" && !named)) return nullptr;
+    if (arg != "%0" && arg != "%x0" && !named) return nullptr;
     if (write) return expr_stmt(cast(asm_expr(AsmOp::A64Word, 0xD5000000 | reg, {o.e}, loc), void_type), loc);
     if (!o.e->is_lvalue()) return nullptr;
-    Expr* get = assign(o.e, cast(asm_expr(AsmOp::A64Word, 0xD5200000 | reg, {}, loc), o.e->ty));
+    i64 word = move ? 0x910003E0 : 0xD5200000 | reg;
+    Expr* get = assign(o.e, cast(asm_expr(AsmOp::A64Word, word, {}, loc), o.e->ty));
     return expr_stmt(cast(sync ? comma(asm_expr(AsmOp::Isb, 0, {}, loc), get) : get, void_type), loc);
 }

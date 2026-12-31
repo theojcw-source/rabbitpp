@@ -33,7 +33,7 @@ void Parser::init_exceptions() {
     throw_point_->body = mk_stmt(StmtKind::Block, {});
     throw_point_->may_throw = true;
     prog_.throw_point = throw_point_;
-    exc_isa_ = fn("__ftl_exc_isa", int_type, {int_type, int_type});
+    exc_isa_ = fn("__ftl_exc_isa", long_type, {int_type, int_type});
     exc_end_ = fn("__ftl_exc_end", void_type, {ptr(long_type)});
     exc_free_ = fn("__ftl_exc_free", void_type, {long_type, long_type});
 }
@@ -55,6 +55,11 @@ Expr* Parser::exc_count(Var* o, i64 by, SrcLoc loc) {
     Expr* at = bin(ExprKind::Sub, long_type, var_ref(o, loc), int_lit(16, long_type));
     if (!by) return asm_expr(AsmOp::AtomicLoad, 8, {int_lit(0, long_type, loc), at}, loc);
     return asm_expr(AsmOp::AtomicXadd, 8, {int_lit(0, long_type, loc), at, int_lit(by, long_type, loc)}, loc);
+}
+
+Expr* Parser::throw_handled(SrcLoc loc) {
+    Expr* a = comma(assign(var_ref(exc_obj_, loc), var_ref(exc_hobj_, loc)), assign(var_ref(exc_type_, loc), var_ref(exc_htype_, loc)));
+    return comma(a, exc_pin(var_ref(exc_obj_, loc), loc));
 }
 
 Expr* Parser::exc_pin(Expr* obj, SrcLoc loc) {
@@ -81,7 +86,9 @@ bool Parser::class_ptr_catch(Type* thrown, Type* caught) {
 }
 
 bool Parser::catchable_base(Type* base, Type* derived) {
-    return is_base_of(base, derived, nullptr) && base_subobjects(base, derived) == 1 && public_base(base, derived);
+    u32 off;
+    return (is_base_of(base, derived, nullptr) || lib_base_of(base, derived, &off))
+        && base_subobjects(base, derived) == 1 && public_base(base, derived);
 }
 
 int Parser::exc_type_id(Type* t) {
@@ -172,7 +179,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
             const Entry* d = lookup(v->name);
             return d && d->kind == EntryKind::Var && d->p == v && d->depth > try_depth_;
         };
-        MoveSource ms = cxx() && fn_ && (t->is_struct() || t->is_owning()) && !e->xvalue ? move_source(e) : MoveSource{};
+        MoveSource ms = cxx() && fn_ && t->is_struct() && !e->xvalue ? move_source(e) : MoveSource{};
         if ((ms.kind == MoveSource::Param && try_fn_ != fn_)
             || ((ms.kind == MoveSource::Local || ms.kind == MoveSource::RRef) && (try_fn_ != fn_ || in_try(ms.v)))) {
             if (t->is_owning()) e = steal_owning(e, loc);
@@ -190,7 +197,7 @@ Expr* Parser::throw_expr(SrcLoc loc) {
                            assign(var_ref(exc_active_, loc), int_lit(1, int_type, loc)));
         term = comma(comma(term, call(rt(HookId::rt_uncaught), {}, loc)), int_lit(0, int_type));
         seq = cast(bin(ExprKind::LogAnd, int_type, none, term), void_type);
-        seq = comma(seq, exc_pin(var_ref(exc_obj_, loc), loc));
+        seq = comma(seq, throw_handled(loc));
     }
     seq = comma(seq, assign(var_ref(exc_active_, loc), int_lit(1, int_type, loc)));
     Expr* point = call(throw_point_, {}, loc);
@@ -296,37 +303,37 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
             int caught = exc_type_id(base);
             caught_types_.push_back(caught);
             h->expr = bin(ExprKind::Ne, int_type,
-                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl), int_lit(0, int_type));
+                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl), int_lit(0, long_type));
             no_exc_check_ = saved2;
             if (name) {
                 Expr* objp = cast(var_ref(exc_obj_, hl), ptr(base));
                 if (base->is_ptr() && base->base->is_struct()) {
                     Var* pv = new_temp(long_type, hl);
-                    Var* k = new_temp(int_type, hl);
+                    Var* k = new_temp(long_type, hl);
                     Expr* raw = comma(assign(var_ref(pv, hl), deref(cast(var_ref(exc_obj_, hl), ptr(long_type)), hl)),
                                       assign(var_ref(k, hl), call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl)));
                     Expr* at = bin(ExprKind::Add, long_type, var_ref(pv, hl),
-                                   cast(bin(ExprKind::Sub, int_type, var_ref(k, hl), int_lit(1, int_type, hl)), long_type));
-                    Expr* via = deref(cast(bin(ExprKind::Sub, long_type, var_ref(pv, hl),
-                                               cast(bin(ExprKind::Add, int_type, var_ref(k, hl), int_lit(1, int_type, hl)), long_type)),
+                                   bin(ExprKind::Sub, long_type, var_ref(k, hl), int_lit(1, long_type, hl)));
+                    auto code = [&] { return bin(ExprKind::Sub, long_type, int_lit(-1, long_type, hl), var_ref(k, hl)); };
+                    Expr* via = deref(cast(bin(ExprKind::Add, long_type, var_ref(pv, hl), cast(cast(code(), uint_type), long_type)),
                                            ptr(long_type)), hl);
+                    via = bin(ExprKind::Add, long_type, via, bin(ExprKind::Shr, long_type, code(), int_lit(32, int_type, hl)));
                     Expr* adj = mk(ExprKind::Cond, long_type, hl);
                     adj->a = bin(ExprKind::Ne, int_type, var_ref(pv, hl), int_lit(0, long_type, hl));
-                    adj->b = cond_of({long_type, bin(ExprKind::Lt, int_type, var_ref(k, hl), int_lit(0, int_type, hl)), via, at}, hl);
+                    adj->b = cond_of({long_type, bin(ExprKind::Lt, int_type, var_ref(k, hl), int_lit(0, long_type, hl)), via, at}, hl);
                     adj->c = int_lit(0, long_type, hl);
                     Var* slot = new_temp(long_type, hl);
                     objp = cast(comma(comma(raw, assign(var_ref(slot, hl), adj)), addr_of(var_ref(slot, hl))), ptr(base));
                 } else if (base->is_struct())
                     objp = cast(
                         bin(ExprKind::Add, long_type, cast(var_ref(exc_obj_, hl), long_type),
-                            cast(bin(ExprKind::Sub, int_type,
-                                     call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl),
-                                     int_lit(1, int_type, hl)),
-                                long_type)),
+                            bin(ExprKind::Sub, long_type,
+                                call(exc_isa_, {var_ref(exc_type_, hl), int_lit(caught, int_type, hl)}, hl),
+                                int_lit(1, long_type, hl))),
                         ptr(base)
                     );
                 Stmt* d = mk_stmt(StmtKind::Decl, hl);
-                if (!by_ref && base->is_struct() && !base->is_owning()) {
+                if (!by_ref && base->is_class()) {
                     Var* v = add_local(name, base, hl);
                     d->var = v;
                     d->expr = copy_into(var_ref(v, hl), deref(objp, hl), hl, true);
@@ -371,7 +378,7 @@ Stmt* Parser::try_stmt(SrcLoc loc, Vec<Stmt*>* prefix, bool rethrow, const TryPa
         }
         if (rethrow) {
             h->body = block_of({h->body, expr_stmt(
-                comma(comma(exc_pin(var_ref(exc_obj_, hl), hl), assign(var_ref(exc_active_, hl), int_lit(1, int_type, hl))),
+                comma(comma(throw_handled(hl), assign(var_ref(exc_active_, hl), int_lit(1, int_type, hl))),
                       call(throw_point_, {}, hl)), hl
             )}, hl);
         }
@@ -563,23 +570,28 @@ void Parser::finish_exceptions() {
         for (usize b = 0; b < exc_types_.size(); ++b) {
             if (!catches(a, b)) continue;
             u32 off = 0;
-            if (a != b && exc_types_[b]->is_struct() && !is_base_of(exc_types_[b], exc_types_[a], &off)) off = 0;
-            bool via_vbase = false;
+            if (a != b && exc_types_[b]->is_struct() && !is_base_of(exc_types_[b], exc_types_[a], &off)
+                && !lib_base_of(exc_types_[b], exc_types_[a], &off))
+                off = 0;
+            i64 code = 0;
             if (a != b && class_ptr_catch(exc_types_[a], exc_types_[b])) {
-                if (!is_base_of(exc_types_[b]->base, exc_types_[a]->base, &off)) off = 0;
-                if (exc_types_[a]->base->is_struct())
-                    for (const VBase& v : exc_types_[a]->base->sd->vbases)
-                        if (v.ty->sd == exc_types_[b]->base->sd) off = v.ptr_offset, via_vbase = true;
+                if (!is_base_of(exc_types_[b]->base, exc_types_[a]->base, &off)
+                    && !lib_base_of(exc_types_[b]->base, exc_types_[a]->base, &off))
+                    off = 0;
+                u32 inner = 0;
+                if (const VBase* v = vbase_path(exc_types_[b]->base, exc_types_[a]->base, &inner))
+                    code = -1 - (i64(inner) << 32 | v->ptr_offset);
             }
             Expr* term =
                 bin(ExprKind::LogAnd, int_type,
                     bin(ExprKind::Eq, int_type, var_ref(tv, loc), int_lit(i64(a) + 1, int_type)),
                     bin(ExprKind::Eq, int_type, var_ref(cv, loc), int_lit(i64(b) + 1, int_type)));
-            if (off == 0 && !via_vbase) r = bin(ExprKind::LogOr, int_type, r, term);
-            else offset_terms.push_back({term, via_vbase ? -1 - i64(off) : i64(off) + 1});
+            if (off == 0 && !code) r = bin(ExprKind::LogOr, int_type, r, term);
+            else offset_terms.push_back({term, code ? code : i64(off) + 1});
         }
+    r = cast(r, long_type);
     for (auto& [term, code] : offset_terms)
-        r = cond_of({int_type, term, int_lit(code, int_type, loc), r}, loc);
+        r = cond_of({long_type, term, int_lit(code, long_type, loc), r}, loc);
     exc_isa_->body = block_of({return_of(r, loc)}, loc);
     {
         Override in_end(fn_, exc_end_);
@@ -649,6 +661,7 @@ void Parser::finish_exceptions() {
             if (f->name == co_destroy && !f->body) f->exc_checks = true;
         }
     }
+    for (Func* f : asm_calls_out_) f->may_throw |= !f->is_noexcept;
     Vec<Pair<Func*, Vec<Func*>>> graph;
     Vec<Pair<u32, Vec<TryCalls>>> tries;
     auto collect = [&](u32 i, const ThrowFilter& filter) {

@@ -136,9 +136,11 @@ String signature(StringView file, StringView ident, u64 text_size, Vec<Array<u8,
 
 }
 
+usize text_start(const LinkImage& img) { return (headers_size + img.code_align - 1) & ~usize(img.code_align - 1); }
+
 void write_executable(const char* path, LinkImage& img, IR::Module& m) {
     if (!m.host_libraries.empty()) headers_size = 16384;
-    usize text_off = (headers_size + img.code_align - 1) & ~usize(img.code_align - 1);
+    usize text_off = text_start(img);
     u64 text_addr = image_base + text_off;
     Vec<u8> glob_live(m.globals.size(), 0), str_live(m.strings.size(), 0);
     Vec<i32> work;
@@ -158,7 +160,9 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
                  && (it != m.host_imports.end() || target_host_function(r.func->name))
                  && import_index.try_emplace(r.func, imports.size()).second) {
             if (it == m.host_imports.end()) {
-                imports.push_back({"_" + r.func->name.substr(target_host_prefixes[0].prefix.size()), 1});
+                String name = "_" + r.func->name.substr(target_host_prefixes[0].prefix.size());
+                if (name == "_realpath") name += "$DARWIN_EXTSN";
+                imports.push_back({std::move(name), 1});
                 continue;
             }
             StringView library =
@@ -467,8 +471,8 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
         for (u32 v : l) put_le(lc, v);
     };
     words(
-        {0x80000022, 48, rebase_off, u32(rebase.size()), bind_off, u32(bind.size()), 0, 0, 0,
-         0, exports_off, u32(exports.size())}
+        {0x80000022, 48, rebase_off, u32((rebase.size() + 7) & ~7ull), bind_off, u32((bind.size() + 7) & ~7ull), 0, 0, 0,
+         0, exports_off, u32((exports.size() + 7) & ~7ull)}
     );
     words({2, 24, sym_off, n_local + n_imports, str_off, u32(strings.size())});
     words({0xb, 80, 0, n_local, n_local, 0, n_local, n_imports, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
@@ -512,8 +516,17 @@ void write_executable(const char* path, LinkImage& img, IR::Module& m) {
 }
 
 constexpr StringView object_magic = "FTLCUNIT";
-String object_file(const String& payload) { return String(object_magic) + payload; }
+String object_file(const String& payload) {
+    String out;
+    for (u32 v : {0xfeedfacfu, 0x0100000cu, 0u, 1u, 1u, 40u, 0u, 0u, 0x31u, 40u}) put_le(out, v);
+    put_name16(out, "FTLC");
+    put_le(out, u64{72}), put_le(out, u64(object_magic.size() + payload.size()));
+    out += object_magic, out += payload;
+    return out;
+}
 StringView object_unit_section(StringView o) {
+    if (o.size() >= 72 && get_le<u32>(o, 0) == 0xfeedfacf && o.substr(40, 5) == StringView("FTLC\0", 5))
+        o = o.substr(72, get_le<u64>(o, 64));
     return o.starts_with(object_magic) ? o.substr(object_magic.size()) : StringView();
 }
 

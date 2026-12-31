@@ -36,7 +36,12 @@ template <class K, class M, class T, class A, class N> class __ftl_anode_handle 
     if (o.__p) __steal(o);
   }
   __ftl_anode_handle& operator=(__ftl_anode_handle&& o) noexcept {
-    if (this != &o) {
+    if (this == &o) return *this;
+    if (__p && o.__p && !__NT::propagate_on_container_move_assignment::value) {
+      __NT::destroy(__al(), __v());
+      __NT::__dealloc(__al(), __p, 1);
+      __p = o.__release();
+    } else {
       __reset();
       if (o.__p) __steal(o);
     }
@@ -64,6 +69,10 @@ template <class K, class M, class T, class A, class N> class __ftl_anode_handle 
   M& mapped() const requires(__is_map) { return __v()->second; }
   T& value() const requires(!__is_map) { return *__v(); }
   void swap(__ftl_anode_handle& o) noexcept {
+    if (__p && o.__p) {
+      std::swap(__p, o.__p);
+      return __ftl_aswap(__al(), o.__al());
+    }
     __ftl_anode_handle t(static_cast<__ftl_anode_handle&&>(o));
     o = static_cast<__ftl_anode_handle&&>(*this);
     *this = static_cast<__ftl_anode_handle&&>(t);

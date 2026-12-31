@@ -522,6 +522,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             number_dominators(f_);
             compute_loop_depth(f_);
             f_.blocks = std::move(layout);
+            auto rare = [](const Block* b) {
+                return b->cold || (b->hint_cold && b->loop_depth > 0) || (!b->insts.empty() && b->insts.back()->op == Op::Unreachable);
+            };
+            std::stable_partition(f_.blocks.begin() + 1, f_.blocks.end(), [&](const Block* b) {
+                return !rare(b) && !(b->insts.size() == 1 && b->preds.size() == 1 && b->insts[0]->op == Op::Br && rare(b->preds[0]));
+            });
         }
         number_blocks(f_);
         place_call_hi_insts(f_);
@@ -568,6 +574,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
             auto [bj, oj] = split_address(j->ops[0]);
             return bi == bj && max(oi, oj) - min(oi, oj) == w && (bi->op == Op::Alloca || pair_reach(min(oi, oj), w));
         };
+        auto mixed_update = [&](const Vec<Inst*>& v, usize k, usize q) {
+            auto a = split_address(v[k]->ops[0]), b = split_address(v[q]->ops[0]);
+            bool wa = false, wb = false;
+            for (usize t = k + 1; t < v.size() && t <= q + reach; ++t) {
+                if (v[t]->op != Op::Store || v[t]->dead) continue;
+                auto addr = split_address(v[t]->ops[0]);
+                wa |= addr == a;
+                wb |= addr == b;
+            }
+            return wa != wb;
+        };
         Vec<u8> taken;
         for (Block* b : f_.blocks) {
             Vec<Inst*>& v = b->insts;
@@ -588,6 +605,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         bool ok = true;
                         for (usize z = k + 1; load && z < q; ++z) ok = ok && (v[z]->op != Op::Store || split_apart(j, v[z]));
                         if (!ok) break;
+                        if (load && n > 1 && b->loop_depth && mixed_update(v, k, q)) continue;
                         taken[k] = taken[q] = 1;
                         if (n <= 1) break;
                         moved = true;
@@ -793,10 +811,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
             });
             if (!pays()) return false;
         }
+        Vec<Inst*> made;
         auto before = [&](Block* b, Op op, Inst* x, Inst* y) {
+            auto same = [](const Inst* v, const Inst* w) { return v == w || (v->op == Op::Const && w->op == Op::Const && v->imm == w->imm); };
+            for (Inst* m : made)
+                if (b == pre && m->op == op && same(m->ops[0], x) && same(m->ops[1], y)) return m;
             Inst* i = f_.new_inst(op, Ty::I64);
             i->ops.push_back(x), i->ops.push_back(y);
             b->insert_before_terminator(i);
+            if (b == pre) made.push_back(i);
             return i;
         };
         auto constant = [&](i64 v) {
@@ -809,6 +832,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
             if (v->op == Op::Const) return constant(i64(u64(v->imm) * u64(k)));
             if (k == 1) return v;
             if (k > 0 && std::has_single_bit(u64(k))) return before(pre, Op::Shl, v, constant(std::countr_zero(u64(k))));
+            if (k < 0 && std::has_single_bit(0 - u64(k))) {
+                Inst* x = k == -1 ? v : before(pre, Op::Shl, v, constant(std::countr_zero(u64(k))));
+                return before(pre, Op::Sub, constant(0), x);
+            }
             return before(pre, Op::Mul, v, constant(k));
         };
         auto sum = [&](Inst* x, Inst* y) {
@@ -1240,6 +1267,14 @@ class FuncGen : public FuncAlloc<FuncGen> {
         else if ((op == Op::Uge || op == Op::Ult) && v != 0) --v;
         return v;
     }
+    bool far_offset(const Inst* a, i64 off) const {
+        auto users = uses_[a->id];
+        return a->ty == Ty::I64 && off >= 4096 && !users.empty() && std::ranges::all_of(users, [&](const Inst* u) {
+            if (!mem_user(u, a)) return false;
+            u32 log2 = access_log2(u);
+            return !(off & ((i64{1} << log2) - 1)) && (off >> log2) < 4096;
+        });
+    }
     bool imm_use(const Inst* u, const Inst* c) const {
         i64 v = c->imm;
         switch (u->op) {
@@ -1247,6 +1282,8 @@ class FuncGen : public FuncAlloc<FuncGen> {
             case Op::Call:
             case Op::Ret: return true;
             case Op::Add:
+                if (u->ops[1] == c && u->ops[0] != c && far_offset(u, v)) return true;
+                [[fallthrough]];
             case Op::Sub:
                 return (u->ops[1] == c || u->op == Op::Add) && v != INT64_MIN
                     && (add_imm_ok(v) || add_imm_ok(-v));
@@ -1615,7 +1652,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 bool add_sub = u->op == Op::Add || (u->op == Op::Sub && second);
                 bool logic = u->op == Op::And || u->op == Op::Or || u->op == Op::Xor;
-                bool ok = i->op == Op::Mul ? add_sub : ext ? add_sub : i->op == Op::Not || ror ? logic : add_sub || logic;
+                bool ok = i->op == Op::Mul ? add_sub && u->block->loop_depth <= b->loop_depth : ext ? add_sub : i->op == Op::Not || ror ? logic : add_sub || logic;
                 Inst* other = u->ops[second ? 0 : 1];
                 if (!ok || !plain(other)) continue;
                 bool ubfx = u->op == Op::And && (i->op == Op::Shr || i->op == Op::Sar) && other->op == Op::Const && other->imm > 0
@@ -4053,9 +4090,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     else if (u32 r = F(x, FS0); d != r) a_.ins(fp_unary(FpUnary::Mov, 1, d, r));
                     return done(i, d);
                 } else {
-                    u32 d = D(i, S0);
-                    if (i32 l = loc_of(x); l >= V) a_.ins(fmov_to_gpr(1, d, u32(l - V)));
-                    else if (u32 r = R(x, S0); d != r) a_.ins(mov_reg(1, d, r));
+                    u32 d = D(i, S0), wide = x->ty != Ty::F32;
+                    if (i32 l = loc_of(x); l >= V) a_.ins(fmov_to_gpr(wide, d, u32(l - V)));
+                    else if (u32 r = R(x, S0); d != r || !wide) a_.ins(mov_reg(wide, d, r));
                     return done(i, d);
                 }
             default: fatal("internal: a64: cannot generate code for '{}' (in {})", op_name(i->op), codegen_fn);
@@ -4502,6 +4539,42 @@ bool emit_handwritten(Function* f, const Module& m, FuncCode& out) {
             a.ins(w);
         return true;
     }
+    if (n == "__ftl_fnptr_raw_wide") {
+        for (u32 w : {0xF140401Fu, 0x54000323u, 0xA9BF7BFDu, 0x910003FDu, 0xD10103FFu, 0xAA0003F0u, 0xA941ABA9u, 0xA9002BE9u,
+                      0xA942ABA9u, 0xA9012BE9u, 0xA943ABA9u, 0xA9022BE9u, 0xF94027A9u, 0xF9001BE9u, 0xAA0103E0u, 0xAA0203E1u,
+                      0xAA0303E2u, 0xAA0403E3u, 0xAA0503E4u, 0xAA0603E5u, 0xAA0703E6u, 0xF9400BA7u, 0xD63F0200u, 0x910003BFu,
+                      0xA8C17BFDu, 0xD65F03C0u, 0xD2800000u, 0x2F00E400u, 0xD65F03C0u})
+            a.ins(w);
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_call") {
+        a.ins(br(4));
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_entry") {
+        a.ins(0x10000040u);
+        a.ins(ret());
+        a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        a.ins(mov_sp(FP, SP));
+        if (Function* g = find_function(m, "__ftl_glibc_bridge_thread_main")) emit_call(out, g);
+        a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+        a.ins(ret());
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_main_entry") {
+        a.ins(0x10000040u);
+        a.ins(ret());
+        a.ins(ldstp(false, false, 3, FP, LR, SP, -16));
+        a.ins(mov_sp(FP, SP));
+        if (m.main) emit_call(out, m.main);
+        a.ins(ldstp(true, false, 1, FP, LR, SP, 16));
+        a.ins(ret());
+        return true;
+    }
+    if (n == "__ftl_glibc_bridge_start_main") {
+        for (u32 w : {0xAA0303F0u, 0xAA1F03E3u, 0xAA1F03E4u, 0xAA1F03E5u, 0x910003E6u, 0xD61F0200u}) a.ins(w);
+        return true;
+    }
     if (!target_os_macos && (n == "__ftl_clone" || n == "__ftl_spawn_clone")) {
         a.ins(mov_reg(1, T0, 5));
         a.ins(mov_reg(1, T1, 3));
@@ -4844,6 +4917,7 @@ void Executable::begin(IR::Module& m) {
     tls_bound = 64;
     for (const IR::Global& g : m.globals)
         if (g.tls) tls_bound += u64{g.size} + g.align;
+    if (glibc_bridge) tls_bound = ~u64{0};
     if (!a64_lse) {
         IR::Global lse;
         lse.name = "__ftl_lse", lse.size = 4, lse.align = 4;
@@ -4852,11 +4926,12 @@ void Executable::begin(IR::Module& m) {
     }
     if constexpr (target_os_macos) {
         for (u32 k = 0; k < 3; ++k) a.ins(mov_reg(1, 19 + k, k));
-    } else {
+    } else if (!glibc_bridge) {
         mov_addr(a, s_->entry.data, T0, s_->tcb, false, false);
         if (opts_.pie) a.ins(ldst_uimm(3, 0, false, T0, T0, 0));
         a.ins(msr_tpidr(T0));
     }
+    if (glibc_bridge) a.ins(mov_reg(1, 21, 0));
     a.ins(movz(1, FP, 0));
     a.ins(movz(1, LR, 0));
     if constexpr (!target_os_macos) {
@@ -4888,7 +4963,10 @@ void Executable::begin(IR::Module& m) {
         mov_addr(a, s_->entry.data, T0, lse_global, false, false);
         a.ins(ldst_uimm(2, 0, false, 5, T0, 0));
     }
-    emit_call(s_->entry, m.main);
+    if (Function* f = find_function(m, "__ftl_glibc_bridge_start"); f && glibc_bridge) {
+        a.ins(mov_reg(1, 2, 21));
+        emit_call(s_->entry, f);
+    } else emit_call(s_->entry, m.main);
     if (exit_fn) emit_call(s_->entry, exit_fn);
     a.ins(brk0());
 }
@@ -4905,6 +4983,23 @@ void Executable::take(IR::Function& f) {
 
 Executable::CodeFacts Executable::code_facts(const IR::Function& f) {
     return {u32(static_cast<const FuncCode*>(f.code)->a.pos()), 0, 0};
+}
+
+static u32 split_loops(const Vec<u32>& code, u64 addr) {
+    constexpr u64 page = 4096, short_loop = 128;
+    const u64 end = addr + code.size() * 4;
+    u32 n = 0;
+    for (u64 edge = (addr / page + 1) * page; edge < end; edge += page)
+        for (u64 at = edge; at < edge + short_loop && at < end; at += 4) {
+            u32 w = code[usize(at - addr) / 4];
+            i32 words = 0;
+            if (w >> 26 == 0x05) words = i32(w << 6) >> 6;
+            else if ((w & 0xff000010) == 0x54000000 || (w & 0x7e000000) == 0x34000000) words = i32(w << 8) >> 13;
+            else if ((w & 0x7e000000) == 0x36000000) words = i32(w << 13) >> 18;
+            u64 to = at + u64(i64{words} * 4);
+            if (words < 0 && to >= addr && to < edge && at + 4 - to <= short_loop) ++n;
+        }
+    return n;
 }
 
 void Executable::write(const char* path) {
@@ -4925,15 +5020,20 @@ void Executable::write(const char* path) {
             link.relocs.push_back({u32(base + c.at), RelocKind::A64Call26, false, -1, 0, c.target});
     };
     add(0, s_->entry.data, s_->entry.calls, nullptr);
+    for (const Function* f : m.funcs)
+        if (const auto* fc = static_cast<const FuncCode*>(f->code); fc && !fc->a.code.empty()) link.code_align = max(link.code_align, f->align);
+    usize start = text_start(link);
     for (usize k = 0; k < m.funcs.size(); ++k) {
         Unique<FuncCode> owned(static_cast<FuncCode*>(m.funcs[k]->code));
         m.funcs[k]->code = nullptr;
         FuncCode& fc = *owned;
         if (fc.a.code.empty()) continue;
         u32 al = max<u32>(16, m.funcs[k]->align);
-        link.code_align = max(link.code_align, al);
-        while (text.size() % (al / 4)) text.push_back(nop());
-        usize base = text.size() * 4;
+        usize base = (text.size() * 4 + al - 1) & ~usize(al - 1);
+        if (u32 least = opts_.optimize ? split_loops(fc.a.code, start + base) : 0)
+            for (usize to = base + al; least && to <= base + 256; to += al)
+                if (u32 n = split_loops(fc.a.code, start + to); n < least) least = n, base = to;
+        while (text.size() * 4 < base) text.push_back(nop());
         m.funcs[k]->text_pos = i64(base);
         text.insert(text.end(), fc.a.code.begin(), fc.a.code.end());
         add(base, fc.data, fc.calls, m.funcs[k]);
@@ -4976,10 +5076,16 @@ void Executable::write(const char* path) {
         emit_host_thunk(abi, fc, address);
         f->text_pos = place(fc);
     }
+    for (const auto& [address, f] : m.callbacks) {
+        address->text_pos = i64(text.size() * 4);
+        for (u32 w : {0x10000040u, 0xD65F03C0u}) text.push_back(w);
+        link.relocs.push_back({u32(text.size() * 4), RelocKind::A64Call26, false, -1, 0, f});
+        text.push_back(b(0));
+    }
     if (!target_os_macos && opts_.pie) {
-        u32 align = 4096;
-        for (const auto& g : m.globals) align = max(align, g.align);
-        if (StartFixups need = start_fixups(link, m); need.relocates() || align > 4096) {
+        StartFixups need = start_fixups(link, m);
+        u32 align = need.image_align(4096);
+        if (need.relocates() || align > 4096) {
             FuncCode stub;
             emit_relocate(stub, need, align);
             link.entry = u32(text.size() * 4);

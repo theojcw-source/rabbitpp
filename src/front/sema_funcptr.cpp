@@ -76,6 +76,12 @@ Type* Parser::decayed_type(const Expr* e) {
     return e->ty->kind == TypeKind::Array ? ptr(e->ty->base) : e->ty->kind == TypeKind::Func ? ptr(e->ty) : e->ty;
 }
 
+bool Parser::same_result_kind(const Type* from, const Type* to) {
+    Type *a = from->base, *b = to->base;
+    if (abi_kind(a) != abi_kind(b)) return false;
+    return abi_kind(a) != 3 || (a->kind == TypeKind::Ref && b->kind == TypeKind::Ref) || same_type(a, b);
+}
+
 bool Parser::func_has_type(Func* f, Type* fty) {
     if (!same_signature(visible_func_type(f), fty) || (fty->nx && !f->is_noexcept)) return false;
     deduce_ret_now(f);
@@ -119,6 +125,12 @@ bool Parser::argument_of_unevaluated_call() const {
 
 i64 Parser::func_id(Func* f, Type* sig, bool named_only) {
     f = same_entity(f);
+    if (!unevaluated()) f->address_used = true;
+    if (!f->body && !f->runtime) {
+        Vec<const Func*>& by = prog_.fn_takers[f];
+        const Func* taker = fn_ == global_init_ || static_init_ ? nullptr : fn_;
+        if (by.empty() || by.back() != taker) by.push_back(taker);
+    }
     Func* view = f;
     if (!c_view_first_.empty())
         if (auto it = c_view_first_.find(f); it != c_view_first_.end()) f = it->second;
@@ -139,13 +151,17 @@ i64 Parser::func_id(Func* f, Type* sig, bool named_only) {
 
 Expr* Parser::func_address(Func* f, SrcLoc loc) {
     Type* vt = visible_func_type(f);
-    if (fn_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
+    if (fn_ && !no_gt_ && (no_odr_use_fn_ == fn_ || requires_fn_ == fn_) && !func_ids_.contains(f))
         return int_lit(-1, ptr(vt), loc);
     if (f->runtime && !in_runtime())
         if (StringView n = interner().name(f->name); n == "setjmp" || n == "sigsetjmp")
             fatal(loc, "taking the address of '{}' (to call it through a pointer) is not supported by FTLC yet: call "
                        "it directly",
                   n);
+    if (!f->body && !f->use_pos && !unevaluated()) {
+        f->use_pos = u32(!in_runtime() ? user_tok_pos() : fn_ && fn_->use_pos ? fn_->use_pos : user_pos_);
+        f->used_from = fn_;
+    }
     i64 id = func_id(f, vt);
     {
         if ((f->attrs & FnAttr::Weak) && !f->runtime && !((!fn_ || static_init_) && f->body)) {
@@ -348,46 +364,35 @@ Expr* Parser::builtin_member_pointer() {
     if (toks_[k].kind != Tok::Ident) return nullptr;
     const Entry* ent = lookup(toks_[k].sym);
     bool vtpl = ent && ent->kind == EntryKind::Template && is_vector_template(static_cast<TemplateDef*>(ent->p));
-    bool str = ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_string();
-    bool vec = vtpl || (ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_vector());
-    return str || vec ? builtin_member_pointer_of(k + 1, ent, vtpl, str) : nullptr;
+    bool own = ent && ent->kind == EntryKind::Type && static_cast<Type*>(ent->p)->is_owning();
+    return own || vtpl ? builtin_member_pointer_of(k + 1, ent, vtpl) : nullptr;
 }
-Expr* Parser::builtin_member_pointer_of(usize k, const Entry* ent, bool vtpl, bool str) {
-    bool vbool = !str && (vtpl ? toks_[k + 1].kind == Tok::KwBool && toks_[k + 2].kind == Tok::Gt
-                               : static_cast<Type*>(ent->p)->base->kind == TypeKind::Bool);
+Expr* Parser::builtin_member_pointer_of(usize k, const Entry* ent, bool vtpl) {
+    usize lt = k;
     if (vtpl && (toks_[k].kind != Tok::Lt || !(k = angle_end(k)))) return nullptr;
     if (toks_[k].kind != Tok::ColonColon || toks_[k + 1].kind != Tok::Ident) return nullptr;
     if (toks_[k + 2].kind == Tok::LParen || toks_[k + 2].kind == Tok::ColonColon) return nullptr;
-    static const char* const both = "assign assign_range get_allocator at front back data begin cbegin end cend rbegin "
-                                    "crbegin rend crend empty size max_size reserve capacity shrink_to_fit clear insert "
-                                    "insert_range erase push_back pop_back append_range resize swap";
-    StringView nm = interner().name(toks_[k + 1].sym);
-    if (!in_list(nm, both)
-        && !in_list(nm, str ? "c_str length append replace replace_with_range copy resize_and_overwrite find rfind "
-                              "find_first_of find_first_not_of find_last_of find_last_not_of compare starts_with "
-                              "ends_with contains substr npos"
-                            : vbool ? "emplace emplace_back flip" : "emplace emplace_back")) {
-        SrcLoc at = toks_[k + 1].loc();
-        usize lt = pos_ + (toks_[pos_].sym == S_std ? 3 : 1);
+    Type* t = static_cast<Type*>(ent->p);
+    if (vtpl) {
+        auto* td = static_cast<TemplateDef*>(ent->p);
+        Override o(pos_, lt);
+        t = instantiate_class(td, template_args(td, parse_template_arg_list(td)));
+    }
+    u32 name = toks_[k + 1].sym;
+    SrcLoc at = toks_[k + 1].loc();
+    if (name == S_npos && t->is_string()) {
+        pos_ = k + 2;
+        Type* host = owning_host(string_type);
+        i64 i = host ? static_slot(host->sd, name, false) : -1;
+        Expr* v = i >= 0 ? var_ref(host->sd->statics[i].second, at) : static_member(t, name, at);
+        return cast(addr_of(v), ptr(Types::qual(ulong_type, Type::cv_const)));
+    }
+    StringView nm = interner().name(name);
+    if (nm.starts_with("__") || !owning_member_host(t, name)
+        || (nm == "flip" && (!t->is_vector() || t->base->kind != TypeKind::Bool))) {
         pos_ = k + 2;
         if (sfinae_fails()) return int_lit(0, int_type, at);
-        Type* t = static_cast<Type*>(ent->p);
-        if (vtpl) {
-            auto* td = static_cast<TemplateDef*>(ent->p);
-            Override o(pos_, lt);
-            t = instantiate_class(td, template_args(td, parse_template_arg_list(td)));
-        }
         fatal(at, "no member named '{}' in '{}'", nm, Types::display(t));
-    }
-    if (str && nm == "npos") {
-        pos_ = k + 2;
-        Var*& g = var_tmpl_objects_["string_npos"];
-        if (!g) {
-            g = new_global("__ftl_string_npos", Types::qual(ulong_type, Type::cv_const));
-            g->data().assign(8, 0xff);
-            g->has_init = g->is_const = g->ro_image = true;
-        }
-        return addr_of(var_ref(g, toks_[k + 1].loc()));
     }
     Token base = toks_[k + 1];
     auto tok = [&](Tok kind) {
@@ -555,6 +560,11 @@ Expr* Parser::member_pointer_at(SrcLoc loc) {
     u32 off;
     const VBase* via = nullptr;
     if (const Field* fd = find_field(cls, m, &off, &via)) {
+        if (cls->sd->bases.size() > 1)
+            if (auto amb = ambiguous_field(cls, m); amb.first && ambiguous_member(cls, m, amb, loc)) {
+                pos_ += 2 + w;
+                return int_lit(0, int_type, loc);
+            }
         pos_ += 2 + w;
         check_member_access(cls, m, loc);
         if (via) {
@@ -900,6 +910,7 @@ Expr* Parser::closure_to_fn_ptr(Type* cls, Type* fty, SrcLoc loc) {
             Type* pt = v->ty->kind == TypeKind::Ref ? v->ty : t->params[i]->ty;
             v = v->ty->kind == TypeKind::Ref ? deref(v, loc) : v;
             if (cxx() && (pt->kind == TypeKind::Ref ? pt->copy_in || pt->rref : pt->is_class())) v = as_xvalue(v);
+            if (cxx() && pt->copy_in && v->kind == ExprKind::Deref) t->params[i]->prvalue = true;
             args.push_back(v);
         }
         usize tm = temps_.size();
@@ -1027,6 +1038,54 @@ Expr* Parser::call_dispatcher(Func* d, Expr* fp, Vec<Expr*> a, SrcLoc loc) {
     return c;
 }
 
+Expr* Parser::call_variadic_pointer(Expr* fp, Type* fty, const Vec<Expr*>& args, SrcLoc loc) {
+    if (!fn_ || unevaluated() || !(glibc_bridge || target_loads_libraries)) return nullptr;
+    auto word = [](const Type* t) { return t->is_scalar() && t->kind != TypeKind::Ref && t->size <= 8; };
+    if (fty->base->kind != TypeKind::Void && !word(fty->base)) return nullptr;
+    usize fixed = fty->params.size(), ints = 0;
+    Vec<Expr*> given = args;
+    Vec<Type*> types;
+    for (usize i = 0; i < args.size(); ++i) {
+        if (i >= fixed) given[i] = promote_vararg(decay(given[i]));
+        types.push_back(Types::unqual(i < fixed ? fty->params[i] : given[i]->ty));
+        if (!word(types[i])) return nullptr;
+        if (i < fixed) {
+            if (types[i]->is_ptr()) check_qual_drop(given[i], types[i]);
+            check_implicit_conv(given[i], types[i]);
+            ints += !types[i]->is_float();
+        }
+    }
+    Expr* pre = nullptr;
+    auto once = [&](Expr* e, Type* t) {
+        Var* v = new_temp(t, loc);
+        Expr* set = assign(var_ref(v, loc), cast(e, t));
+        pre = pre ? comma(pre, set) : set;
+        return v;
+    };
+    Var* f = once(fp, Types::unqual(fp->ty));
+    Vec<Var*> vars;
+    for (usize i = 0; i < given.size(); ++i) vars.push_back(once(given[i], types[i]));
+    Vec<Expr*> here, away;
+    Vec<Type*> as;
+    for (usize i = 0; i <= vars.size(); ++i) {
+        if (i == fixed && target_os_macos)
+            for (; ints < 8; ++ints) as.push_back(long_type), away.push_back(int_lit(0, long_type, loc));
+        if (i == vars.size()) break;
+        Expr* v = var_ref(vars[i], loc);
+        here.push_back(var_ref(vars[i], loc));
+        Type* t = types[i];
+        if (i >= fixed && target_os_macos && t->is_float())
+            v = un(ExprKind::Deref, long_type, cast(addr_of(v), ptr(long_type))), t = long_type;
+        else if (i >= fixed && target_os_macos && t->size < 8) v = cast(v, long_type), t = long_type;
+        as.push_back(t), away.push_back(v);
+    }
+    Type* outside = func(fty->base, ThinVec<Type*>(as.begin(), as.end()), false);
+    Expr* far = call_dispatcher(dispatcher_for(outside, false), var_ref(f, loc), std::move(away), loc);
+    Expr* near = call_dispatcher(dispatcher_for(fty, false), var_ref(f, loc), std::move(here), loc);
+    Expr* test = bin(ExprKind::Ge, int_type, cast(cast(var_ref(f, loc), long_type), ulong_type), int_lit(0x10000, ulong_type, loc));
+    return comma(pre, cond_of({fty->base, test, far, near}, loc));
+}
+
 Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc loc) {
     if (!cxx() && fty->params.empty() && !fty->variadic && !args.empty() && !fty->noproto && !in_runtime())
         fatal(loc, "too many arguments to function");
@@ -1097,9 +1156,23 @@ Expr* Parser::call_through_pointer(Expr* fp, Type* fty, Vec<Expr*>& args, SrcLoc
     if (args.size() < fty->params.size() || (args.size() > fty->params.size() && !fty->variadic))
         fatal(loc, "too {} arguments to function of type '{}'", args.size() < fty->params.size() ? "few" : "many",
               Types::display(fty));
+    if (fty->variadic && !in_runtime())
+        if (Expr* r = call_variadic_pointer(fp, fty, args, loc)) return r;
     Expr* r = call_dispatcher(dispatcher_for(fty, false), fp, args, loc);
     if (!cxx() && r->ty != fty->base && r->ty->is_ptr() && fty->base->is_ptr()) r->ty = fty->base;
     return r;
+}
+
+Type* Parser::undefined_function_wrapper(Type* arg, StringView name) {
+    String key = String(name) + "<" + Types::display(arg) + ">";
+    Type*& t = undefined_wrappers_[key];
+    if (t) return t;
+    t = arena().make<Type>();
+    t->kind = TypeKind::Struct;
+    t->align = 1;
+    t->sd = arena().make<StructDef>();
+    t->sd->name = interner().intern(key);
+    return t;
 }
 
 Type* Parser::function_wrapper(Type* fty, bool move_only) {
@@ -1459,6 +1532,7 @@ Expr* Parser::fp_wide_call(Expr* id, const Vec<Expr*>& args, bool sse, SrcLoc lo
         w = internal_func(interner().intern(sse ? "__ftl_fnptr_wide_f" : "__ftl_fnptr_wide"),
                           sse ? double_type : long_type, ps);
         w->attrs = FnAttr::Cold;
+        w->fp_wide = true;
         fp_wide_built_ = SIZE_MAX;
     }
     Expr* c = mk(ExprKind::Call, w->ty->base, loc);
@@ -1475,21 +1549,168 @@ Expr* Parser::fp_wide_call(Expr* id, const Vec<Expr*>& args, bool sse, SrcLoc lo
     for (Expr*& a : sses) c->args().push_back(a ? a : cast(int_lit(0, int_type, loc), double_type));
     return c;
 }
-Expr* Parser::fp_raw_call(Func* raw, Func* in, Type* rt, SrcLoc loc) {
-    Expr* c = mk(ExprKind::Call, rt, loc);
+bool Parser::loads_libraries() const {
+    if (glibc_bridge || !target_loads_libraries) return glibc_bridge;
+    auto f = runtime_.find("dlsym");
+    return f != runtime_.end() && f->second->referenced;
+}
+Func* Parser::foreign_call(const Type* fty) {
+    auto real = [](const Type* t) { return t->kind != TypeKind::Ref && t->is_float(); };
+    if constexpr (target_os_windows) {
+        String key(1, fty->base->kind == TypeKind::Void ? 'v' : !real(fty->base) ? 'i' : fty->base->size == 4 ? 'f' : 'd');
+        Vec<Type*> ps{long_type};
+        for (Type* p : fty->params) {
+            ps.push_back(real(p) ? p : long_type);
+            key += !real(p) ? 'i' : p->size == 4 ? 'f' : 'd';
+        }
+        Func*& f = foreign_calls_[key];
+        if (!f) {
+            f = internal_func(interner().intern("__ftl_foreign_call." + key), key[0] == 'i' ? long_type : fty->base, ps);
+            prog_.host_names[f] = {interner().intern("*") + 1, f->name + 1, 0};
+        }
+        return f;
+    }
+    usize ints = 0, floats = 0, packed = 0;
+    for (Type* p : fty->params) {
+        if (real(p)) {
+            ++floats;
+            continue;
+        }
+        if (usize size = p->kind == TypeKind::Ref ? 8 : p->size; ++ints > 8 && target_os_macos) {
+            packed = (packed + size - 1) / size * size;
+            if (packed != 8 * (ints - 9)) return nullptr;
+            packed += size;
+        }
+    }
+    bool wide = ints > 5;
+    if (floats > 8 || (wide && (ints > 15 || !loads_libraries()))) return nullptr;
+    return runtime_func(wide ? "__ftl_fnptr_raw_wide" : "__ftl_fnptr_raw");
+}
+static Type* foreign_word(Type* t) {
+    return t->kind == TypeKind::Void || (t->kind != TypeKind::Ref && t->is_float()) ? t : long_type;
+}
+Expr* Parser::callback_address(Expr* fp, SrcLoc loc) {
+    return cast(call_func(callback_converter(fp->ty->base), {cast(fp, long_type)}, loc), fp->ty);
+}
+Func* Parser::callback_converter(Type* fty) {
+    Callbacks& c = callbacks_[sig_key(fty)];
+    if (c.fn) return c.fn;
+    c.fty = fty;
+    c.fn = internal_func(interner().intern("__ftl_callback<" + sig_key(fty) + ">"), long_type, {long_type});
+    c.fn->attrs = FnAttr::NoInline;
+    if constexpr (target_has_threads) use(runtime_func("__ftl_thread_create"));
+    return c.fn;
+}
+Func* Parser::callback_entry(Func* f) {
+    Func*& address = callback_entries_[f];
+    if (address) return address;
+    Type* vt = visible_func_type(f);
+    auto word = [](const Type* t) { return t->kind == TypeKind::Ref ? !t->copy_in : t->is_scalar() && t->size <= 8; };
+    usize ints = 0;
+    bool ok = !vt->variadic && !(f->cls && !f->is_static) && (f->body || !f->ty->noproto)
+        && (vt->base->kind == TypeKind::Void || (vt->base->kind != TypeKind::Ref && word(vt->base)));
+    for (Type* p : vt->params) {
+        ok = ok && word(p);
+        if (p->kind == TypeKind::Ref || !p->is_float()) ok = ok && (!target_os_macos || ++ints <= 8 || p->size == 8);
+    }
+    if (!ok) return nullptr;
+    if (static const u32 end = interner().intern("__ftl_visitor_end"); f->runtime && f->name == end) {
+        prog_.roots.push_back(f), use(f);
+        address = internal_func(interner().intern("__ftl_callback_address.end"), long_type, {});
+        prog_.callbacks.push_back({address, f});
+        return address;
+    }
+    SrcLoc loc{};
+    Vec<Type*> ps;
+    for (Type* p : vt->params) ps.push_back(foreign_word(p));
+    String n = std::to_string(callback_entries_.size());
+    Func* entry = internal_func(interner().intern("__ftl_callback_entry." + n), foreign_word(vt->base), ps);
+    entry->attrs = FnAttr::NoInline;
+    entry->is_noexcept = entry->strict_noexcept = true;
+    Override in_entry(fn_, entry);
+    Vec<Expr*> a;
+    for (usize i = 0; i < ps.size(); ++i) {
+        Type* p = vt->params[i];
+        Expr* v = var_node(entry->params[i], ps[i], loc);
+        if (p->kind == TypeKind::Ref) v = un(ExprKind::Deref, p->base, cast(v, ptr(p->base)));
+        else if (ps[i] == long_type) v = cast(p->size == 8 ? v : cast(v, p->size == 1 ? uchar_type : p->size == 2 ? ushort_type : uint_type), p);
+        a.push_back(v);
+    }
+    Expr* call = call_func(f, std::move(a), loc);
+    Stmt* body = block_of({expr_stmt(cast(call_func(runtime_func("__ftl_callback_enter"), {}, loc), void_type), loc)}, loc);
+    if (vt->base->kind == TypeKind::Void) body->list().push_back(expr_stmt(call, loc));
+    else if (Type* r = Types::unqual(vt->base); r->kind == TypeKind::Ptr && r->base->kind == TypeKind::Func && !r->mem_of)
+        body->list().push_back(return_of(cast(callback_address(call, loc), long_type), loc));
+    else body->list().push_back(return_of(cast(call, entry->ty->base), loc));
+    entry->body = body;
+    prog_.roots.push_back(entry), use(entry);
+    Func* get = internal_func(interner().intern("__ftl_callback_address." + n), long_type, {});
+    prog_.callbacks.push_back({get, entry});
+    return callback_entries_[f] = get;
+}
+bool Parser::build_callbacks() {
+    bool changed = false;
+    for (usize k = 0; k < callbacks_.size(); ++k) {
+        auto at = callbacks_.begin();
+        std::advance(at, k);
+        const String sk = at->first;
+        Vec<Func*> fns;
+        if (auto a = addr_taken_.find(sk); a != addr_taken_.end()) fns = a->second;
+        for (auto& [f, ts] : fp_cast_fns_)
+            if (ts.contains(sk) && func_ids_.contains(f) && !contains(fns, f)) fns.push_back(f);
+        if (at->second.built == fns.size()) continue;
+        at->second.built = fns.size();
+        changed = true;
+        sort(fns, [&](Func* a, Func* b) { return func_ids_[a] < func_ids_[b]; });
+        Func* c = at->second.fn;
+        SrcLoc loc{};
+        Override in_c(fn_, c);
+        Stmt* sw = mk_stmt(StmtKind::Switch, loc);
+        sw->expr = var_node(c->params[0], long_type, loc);
+        sw->body = mk_stmt(StmtKind::Block, loc);
+        for (Func* f : fns) {
+            Func* get = callback_entry(f);
+            if (!get) continue;
+            Stmt* cs = mk_stmt(StmtKind::Case, loc);
+            cs->case_value = func_ids_[f];
+            sw->list().push_back(cs);
+            sw->body->list().push_back(cs);
+            sw->body->list().push_back(return_of(call_func(get, {}, loc), loc));
+        }
+        c->body = block_of({expr_stmt(cast(call_func(runtime_func("__ftl_callback_prepare"),
+                                {var_node(c->params[0], long_type, loc)}, loc), void_type), loc), sw,
+                            return_of(call_func(runtime_func("__ftl_callback_other"),
+                                {var_node(c->params[0], long_type, loc)}, loc), loc)}, loc);
+    }
+    return changed;
+}
+Expr* Parser::fp_raw_call(Func* raw, Func* in, Type* rt, SrcLoc loc, const Var* skip) {
+    bool narrow = rt->is_scalar() && rt->kind != TypeKind::Ref && !rt->is_float() && rt->size <= 4;
+    bool typed = !raw->runtime;
+    Expr* c = mk(ExprKind::Call, narrow ? long_type : typed ? raw->ty->base : rt, loc);
     c->fn = raw;
     use(raw);
     Var* id = in->params[in->fp_id];
     c->args().push_back(var_node(id, id->ty, loc));
     for (Var* p : in->params)
-        if (p != id) c->args().push_back(var_node(p, p->ty, loc));
+        if (p != id && p != skip) {
+            Expr* a = var_node(p, p->ty, loc);
+            if (Type* t = Types::unqual(p->ty);
+                loads_libraries() && t->kind == TypeKind::Ptr && !t->mem_of && t->base && t->base->kind == TypeKind::Func)
+                a = callback_address(a, loc);
+            if (typed && p->ty->kind == TypeKind::Ref) a = var_node(p, long_type, loc);
+            else if (typed && !p->ty->is_float()) a = cast(a, long_type);
+            c->args().push_back(a);
+        }
+    if (narrow) c = cast(cast(c, rt->size == 1 ? uchar_type : rt->size == 2 ? ushort_type : uint_type), rt);
+    else if (typed && rt->kind != TypeKind::Void && !rt->is_float()) c = cast(c, rt);
     return c;
 }
-Stmt* Parser::fp_raw_test(Func* raw, Func* in, Type* rt, SrcLoc loc) {
+Stmt* Parser::fp_raw_test(Func* raw, Func* in, Type* rt, SrcLoc loc, const Var* skip) {
     Stmt* s = mk_stmt(StmtKind::If, loc);
     s->expr = bin(ExprKind::Ge, int_type, cast(var_node(in->params[in->fp_id], long_type, loc), ulong_type),
                   int_lit(0x10000, ulong_type, loc));
-    Expr* c = fp_raw_call(raw, in, rt, loc);
+    Expr* c = fp_raw_call(raw, in, rt, loc, skip);
     Stmt* r = mk_stmt(StmtKind::Return, loc);
     if (rt->kind == TypeKind::Void) s->body = block_of({expr_stmt(c, loc), r}, loc);
     else r->expr = c, s->body = r;
@@ -1593,7 +1814,7 @@ bool Parser::build_fp_wide() {
 
 bool Parser::fp_served(Type* from, Type* to) {
     if (from->variadic || to->variadic) return false;
-    bool ok = from->params.size() == to->params.size() && abi_kind(from->base) == abi_kind(to->base);
+    bool ok = from->params.size() == to->params.size() && same_result_kind(from, to);
     for (usize i = 0; ok && i < from->params.size(); ++i)
         ok = abi_kind(from->params[i]) != 3 && abi_kind(from->params[i]) == abi_kind(to->params[i]);
     return ok || (fp_words(from) && fp_words(to));
@@ -1652,6 +1873,8 @@ bool Parser::build_fn_dispatchers() {
         String k = sig_key(t);
         for (const char* cv : {"~kv", "~k", "~v"})
             for (usize a; (a = k.find(cv)) != String::npos;) k.erase(a, std::strlen(cv));
+        for (usize a = 0; (a = k.find("__anon_struct@", a)) != String::npos; ++a)
+            if (usize b = k.find_first_not_of("0123456789", a + 14); b != String::npos && k[b] == '*') k.erase(a + 13, b - a - 13);
         return k;
     };
     UnorderedMap<String, Vec<String>> by_bare;
@@ -1667,7 +1890,8 @@ bool Parser::build_fn_dispatchers() {
                 && (*f)->ty->base->kind != TypeKind::Ref      // C writes no reference: `T&` and `const T&` stay two types
                 && none_of((*f)->ty->params, [](const Type* t) { return t->kind == TypeKind::Ref; }))
                 by_bare[bare(visible_func_type(*f))].push_back(k);
-    changed |= build_fp_wide();
+    if (peek().kind == Tok::Eof) changed |= build_fp_wide();
+    changed |= build_callbacks();
     bool cands_checked = false;
     auto data_sigs = fp_to_data_ ? fp_cast_from_.find(String()) : fp_cast_from_.end();
     for (auto& [key, info] : fp_dispatchers_) {
@@ -1701,15 +1925,18 @@ bool Parser::build_fn_dispatchers() {
                 if (vt->variadic || (f->cls && !f->is_static)) continue;
                 usize n = vt->params.size(), m = info.fty->params.size();
                 bool ok = (info.noproto ? f->ty->params.size() == n : n == m)
-                    && abi_kind(vt->base) == abi_kind(info.fty->base);
+                    && same_result_kind(vt, info.fty);
                 for (usize i = 0; ok && i < n; ++i)
                     ok = abi_kind(vt->params[i]) != 3 && (i >= m || abi_kind(vt->params[i]) == abi_kind(info.fty->params[i]));
                 if (!ok && !info.noproto) ok = vt_key(vt) == sk;
                 if (ok) info.open_fns.push_back(f);
             }
             if (auto at = addr_taken_.find(sk); at != addr_taken_.end())
-                for (Func* f : at->second)
-                    if (f->cls && !f->is_static && !contains(info.open_fns, f)) info.open_fns.push_back(f);
+                for (Func* f : at->second) {
+                    auto first = c_view_first_.find(f);
+                    if (first != c_view_first_.end() ? !contains(info.open_fns, first->second) : f->cls && !f->is_static)
+                        if (!contains(info.open_fns, f)) info.open_fns.push_back(f);
+                }
         }
         Vec<Func*> with_bases;
         UnorderedMap<Func*, Vec<Type*>> via_base;
@@ -1756,7 +1983,7 @@ bool Parser::build_fn_dispatchers() {
             return upcast(v, cls);
         };
         auto& cls = wrapper_users_[info.wrapper ? wrap_key(info.fty) : sk];
-        bool from_data = fp_raw_.contains(sk);
+        bool from_data = asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
         bool data_other = data_in && any_of(fp_data_fns_, [&](Func* f) { return vt_key(visible_func_type(f)) != sk; });
         usize to_wide = open ? !fp_wide_fns_.empty() : data_other ? 2 + fp_data_fns_.size() : 0;
         if (info.built_fns == fns.size() && info.built_cls == cls.size() && info.built_raw == from_data
@@ -1855,7 +2082,7 @@ bool Parser::build_fn_dispatchers() {
         constexpr usize fp_table_min = 5;
         Func* raw_fn = nullptr;
         bool table = false;
-        if (!info.wrapper && !sret && !info.fty->variadic && info.fty->base->kind != TypeKind::Ref) {
+        if ((!info.wrapper || loads_libraries()) && !sret && !info.fty->variadic && info.fty->base->kind != TypeKind::Ref) {
             auto word = [](Type* t) { return t->kind == TypeKind::Ref ? !t->copy_in : t->is_scalar() && t->size <= 8; };
             bool raw = info.fty->base->kind == TypeKind::Void || word(info.fty->base);
             int ints = 0, floats = 0;
@@ -1863,11 +2090,12 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
+            const bool by_host = lex_options.objc && !info.wrapper && host_can_take(info.fty);  // through the message call below
+            if (raw && from_data && !by_host) raw_fn = foreign_call(info.fty);
             raw &= ints <= 5 && floats <= 8;
-            if (raw && from_data) raw_fn = runtime_func("__ftl_fnptr_raw");
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
-            table = raw && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
+            table = raw && !info.wrapper && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
         }
         if (lex_options.objc && !info.wrapper && !raw_fn && !info.fty->variadic && host_can_take(info.fty) && !info.host) {
             Vec<Type*> ps;
@@ -1883,8 +2111,11 @@ bool Parser::build_fn_dispatchers() {
             return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
         };
         auto fitted = [&](Func* f, Vec<Expr*> a) {
-            return abi_result(call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc),
-                              info.fty->base, loc);
+            Expr* c = call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc);
+            Type* want = info.fty->base;
+            if (want->kind == TypeKind::Ref && f->ty->base->kind == TypeKind::Ref)
+                return un(ExprKind::Deref, want->base, cast(addr_of(c), ptr(want->base)));
+            return abi_result(c, want, loc);
         };
         auto target_call = [&](Func* f, Func* in, bool convert) {
             if (convert) {
@@ -1912,6 +2143,13 @@ bool Parser::build_fn_dispatchers() {
         };
         bool wide = (open || (data_other && info.fty->variadic)) && !info.noproto && !info.wrapper && !(open ? fp_wide_fns_ : fp_data_fns_).empty()
             && fp_words(info.fty);
+        auto real_address = [&](Stmt* to) {
+            if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc,
+                                                         info.wrapper ? fn_->params[first - 1] : nullptr));
+            else if (loads_libraries())
+                to->list().push_back(expr_stmt(cast(call_func(runtime_func("__ftl_foreign_bad_call"),
+                    {var_node(fn_->params[d->fp_id], long_type, loc)}, loc), void_type), loc));
+        };
         auto no_function = [&](Stmt* to) {
             if (info.host) {
                 Stmt* s = mk_stmt(StmtKind::If, loc);
@@ -1937,9 +2175,17 @@ bool Parser::build_fn_dispatchers() {
                 } else r->expr = c, s->body = r;
                 to->list().push_back(s);
             }
-            if (raw_fn && !wide) return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
+            if (!info.wrapper) {
+                Stmt* null = mk_stmt(StmtKind::If, loc);
+                null->expr = bin(ExprKind::Eq, int_type, cast(var_node(fn_->params[d->fp_id], long_type, loc), long_type),
+                                 int_lit(0, long_type, loc));
+                null->body = expr_stmt(call_func(runtime_func("__ftl_null_call"), {}, loc), loc);
+                to->list().push_back(null);
+            }
+            if (raw_fn && !wide && !info.wrapper && !target_os_windows)
+                return returned(to, fp_raw_call(raw_fn, fn_, info.fty->base, loc));
+            if (!info.wrapper) real_address(to);
             if (wide) {
-                if (raw_fn) to->list().push_back(fp_raw_test(raw_fn, fn_, info.fty->base, loc));
                 Vec<Expr*> a;
                 for (usize i = first; i < args_end; ++i) a.push_back(var_ref(fn_->params[i], loc));
                 if (open)
@@ -2056,6 +2302,7 @@ bool Parser::build_fn_dispatchers() {
         }
         sw->body = body;
         Stmt* outer = block_of({sw}, loc);
+        if (info.wrapper) real_address(outer);
         if (info.wrapper)
             outer->list().push_back(
                 expr_stmt(cast(lib_call(HookId::lib_throw_bad_function_call, {}, loc), void_type), loc)

@@ -3,6 +3,9 @@
 
 //@section cmath math.h
 template <class A, class B> using __ftl_fp2_t = decltype(conditional_t<is_integral_v<A>, double, A>() + conditional_t<is_integral_v<B>, double, B>());
+template <class R> using __ftl_std_fp_t = conditional_t<is_same_v<R, _Float32> || is_same_v<R, _Float16> || is_same_v<R, __bf16>,
+                                                float, conditional_t<is_same_v<R, _Float64>, double, R>>;
+template <class T> constexpr bool __ftl_ext_fp = !is_same_v<__ftl_std_fp_t<T>, T>;
 typedef float float_t;
 typedef double double_t;
 //@section stdfloat cmath math.h
@@ -25,7 +28,8 @@ __ftl_fp2_t<__ftl_fp2_t<A, B>, C> lerp(A a, B b, C t) {
 }
 #define __FTL_MATH1L(N) \
   inline long double N(long double x) { return N##l(x); } \
-  template <class T> requires is_integral_v<T> double N(T x) { return N((double)x); }
+  template <class T> requires is_integral_v<T> double N(T x) { return N((double)x); } \
+  template <class T> requires __ftl_ext_fp<T> T N(T x) { return T(N(__ftl_std_fp_t<T>(x))); }
 #define __FTL_MATH1(N) inline float N(float x) { return N##f(x); } __FTL_MATH1L(N)
 #define __FTL_MATH1D(N) inline float N(float x) { return (float)N((double)x); } __FTL_MATH1L(N)
 __FTL_MATH1(sin) __FTL_MATH1(cos) __FTL_MATH1(tan) __FTL_MATH1(asin) __FTL_MATH1(acos) __FTL_MATH1(atan)
@@ -71,7 +75,8 @@ template <class T> requires is_integral_v<T> double scalbln(T x, long e) { retur
   inline long double N(long double x, long double y) { return N##l(x, y); } \
   template <class A, class B> requires(is_arithmetic_v<A> && is_arithmetic_v<B>) __ftl_fp2_t<A, B> N(A x, B y) { \
     using R = __ftl_fp2_t<A, B>; \
-    return N(R(x), R(y)); \
+    using S = __ftl_std_fp_t<R>; \
+    return R(N(S(x), S(y))); \
   }
 #define __FTL_MATH2(N) inline float N(float x, float y) { return N##f(x, y); } __FTL_MATH2L(N)
 #define __FTL_MATH2D(N) inline float N(float x, float y) { return (float)N((double)x, (double)y); } __FTL_MATH2L(N)
@@ -108,11 +113,13 @@ __ftl_fp2_t<__ftl_fp2_t<A, B>, C> hypot(A x, B y, C z) {
   return __ftl_hypot3((R)x, (R)y, (R)z);
 }
 inline float fmin(float x, float y) { return fminf(x, y); }
+inline double fmin(double x, double y) { return x < y || y != y ? x : y; }
 template <class A, class B> requires(is_arithmetic_v<A> && is_arithmetic_v<B>) __ftl_fp2_t<A, B> fmin(A x, B y) {
   __ftl_fp2_t<A, B> a = x, b = y;
   return a < b || b != b ? a : b;
 }
 inline float fmax(float x, float y) { return fmaxf(x, y); }
+inline double fmax(double x, double y) { return x > y || y != y ? x : y; }
 template <class A, class B> requires(is_arithmetic_v<A> && is_arithmetic_v<B>) __ftl_fp2_t<A, B> fmax(A x, B y) {
   __ftl_fp2_t<A, B> a = x, b = y;
   return a > b || b != b ? a : b;
@@ -807,6 +814,10 @@ template <class T> class complex {
   constexpr complex& operator-=(const T& x) { __re -= x; return *this; }
   constexpr complex& operator*=(const T& x) { __re *= x; __im *= x; return *this; }
   constexpr complex& operator/=(const T& x) { __re /= x; __im /= x; return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator+=(const complex<X>& z) { __re += (T)z.real(), __im += (T)z.imag(); return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator-=(const complex<X>& z) { __re -= (T)z.real(), __im -= (T)z.imag(); return *this; }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator*=(const complex<X>& z) { return *this *= complex((T)z.real(), (T)z.imag()); }
+  template <class X> requires(!is_same_v<X, T>) constexpr complex& operator/=(const complex<X>& z) { return *this /= complex((T)z.real(), (T)z.imag()); }
   constexpr complex& operator+=(const complex& z) { __re += z.__re; __im += z.__im; return *this; }
   constexpr complex& operator-=(const complex& z) { __re -= z.__re; __im -= z.__im; return *this; }
   constexpr complex& operator*=(const complex& z) {
@@ -989,7 +1000,28 @@ template <class T> complex<T> __ftl_ld_k(int op, T x, T y) {
     C p = sqrt_(1 - u, -v), q = sqrt_(1 + u, v);
     return C(atan2l(u, p.real() * q.real() - p.imag() * q.imag()), asinhl(p.real() * q.imag() - p.imag() * q.real()));
   };
+  if (op == 5 || op == 6 || op == 8) {
+    C r = __ftl_ld_k(op == 5 ? 3 : op == 6 ? 4 : 7, -y, x);
+    return op == 6 ? r : rot(r);
+  }
   switch (op) {
+    case 0: {
+      if (y == 0) return C(expl(x), y);
+      T e = expl(x > 11000 ? x * 0.5L : x), f = x > 11000 ? e : 1;
+      return C(e * cosl(y) * f, e * sinl(y) * f);
+    }
+    case 3:
+    case 4: {
+      if (y == 0) return op == 3 ? C(sinhl(x), y) : C(coshl(x), copysignl(1, x) * y);
+      T e = ax > 11000 ? expl(ax * 0.5L) : 1, s = sinl(y), c = cosl(y);
+      T sh = ax > 11000 ? copysignl(0.5L * e, x) : sinhl(x), ch = ax > 11000 ? 0.5L * e : coshl(x);
+      return op == 3 ? C(sh * c * e, ch * s * e) : C(ch * c * e, sh * s * e);
+    }
+    case 7: {
+      if (ax > 23) return C(copysignl(1, x), 4 * sinl(y) * cosl(y) * expl(-2 * ax));
+      T t = tanl(y), g = 1 + t * t, s = sinhl(x), d = 1 + g * s * s;
+      return C(g * sqrtl(1 + s * s) * s / d, t / d);
+    }
     case 1:
       if (a >= 0.5L && a <= 2) return C(0.5L * log1pl(sq_m1(a, b)), atan2l(y, x));
       return C(a > 0x1p16380L ? logl(hypotl(x * 0.5L, y * 0.5L)) + ln2 : logl(hypotl(x, y)), atan2l(y, x));
@@ -1029,7 +1061,7 @@ template <class T> complex<T> __ftl_cker(int op, const complex<T>& z, const comp
     if (op == 15) return exp(w * log(z));
     T x = z.real(), y = z.imag();
     if ((op == 1 || op >= 9) && x == x && y == y) return __ftl_ld_k(op, x, y);
-    if (op == 2 && x - x == 0 && y - y == 0) return __ftl_ld_k(op, x, y);
+    if ((op == 2 || (op != 1 && op < 9 && numeric_limits<T>::digits == 64)) && x - x == 0 && y - y == 0) return __ftl_ld_k(op, x, y);
   }
   if constexpr (is_same_v<T, _Float128>) {
     __ftl_cplxf128 r = ::__ftl_ckf128(op, ::__ftl_cf128_mk(z.real(), z.imag()), ::__ftl_cf128_mk(w.real(), w.imag()));

@@ -164,8 +164,8 @@ template <bool Move, class It, class O> O __ftl_seg_copy_fw(It f, It l, O out) {
     using P = typename It::pointer;
     for (; f.node != l.node; __ftl_seg_next(f)) out = Move ? std::move(P(f.cur), P(f.last), out) : std::copy(P(f.cur), P(f.last), out);
     return Move ? std::move(P(f.cur), P(l.cur), out) : std::copy(P(f.cur), P(l.cur), out);
-  } else if constexpr (is_pointer_v<It> && __ftl_seg_flat_v<O>) {
-    return __ftl_seg_put<Move>(f, l, out);
+  } else if constexpr (__ftl_direct_v<It> && __ftl_seg_flat_v<O>) {
+    return __ftl_seg_put<Move>(__ftl_raw_it(f), __ftl_raw_it(l), out);
   } else {
     for (; f != l; ++f, (void)++out)
       if constexpr (Move) *out = std::move(*f);
@@ -179,8 +179,8 @@ template <bool Move, class It, class O> O __ftl_seg_copy_bw(It f, It l, O out) {
     for (; f.node != l.node; __ftl_seg_prev(l))
       out = Move ? std::move_backward(P(__ftl_seg_first(l)), P(l.cur), out) : std::copy_backward(P(__ftl_seg_first(l)), P(l.cur), out);
     return Move ? std::move_backward(P(f.cur), P(l.cur), out) : std::copy_backward(P(f.cur), P(l.cur), out);
-  } else if constexpr (is_pointer_v<It> && __ftl_seg_flat_v<O>) {
-    return __ftl_seg_put_back<Move>(f, l, out);
+  } else if constexpr (__ftl_direct_v<It> && __ftl_seg_flat_v<O>) {
+    return __ftl_seg_put_back<Move>(__ftl_raw_it(f), __ftl_raw_it(l), out);
   } else {
     while (f != l)
       if constexpr (Move) *--out = std::move(*--l);
@@ -193,7 +193,7 @@ template <class It, class O> O __ftl_seg_move(It f, It l, O out) { return __ftl_
 template <class It, class O> O __ftl_seg_copy_backward(It f, It l, O out) { return __ftl_seg_copy_bw<false>(f, l, out); }
 template <class It, class O> O __ftl_seg_move_backward(It f, It l, O out) { return __ftl_seg_copy_bw<true>(f, l, out); }
 template <class T, class B> bool __ftl_seg_eq(T* f, T* l, B& o) {
-  if constexpr (is_pointer_v<B>) {
+  if constexpr (__ftl_direct_v<B>) {
     B p = o;
     o += l - f;
     return std::equal(f, l, p);
@@ -211,7 +211,7 @@ template <class T, class B> bool __ftl_seg_eq(T* f, T* l, B& o) {
   }
 }
 template <class A, class B> bool __ftl_seg_equal(A f1, A l1, B f2) {
-  if constexpr (is_pointer_v<A>) return __ftl_seg_eq(f1, l1, f2);
+  if constexpr (__ftl_direct_v<A>) return __ftl_seg_eq(__ftl_raw_it(f1), __ftl_raw_it(l1), f2);
   else {
     using P = typename A::pointer;
     for (; f1.node != l1.node; __ftl_seg_next(f1))
@@ -341,10 +341,11 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
     if (k > max_size()) __ftl_str_length_fail("cannot create std::deque larger than max_size()");
   }
   template <class It> static constexpr bool __bulk =
-      __flat && (is_same_v<It, T*> || is_same_v<It, const T*> || is_same_v<It, __ftl_deque_iter<T, B, false>> || is_same_v<It, __ftl_deque_iter<T, B, true>>);
+      __flat && ((__ftl_direct_v<It> && is_same_v<remove_const_t<__ftl_elem_t<It>>, T>)
+                 || is_same_v<It, __ftl_deque_iter<T, B, false>> || is_same_v<It, __ftl_deque_iter<T, B, true>>);
   static constexpr bool __flat_fill = __flat && is_trivially_constructible_v<T, const T&> && is_trivially_copy_assignable_v<T>;
   template <class It> void __put_all(It f, It l) {
-    if constexpr (__bulk<It> && is_pointer_v<It>) __append(f, l - f);
+    if constexpr (__bulk<It> && __ftl_direct_v<It>) __append(__ftl_raw_it(f), l - f);
     else if constexpr (__bulk<It>) __append_dq(f, l);
     else for (; f != l; ++f) emplace_back(*f);
   }
@@ -1062,7 +1063,7 @@ class list : public __ftl_seq_ops<list<T, A>> {
       clear();
       std::swap(s, o.s);
       std::swap(n, o.n);
-      if constexpr (__NT::propagate_on_container_move_assignment::value) __a = o.__a;
+      if constexpr (__NT::propagate_on_container_move_assignment::value) __a = static_cast<__NA&&>(o.__a);
     } else {
       assign(make_move_iterator(o.begin()), make_move_iterator(o.end()));
     }
@@ -1299,7 +1300,7 @@ class list : public __ftl_seq_ops<list<T, A>> {
     nodes.reserve((unsigned long)n);
     for (__ftl_lnode<T>* p = s->next; p != s; p = p->next) nodes.push_back(p);
     __ftl_ncmp<__ftl_lnode<T>, C> nc{c};
-    __ftl_stable_sort_cmp(nodes.begin(), nodes.end(), nc);
+    __ftl_stable_sort_cmp(nodes.data(), nodes.data() + nodes.size(), nc);
     __ftl_lnode<T>* prev = s;
     for (long k = 0; k < (long)nodes.size(); k++) {
       prev->next = nodes[k];
@@ -1318,6 +1319,7 @@ class list : public __ftl_seq_ops<list<T, A>> {
     while (!o.empty()) {
       iterator b = o.begin();
       while (a != end() && !c(*b, *a)) ++a;
+      if (a == end()) return (void)__link_all(a, o);
       splice(a, o, b);
     }
   }
@@ -1516,7 +1518,7 @@ class forward_list : public __ftl_seq_ops<forward_list<T, A>> {
     if (this == &o) return *this;
     if (__NT::propagate_on_container_move_assignment::value || __a == o.__a) {
       clear();
-      if constexpr (__NT::propagate_on_container_move_assignment::value) __a = o.__a;
+      if constexpr (__NT::propagate_on_container_move_assignment::value) __a = static_cast<__NA&&>(o.__a);
       h = o.h;
       o.h = nullptr;
     } else {
@@ -1738,7 +1740,7 @@ class forward_list : public __ftl_seq_ops<forward_list<T, A>> {
     vector<N*> nodes;
     for (N* p = h; p; p = p->next) nodes.push_back(p);
     __ftl_ncmp<N, C> nc{c};
-    __ftl_stable_sort_cmp(nodes.begin(), nodes.end(), nc);
+    __ftl_stable_sort_cmp(nodes.data(), nodes.data() + nodes.size(), nc);
     N* at = __bb();
     for (N* p : nodes) at = at->next = p;
     at->next = nullptr;

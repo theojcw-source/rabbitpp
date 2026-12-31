@@ -204,12 +204,6 @@ void __ftl_str_cat(struct __ftl_string* s, const char* a, long na, const char* b
 void __ftl_str_append(struct __ftl_string* d, struct __ftl_string* s) {
   __ftl_str_append_raw(d, __ftl_sdata(s), __ftl_slen(s));
 }
-__attribute__((always_inline)) void __ftl_str_append_sub(struct __ftl_string* d, struct __ftl_string* s, long pos, long n) {
-  long sn = __ftl_slen(s);
-  if (pos > sn) pos = sn;
-  if (n < 0 || n > sn - pos) n = sn - pos;
-  __ftl_str_append_raw(d, __ftl_sdata(s) + pos, n);
-}
 void __ftl_str_append_cstr(struct __ftl_string* d, const char* p) { __ftl_str_append_raw(d, p, strlen(p)); }
 __attribute__((noinline)) void __ftl_str_push_slow(struct __ftl_string* s, int c) {
   char b[1];
@@ -375,12 +369,6 @@ int __ftl_str_lt(struct __ftl_string* a, struct __ftl_string* b) {
   }
   return __ftl_str_lt_heap(a, b);
 }
-int __ftl_str_cmp_sub(struct __ftl_string* a, long pos, long len, const char* p, long n) {
-  long an = __ftl_slen(a);
-  if ((unsigned long)pos > (unsigned long)an) pos = an;
-  if ((unsigned long)len > (unsigned long)(an - pos)) len = an - pos;
-  return __ftl_cmp_bytes(__ftl_sdata(a) + pos, len, p, n);
-}
 int __ftl_str_cmp_cstr(struct __ftl_string* a, const char* p) { return __ftl_str_cmp_raw(a, p, strlen(p)); }
 __attribute__((noinline)) int __ftl_memeq_long(const char* x, const char* y, long n) {
   long i = 0;
@@ -459,14 +447,14 @@ __attribute__((noinline)) unsigned long __ftl_str_hash(struct __ftl_string* s) {
 __attribute__((always_inline)) int __ftl_str_eq_raw(struct __ftl_string* a, const char* p, long n) {
   return __ftl_slen(a) == n && __ftl_memeq(__ftl_sdata(a), p, n);
 }
-void __ftl_str_splice(struct __ftl_string* s, long pos, long cut, const char* p, long k) {
+void __ftl_str_splice(struct __ftl_string* s, long pos, long cut, const char* p, long k, int fill) {
   long len = __ftl_slen(s);
   if (pos > len) pos = len;
   if (cut < 0 || cut > len - pos) cut = len - pos;
   char buf[256];
   char* heap = 0;
   const char* d0 = __ftl_sdata(s);
-  if (k > 0 && p + k > d0 && p < d0 + len + 1 + 23) {
+  if (p && k > 0 && p >= d0 && p <= d0 + len) {
     char* c = k <= 256 ? buf : (heap = (char*)malloc((unsigned long)k));
     memcpy(c, p, (unsigned long)k);
     p = c;
@@ -476,7 +464,10 @@ void __ftl_str_splice(struct __ftl_string* s, long pos, long cut, const char* p,
   char* d = __ftl_sdata(s);
   long tail = len - pos - cut;
   if (tail > 0 && k != cut) memmove(d + pos + k, d + pos + cut, (unsigned long)tail);
-  if (k > 0) memcpy(d + pos, p, (unsigned long)k);
+  if (k > 0) {
+    if (p) memcpy(d + pos, p, (unsigned long)k);
+    else memset(d + pos, fill, (unsigned long)k);
+  }
   __ftl_ssetlen(s, nl);
   if (heap) free(heap);
 }
@@ -545,11 +536,6 @@ long __ftl_index_of(const char* h, long from, long n, int ch) {
   const char* r = (const char*)__ftl_memchr_long(h + from, ch, (unsigned long)(n - from));
   return r ? r - h : -1;
 }
-long __ftl_str_find_char(struct __ftl_string* s, int c, long from) {
-  long n = __ftl_slen(s);
-  if ((unsigned long)from >= (unsigned long)n) return -1;
-  return __ftl_index_of(__ftl_sdata(s), from, n, c);
-}
 int __ftl_memeq_mid(const char* x, const char* y, long k) {
   if (k > 8) return __ftl_memeq_long(x, y, k);
   if (k >= 4) return *(const unsigned*)x == *(const unsigned*)y && *(const unsigned*)(x + k - 4) == *(const unsigned*)(y + k - 4);
@@ -573,12 +559,6 @@ long __ftl_find_raw(const char* h, long hn, const char* p, long n, long from) {
   if (from > last) return -1;
   if (n == 2) return __ftl_find_swar(h, p, 2, from, last);
   return __ftl_find_swar(h, p, n, from, last);
-}
-long __ftl_str_find_cstr(struct __ftl_string* s, const char* p, long from) {
-  return __ftl_find_raw(__ftl_sdata(s), __ftl_slen(s), p, strlen(p), from);
-}
-long __ftl_str_find_raw(struct __ftl_string* s, const char* p, long n, long from) {
-  return __ftl_find_raw(__ftl_sdata(s), __ftl_slen(s), p, n, from);
 }
 void __ftl_str_from_digits(struct __ftl_string* d, const char* p, long n) {
   __ftl_sinit(d);

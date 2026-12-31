@@ -140,7 +140,7 @@ static void plugin_attributes(LexResult& lx, usize from) {
         }
         return k;
     };
-    usize rec = 0;
+    usize rec = 0, host = 0;
     for (usize i = from; i < t.size();) {
         for (usize p = 0; p < pending.size();)
             if (pending[p].at == i) {
@@ -150,6 +150,7 @@ static void plugin_attributes(LexResult& lx, usize from) {
                 ++p;
             }
         for (; rec < lx.attrs.size() && lx.attrs[rec].at <= i; ++rec) lx.attrs[rec].at = u32(out.size());
+        for (; host < lx.host_attrs.size() && lx.host_attrs[host].at <= i; ++host) lx.host_attrs[host].at = u32(out.size());
         const Token& x = t[i];
         if (x.kind == Tok::LBrace) {
             out.push_back(x);
@@ -275,7 +276,7 @@ static void plugin_attributes(LexResult& lx, usize from) {
                 continue;
             }
             u32 name = kw ? interner().intern(kw) : t[k + 2].sym;
-            LexResult::PluginAttr pa{pl, name, 0, 0, at, {}, {}, {}};
+            LexResult::PluginAttr pa{pl, name, 0, 0, false, false, at, {}, {}, {}};
             usize e = k + 3;
             if (e < j && t[e].kind == Tok::LParen) {
                 for (int dd = 0; e < j; ++e) {
@@ -342,7 +343,9 @@ static void plugin_attributes(LexResult& lx, usize from) {
                     continue;
                 }
                 pa.target = t[last_ident].sym, pa.target_at = t[last_ident].loc();
+                pa.dtor = t[last_ident - 1].kind == Tok::Tilde;
                 end = decl_end(after, pa.kind == u8(Plugin::Decl::Kind::Function));
+                for (; n + 1 < min(end, t.size()); ++n) pa.deleted |= t[n].kind == Tok::Assign && t[n + 1].sym == S_delete;
             }
             for (const Open& o : scopes)
                 if (o.kind == Scope::Class) pa.outer.push_back(o.name);
@@ -365,6 +368,7 @@ static void plugin_attributes(LexResult& lx, usize from) {
         out.insert(!out.empty() && out.back().kind == Tok::Eof ? out.end() - 1 : out.end(), p.marks.begin(),
                    p.marks.end());
     for (; rec < lx.attrs.size(); ++rec) lx.attrs[rec].at = u32(out.size());
+    for (; host < lx.host_attrs.size(); ++host) lx.host_attrs[host].at = u32(out.size());
     t = std::move(out);
 }
 

@@ -278,6 +278,7 @@ template <class P, class... A> void* __ftl_co_frame_mem(unsigned long n, A&... _
   else if constexpr (requires { P::operator new(n); }) return P::operator new(n);
   else return __ftl_co_alloc(n);
 }
+template <class A, class... R> void* __ftl_co_first(A& a, R&...) { return (void*)std::addressof(a); }
 template <class R, class P, class M, class... A> R __ftl_co_run(M&& mk, A&... __a) {
   using B = decltype(mk());
   using F = __ftl_co_frame<P, B>;
@@ -297,8 +298,9 @@ template <class R, class P, class M, class... A> R __ftl_co_run(M&& mk, A&... __
   f->__h.release = &__ftl_co_free<P, B>;
   f->__h.dtor = &__ftl_co_dtor<P, B>;
   try {
-    if constexpr (requires { P(__a...); }) {
+    if constexpr (sizeof...(A) && requires { P(__a...); }) {
       f->__h.spare = 1;
+      f->__h.req_aw = __ftl_co_first(__a...);
       __ftl_co_entry<P, B>(f);
     } else {
       ::new (&f->__promise()) P();
@@ -396,6 +398,10 @@ template <class T, class V = void, class Al = void> class generator {
     };
     template <class T2, class V2, class A2, class Al> requires is_same_v<typename generator<T2, V2, A2>::yielded, yielded>
     __nest_awaiter<generator<T2, V2, A2>> yield_value(__ranges_elements_of<generator<T2, V2, A2>&&, Al> e) noexcept {
+      return {static_cast<generator<T2, V2, A2>&&>(e.range), this};
+    }
+    template <class T2, class V2, class A2, class Al> requires is_same_v<typename generator<T2, V2, A2>::yielded, yielded>
+    __nest_awaiter<generator<T2, V2, A2>> yield_value(__ranges_elements_of<generator<T2, V2, A2>&, Al> e) noexcept {
       return {static_cast<generator<T2, V2, A2>&&>(e.range), this};
     }
     template <class R, class Al> suspend_never yield_value(__ranges_elements_of<R, Al> e) {

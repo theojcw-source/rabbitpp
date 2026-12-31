@@ -28,6 +28,7 @@ static void tabulate_string_lengths(Module& m) {
         return;
     for (Function* f : m.funcs) {
         if (f->is_runtime) continue;
+        bool changed = false;
         for (Block* b : f->blocks)
             for (usize k = 0; k < b->insts.size(); ++k) {
                 Inst* c = b->insts[k];
@@ -55,6 +56,8 @@ static void tabulate_string_lengths(Module& m) {
                 c->callee = nullptr, c->mem = Ty::I64;
                 set_operands(c, {g});
                 touch(c);
+                changed = true;
             }
+        if (changed) list_calls(*f);
     }
 }

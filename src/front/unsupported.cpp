@@ -35,7 +35,7 @@ const UnsupportedFeature* unsupported_name(StringView n) {
         {"__m128h", &fp16}, {"__m256h", &fp16}, {"__m512h", &fp16}, {"__builtin_setjmp", &builtin_setjmp},
         {"__builtin_longjmp", &builtin_setjmp}, {"__m128h_u", &fp16}, {"__m256h_u", &fp16}, {"__m512h_u", &fp16},
         {"__builtin_apply", &builtin_apply}, {"__builtin_apply_args", &builtin_apply},
-        {"__builtin_return", &builtin_apply}, {"__builtin_clear_padding", &clear_padding},
+        {"__builtin_return", &builtin_apply},
         {"__builtin_va_arg_pack", &va_arg_pack}, {"__builtin_va_arg_pack_len", &va_arg_pack},
         {"__builtin_stack_save", &stack_save}, {"__builtin_stack_restore", &stack_save},
         {"__builtin_memcmp_eq", &memcmp_eq}, {"__builtin_cexpi", &cexpi}, {"__builtin_cexpif", &cexpi},

@@ -51,13 +51,13 @@ template <class It, class Fn> void for_each(const __ftl_par_policy&, It f, It l,
     long n = l - f;
     __ftl_par_for(n, __ftl_par_k(n, __ftl_par_grain_fn), [&](long lo, long hi, long) { for (It p = f + lo, e = f + hi; p != e; ++p) fn(*p); });
   } else {
-    __ftl_par_seq([&] { for_each(f, l, fn); });
+    __ftl_par_seq([&] { std::for_each(f, l, fn); });
   }
 }
 template <class It, class S, class Fn> It for_each_n(const __ftl_par_policy& p, It f, S n, Fn fn) {
   if constexpr (__ftl_par_ra<It>) {
     if (n <= 0) return f;
-    for_each(p, f, f + n, fn);
+    std::for_each(p, f, f + n, fn);
     return f + n;
   } else {
     return __ftl_par_seq([&] { for (; n > 0; --n) { fn(*f); ++f; } return f; });
@@ -72,7 +72,7 @@ template <class I, class O, class Op> O transform(const __ftl_par_policy&, I f, 
     });
     return o + n;
   } else {
-    return __ftl_par_seq([&] { return transform(f, l, o, op); });
+    return __ftl_par_seq([&] { return std::transform(f, l, o, op); });
   }
 }
 template <class I1, class I2, class O, class Op> O transform(const __ftl_par_policy&, I1 f1, I1 l1, I2 f2, O o, Op op) {
@@ -85,7 +85,7 @@ template <class I1, class I2, class O, class Op> O transform(const __ftl_par_pol
     });
     return o + n;
   } else {
-    return __ftl_par_seq([&] { return transform(f1, l1, f2, o, op); });
+    return __ftl_par_seq([&] { return std::transform(f1, l1, f2, o, op); });
   }
 }
 template <class T, class R, class U> T __ftl_par_treduce(long n, long g, T init, R& r, U u) {
@@ -123,70 +123,70 @@ template <class It> typename iterator_traits<It>::value_type reduce(const __ftl_
 template <class It, class Pr> long count_if(const __ftl_par_policy&, It f, It l, Pr pr) {
   if constexpr (__ftl_par_ra<It>) {
     long n = l - f, k = __ftl_par_k(n, __ftl_par_grain_mem), c[128];
-    __ftl_par_for(n, k, [&](long lo, long hi, long i) { c[i] = count_if(f + lo, f + hi, pr); });
+    __ftl_par_for(n, k, [&](long lo, long hi, long i) { c[i] = std::count_if(f + lo, f + hi, pr); });
     long t = 0;
     for (long i = 0; i < k; ++i) t += c[i];
     return t;
   } else {
-    return __ftl_par_seq([&] { return count_if(f, l, pr); });
+    return __ftl_par_seq([&] { return std::count_if(f, l, pr); });
   }
 }
 template <class It, class T> long count(const __ftl_par_policy& p, It f, It l, const T& v) {
-  return count_if(p, f, l, [&](const auto& x) { return x == v; });
+  return std::count_if(p, f, l, [&](const auto& x) { return x == v; });
 }
 template <class It, class Pr> It find_if(const __ftl_par_policy&, It f, It l, Pr pr) {
   if constexpr (__ftl_par_ra<It>) {
     long n = l - f, k = __ftl_par_k(n, __ftl_par_grain_mem), at[128];
-    __ftl_par_for(n, k, [&](long lo, long hi, long i) { at[i] = find_if(f + lo, f + hi, pr) - f; });
+    __ftl_par_for(n, k, [&](long lo, long hi, long i) { at[i] = std::find_if(f + lo, f + hi, pr) - f; });
     for (long i = 0; i < k; ++i)
       if (at[i] != n * (i + 1) / k) return f + at[i];
     return l;
   } else {
-    return __ftl_par_seq([&] { return find_if(f, l, pr); });
+    return __ftl_par_seq([&] { return std::find_if(f, l, pr); });
   }
 }
 template <class It, class Pr> It find_if_not(const __ftl_par_policy& p, It f, It l, Pr pr) {
-  return find_if(p, f, l, [&](const auto& x) { return !pr(x); });
+  return std::find_if(p, f, l, [&](const auto& x) { return !pr(x); });
 }
 template <class It, class T> It find(const __ftl_par_policy& p, It f, It l, const T& v) {
-  return find_if(p, f, l, [&](const auto& x) { return x == v; });
+  return std::find_if(p, f, l, [&](const auto& x) { return x == v; });
 }
-template <class It, class Pr> bool any_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return find_if(p, f, l, pr) != l; }
-template <class It, class Pr> bool none_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return find_if(p, f, l, pr) == l; }
-template <class It, class Pr> bool all_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return find_if_not(p, f, l, pr) == l; }
+template <class It, class Pr> bool any_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return std::find_if(p, f, l, pr) != l; }
+template <class It, class Pr> bool none_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return std::find_if(p, f, l, pr) == l; }
+template <class It, class Pr> bool all_of(const __ftl_par_policy& p, It f, It l, Pr pr) { return std::find_if_not(p, f, l, pr) == l; }
 template <class It, class T> void fill(const __ftl_par_policy&, It f, It l, const T& v) {
   if constexpr (__ftl_par_ra<It>) {
     long n = l - f;
-    __ftl_par_for(n, __ftl_par_k(n, __ftl_par_grain_mem), [&](long lo, long hi, long) { fill(f + lo, f + hi, v); });
+    __ftl_par_for(n, __ftl_par_k(n, __ftl_par_grain_mem), [&](long lo, long hi, long) { std::fill(f + lo, f + hi, v); });
   } else {
-    __ftl_par_seq([&] { fill(f, l, v); });
+    __ftl_par_seq([&] { std::fill(f, l, v); });
   }
 }
 template <class I, class O> O copy(const __ftl_par_policy&, I f, I l, O o) {
   if constexpr (__ftl_par_ra<I> && __ftl_par_ra<O>) {
     long n = l - f;
-    __ftl_par_for(n, __ftl_par_k(n, __ftl_par_grain_mem), [&](long lo, long hi, long) { copy(f + lo, f + hi, o + lo); });
+    __ftl_par_for(n, __ftl_par_k(n, __ftl_par_grain_mem), [&](long lo, long hi, long) { std::copy(f + lo, f + hi, o + lo); });
     return o + n;
   } else {
-    return __ftl_par_seq([&] { return copy(f, l, o); });
+    return __ftl_par_seq([&] { return std::copy(f, l, o); });
   }
 }
 template <class S, class D, class C> void __ftl_par_merge(S a, S ae, S b, S be, D o, C& c) {
   while (a != ae && b != be) {
-    if (c(*b, *a)) { *o = move(*b); ++b; }
-    else { *o = move(*a); ++a; }
+    if (c(*b, *a)) { *o = std::move(*b); ++b; }
+    else { *o = std::move(*a); ++a; }
     ++o;
   }
-  for (; a != ae; ++a, (void)++o) *o = move(*a);
-  for (; b != be; ++b, (void)++o) *o = move(*b);
+  for (; a != ae; ++a, (void)++o) *o = std::move(*a);
+  for (; b != be; ++b, (void)++o) *o = std::move(*b);
 }
 template <bool Stable, class It, class C> void __ftl_par_sort(It f, It l, C& c) {
   using T = typename iterator_traits<It>::value_type;
   long n = l - f, t = __ftl_par_threads(), k = 1;
   while (k < t && n / (2 * k) >= __ftl_par_grain_mem) k *= 2;
   __ftl_par_for(n, k, [&](long lo, long hi, long) {
-    if constexpr (Stable) stable_sort(f + lo, f + hi, c);
-    else sort(f + lo, f + hi, c);
+    if constexpr (Stable) std::stable_sort(f + lo, f + hi, c);
+    else std::sort(f + lo, f + hi, c);
   });
   if (k < 2) return;
   T* buf = allocator<T>().allocate(n);
@@ -208,12 +208,12 @@ template <bool Stable, class It, class C> void __ftl_par_sort(It f, It l, C& c) 
 }
 template <class It, class C> void sort(const __ftl_par_policy&, It f, It l, C c) {
   if constexpr (__ftl_par_ra<It>) __ftl_par_sort<false>(f, l, c);
-  else __ftl_par_seq([&] { sort(f, l, c); });
+  else __ftl_par_seq([&] { std::sort(f, l, c); });
 }
 template <class It> void sort(const __ftl_par_policy& p, It f, It l) { sort(p, f, l, less<>()); }
 template <class It, class C> void stable_sort(const __ftl_par_policy&, It f, It l, C c) {
   if constexpr (__ftl_par_ra<It>) __ftl_par_sort<true>(f, l, c);
-  else __ftl_par_seq([&] { stable_sort(f, l, c); });
+  else __ftl_par_seq([&] { std::stable_sort(f, l, c); });
 }
 template <class It> void stable_sort(const __ftl_par_policy& p, It f, It l) { stable_sort(p, f, l, less<>()); }
 
@@ -289,7 +289,10 @@ template <class I, unsigned long R, unsigned long... E> struct __ftl_dext : __ft
 template <class I, unsigned long... E> struct __ftl_dext<I, 0, E...> { using type = extents<I, E...>; };
 template <class I, unsigned long R> using dextents = typename __ftl_dext<I, R>::type;
 template <unsigned long R, class I = unsigned long> using dims = dextents<I, R>;
-template <class... I> extents(I...) -> extents<unsigned long, (I(), dynamic_extent)...>;
+template <class J> constexpr unsigned long __ftl_static_ext = dynamic_extent;
+template <class J> requires(__builtin_ftl_cxx26() && requires { typename integral_constant<unsigned long, J::value>; } && !is_same_v<remove_cv_t<decltype(J::value)>, bool>)
+constexpr unsigned long __ftl_static_ext<J> = J::value;
+template <class... I> extents(I...) -> extents<unsigned long, __ftl_static_ext<I>...>;
 
 struct layout_right;
 struct layout_left;
@@ -361,7 +364,7 @@ struct layout_stride {
     using size_type = typename X::size_type;
     using rank_type = typename X::rank_type;
     using layout_type = layout_stride;
-    constexpr mapping() noexcept = default;
+    constexpr mapping() noexcept : mapping(layout_right::mapping<X>()) {}
     template <class J> requires is_convertible_v<const J&, index_type>
     constexpr mapping(const X& e, span<J, X::rank()> s) noexcept : __e(e) {
       for (rank_type r = 0; r < X::rank(); ++r) __s[r] = index_type(s[r]);
@@ -399,10 +402,32 @@ struct layout_stride {
       return off;
     }
     static constexpr bool is_always_unique() noexcept { return true; }
-    static constexpr bool is_always_exhaustive() noexcept { return false; }
+    static constexpr bool is_always_exhaustive() noexcept {
+#ifndef __FTL_STRICT_STD
+      if (!__builtin_ftl_cxx26()) return false;
+#endif
+      for (rank_type r = 0; r < X::rank(); ++r)
+        if (X::static_extent(r) == 0) return true;
+      return X::rank() == 0;
+    }
     static constexpr bool is_always_strided() noexcept { return true; }
     static constexpr bool is_unique() noexcept { return true; }
-    constexpr bool is_exhaustive() const noexcept { return required_span_size() == index_type(__e.__product(0, X::rank())); }
+    constexpr bool is_exhaustive() const noexcept {
+#ifdef __FTL_STRICT_STD
+      const index_type m = index_type(__e.__product(0, X::rank()));
+      return m == 0 || required_span_size() == m;
+#endif
+      if (__builtin_ftl_cxx26() && __e.__product(0, X::rank()) == 0) return true;
+      bool used[X::rank() + 1] = {};
+      unsigned long want = 1;
+      for (rank_type n = 0, k; n < X::rank(); ++n, used[k] = true, want *= __e.extent(k)) {
+        k = X::rank();
+        for (rank_type r = 0; r < X::rank(); ++r)
+          if (!used[r] && (unsigned long)__s[r] == want && (k == X::rank() || __e.extent(r) == 1)) k = r;
+        if (k == X::rank()) return false;
+      }
+      return true;
+    }
     static constexpr bool is_strided() noexcept { return true; }
     constexpr index_type stride(rank_type r) const noexcept { return __s[r]; }
   };
@@ -480,10 +505,12 @@ template <class T, class X, class L = layout_right, class A = default_accessor<T
   constexpr index_type stride(rank_type r) const { return __m.stride(r); }
 };
 template <class T, class... J> requires((is_convertible_v<J, unsigned long> && ...) && sizeof...(J) > 0)
-explicit mdspan(T*, J...) -> mdspan<T, dextents<unsigned long, sizeof...(J)>>;
+explicit mdspan(T*, J...) -> mdspan<T, extents<unsigned long, __ftl_static_ext<J>...>>;
 template <class T, class J, unsigned long N> mdspan(T*, const array<J, N>&) -> mdspan<T, dextents<unsigned long, N>>;
 template <class T, class I, unsigned long... E> mdspan(T*, const extents<I, E...>&) -> mdspan<T, extents<I, E...>>;
 template <class T, class M> mdspan(T*, const M&) -> mdspan<T, typename M::extents_type, typename M::layout_type>;
+template <class C> requires(is_array_v<C> && rank_v<C> == 1) mdspan(C&) -> mdspan<remove_all_extents_t<C>, extents<unsigned long, extent_v<C, 0>>>;
+template <class P> requires(is_pointer_v<remove_reference_t<P>>) mdspan(P&&) -> mdspan<remove_pointer_t<remove_reference_t<P>>, extents<unsigned long>>;
 struct full_extent_t {
   explicit full_extent_t() = default;
 };
@@ -514,6 +541,18 @@ template <class S> constexpr unsigned long __ftl_sub_first(const S& s) {
   else if constexpr (requires { s.last; }) return (unsigned long)s.first;
   else return (unsigned long)get<0>(s);
 }
+template <class S> constexpr bool __ftl_sub_unit = !is_convertible_v<S, unsigned long>;
+template <class S> requires requires(S s) { s.stride; }
+constexpr bool __ftl_sub_unit<S> = __ftl_static_ext<decltype(S::stride)> == 1;
+template <class L, class... S> constexpr bool __ftl_sub_keeps(unsigned long rank) {
+  constexpr bool right = is_same_v<L, layout_right>;
+  const bool full[] = {(is_same_v<S, full_extent_t>)..., false}, unit[] = {__ftl_sub_unit<S>..., false};
+  for (unsigned long i = 0; i < rank; ++i) {
+    unsigned long r = right ? sizeof...(S) - 1 - i : i;
+    if (!(i + 1 < rank ? full[r] : unit[r])) return false;
+  }
+  return right || is_same_v<L, layout_left>;
+}
 template <class T, class X, class L, class A, class... S, unsigned long... K>
 constexpr auto __ftl_submdspan(const mdspan<T, X, L, A>& m, index_sequence<K...>, const S&... s) {
   using E = typename __ftl_sub_ext<extents<typename X::index_type>, 0, X, S...>::type;
@@ -538,7 +577,9 @@ constexpr auto __ftl_submdspan(const mdspan<T, X, L, A>& m, index_sequence<K...>
   bool past = ((!is_convertible_v<S, unsigned long> && __ftl_sub_first(s) == (unsigned long)m.extent(K)) || ...);
   unsigned long off = past ? (unsigned long)m.mapping().required_span_size() : (unsigned long)m.mapping()(I(__ftl_sub_first(s))...);
   using Acc = typename A::offset_policy;
-  return mdspan<T, E, layout_stride, Acc>(m.accessor().offset(m.data_handle(), off),
+  if constexpr (__ftl_sub_keeps<L, S...>(E::rank()))
+    return mdspan<T, E, L, Acc>(m.accessor().offset(m.data_handle(), off), typename L::template mapping<E>(E(ext)), Acc(m.accessor()));
+  else return mdspan<T, E, layout_stride, Acc>(m.accessor().offset(m.data_handle(), off),
                                           typename layout_stride::template mapping<E>(E(ext), str), Acc(m.accessor()));
 }
 template <class T, class X, class L, class A, class... S> requires(sizeof...(S) == X::rank())
@@ -581,10 +622,10 @@ template <bool U, class K, class C> void __ftl_flat_sort(vector<K>& ks, const C&
   if (__ftl_flat_sorted<U>(ks, c)) return;
   K *b = ks.data(), *e = b + ks.size();
   if constexpr (__ftl_flat_dir<K, C> != 0) {
-    stable_sort(b, e);
-    if (__ftl_flat_dir<K, C> < 0) reverse(b, e);
+    std::stable_sort(b, e);
+    if (__ftl_flat_dir<K, C> < 0) std::reverse(b, e);
   } else {
-    stable_sort(b, e, [&](const K& x, const K& y) { return c(x, y); });
+    std::stable_sort(b, e, [&](const K& x, const K& y) { return c(x, y); });
   }
   if constexpr (U) {
     K* w = b;
@@ -612,7 +653,7 @@ template <bool U, class K, class V, class C> void __ftl_flat_sort(vector<K>& ks,
       const unsigned long base = up ? (unsigned long)lo : (unsigned long)hi;
       vector<unsigned long> t((unsigned long)n);
       for (long i = 0; i < n; ++i) t[i] = (up ? (unsigned long)ks[i] - base : base - (unsigned long)ks[i]) << b | (unsigned long)i;
-      sort(t.data(), t.data() + n);
+      std::sort(t.data(), t.data() + n);
       for (long i = 0; i < n; ++i) {
         K k = (K)(up ? base + (t[i] >> b) : base - (t[i] >> b));
         put(k, (long)(t[i] & ((1UL << b) - 1)));
@@ -629,12 +670,12 @@ template <bool U, class K, class V, class C> void __ftl_flat_sort(vector<K>& ks,
     vector<E> t;
     t.reserve((unsigned long)n);
     for (long i = 0; i < n; ++i) t.push_back(E{ks[i], i});
-    stable_sort(t.data(), t.data() + n, [&](const E& x, const E& y) { return c(x.k, y.k); });
+    std::stable_sort(t.data(), t.data() + n, [&](const E& x, const E& y) { return c(x.k, y.k); });
     for (E& x : t) put(x.k, x.i);
   } else {
     vector<long> t((unsigned long)n);
     for (long i = 0; i < n; ++i) t[i] = i;
-    stable_sort(t.data(), t.data() + n, [&](long x, long y) { return c(ks[x], ks[y]); });
+    std::stable_sort(t.data(), t.data() + n, [&](long x, long y) { return c(ks[x], ks[y]); });
     for (long i : t) put(ks[i], i);
   }
   ks.swap(ok), vs.swap(ov);
@@ -754,8 +795,10 @@ template <class K, class V, class X> void __ftl_flat_put(vector<K>& ks, vector<V
     if (i == (long)n) vs.push_back(static_cast<V&&>(v));
     else vs.insert(vs.begin() + i, static_cast<V&&>(v));
   } catch (...) {
-    if (is_nothrow_move_assignable_v<K> && ks.size() > n && vs.size() == n) ks.erase(ks.begin() + i);
-    else if (ks.size() != n || vs.size() != n) ks.clear(), vs.clear();
+    if (is_nothrow_move_assignable_v<K> && is_nothrow_move_constructible_v<K> && ks.size() > n && vs.size() == n) ks.erase(ks.begin() + i);
+    else if (ks.size() != n || vs.size() != n || !is_nothrow_move_constructible_v<K> || !is_nothrow_move_constructible_v<V>
+             || !is_nothrow_move_assignable_v<K> || !is_nothrow_move_assignable_v<V>)
+      ks.clear(), vs.clear();
     throw;
   }
 }
@@ -875,7 +918,7 @@ template <class K, class V, class C = less<K>> class flat_map {
     __c.keys.clear();
     __c.values.clear();
   }
-  void swap(flat_map& o) noexcept { __c.keys.swap(o.__c.keys), __c.values.swap(o.__c.values), __ftl_adl_swap(__cmp, o.__cmp); }
+  void swap(flat_map& o) noexcept(is_nothrow_swappable_v<C>) { __ftl_adl_swap(__cmp, o.__cmp), __c.keys.swap(o.__c.keys), __c.values.swap(o.__c.values); }
   template <class Q> iterator lower_bound(const Q& k) { return iterator(this, __ftl_flat_bound(__c.keys, __cmp, __ftl_flat_key<K, C>(k), false)); }
   template <class Q> const_iterator lower_bound(const Q& k) const { return const_iterator(this, __ftl_flat_bound(__c.keys, __cmp, __ftl_flat_key<K, C>(k), false)); }
   template <class Q> iterator upper_bound(const Q& k) { return iterator(this, __ftl_flat_bound(__c.keys, __cmp, __ftl_flat_key<K, C>(k), true)); }
@@ -955,15 +998,28 @@ template <class K, class V, class C = less<K>> class flat_map {
     if (it == end()) throw out_of_range("flat_map::at");
     return __c.values[it.__i];
   }
+  template <class F> void __together(F change) {
+    if constexpr (is_nothrow_move_assignable_v<K> && is_nothrow_move_assignable_v<V>) change();
+    else try {
+        change();
+      } catch (...) {
+        clear();
+        throw;
+      }
+  }
   iterator erase(const_iterator pos) {
-    __c.keys.erase(__c.keys.begin() + pos.__i);
-    __c.values.erase(__c.values.begin() + pos.__i);
+    __together([&] {
+      __c.keys.erase(__c.keys.begin() + pos.__i);
+      __c.values.erase(__c.values.begin() + pos.__i);
+    });
     return iterator(this, pos.__i);
   }
   iterator erase(iterator pos) { return erase(const_iterator(pos)); }
   iterator erase(const_iterator first, const_iterator last) {
-    __c.keys.erase(__c.keys.begin() + first.__i, __c.keys.begin() + last.__i);
-    __c.values.erase(__c.values.begin() + first.__i, __c.values.begin() + last.__i);
+    __together([&] {
+      __c.keys.erase(__c.keys.begin() + first.__i, __c.keys.begin() + last.__i);
+      __c.values.erase(__c.values.begin() + first.__i, __c.values.begin() + last.__i);
+    });
     return iterator(this, first.__i);
   }
   size_type erase(const K& k) {
@@ -1060,7 +1116,7 @@ template <class K, class C = less<K>> class flat_set {
   }
   void replace(vector<K>&& k) { __k = static_cast<vector<K>&&>(k); }
   void clear() noexcept { __k.clear(); }
-  void swap(flat_set& o) noexcept { __k.swap(o.__k), __ftl_adl_swap(__cmp, o.__cmp); }
+  void swap(flat_set& o) noexcept(is_nothrow_swappable_v<C>) { __ftl_adl_swap(__cmp, o.__cmp), __k.swap(o.__k); }
   template <class Q> const_iterator lower_bound(const Q& k) const { return __k.begin() + __ftl_flat_bound(__k, __cmp, __ftl_flat_key<K, C>(k), false); }
   template <class Q> const_iterator upper_bound(const Q& k) const { return __k.begin() + __ftl_flat_bound(__k, __cmp, __ftl_flat_key<K, C>(k), true); }
   template <class Q> pair<const_iterator, const_iterator> equal_range(const Q& k) const { return {lower_bound(k), upper_bound(k)}; }
@@ -1075,6 +1131,15 @@ template <class K, class C = less<K>> class flat_set {
     else return __ftl_flat_bound(__k, __cmp, __ftl_flat_key<K, C>(k), true) - __ftl_flat_bound(__k, __cmp, __ftl_flat_key<K, C>(k), false);
   }
   template <class X> pair<const_iterator, bool> __insert(X&& x) {
+    if constexpr (is_nothrow_move_constructible_v<K> && is_nothrow_move_assignable_v<K>) return __insert_at(static_cast<X&&>(x));
+    else try {
+        return __insert_at(static_cast<X&&>(x));
+      } catch (...) {
+        __k.clear();
+        throw;
+      }
+  }
+  template <class X> pair<const_iterator, bool> __insert_at(X&& x) {
     const long n = (long)__k.size();
     if (!n || __cmp(__k[n - 1], x)) {
       __k.push_back(static_cast<X&&>(x));
@@ -1281,6 +1346,23 @@ template <class K, class V, class C, class P> unsigned long erase_if(flat_map<K,
 template <class K, class V, class C, class P> unsigned long erase_if(flat_multimap<K, V, C>& m, P pred) { return m.__erase_if(pred); }
 template <class K, class C, class P> unsigned long erase_if(flat_multiset<K, C>& s, P pred) { return s.__erase_if(pred); }
 template <class K, class C, class P> unsigned long erase_if(flat_set<K, C>& s, P pred) { return s.__erase_if(pred); }
+#define __FTL_FLAT_GUIDES(M, S)                                                                                         \
+template <class It> requires(input_iterator<It>) S(It, It) -> S<iter_value_t<It>>;                                      \
+template <class It> requires(input_iterator<It>)                                                                        \
+M(It, It) -> M<remove_const_t<typename iter_value_t<It>::first_type>, typename iter_value_t<It>::second_type>;          \
+template <class It, class C> requires(input_iterator<It> && !__ftl_alloc_like<C>) S(It, It, C) -> S<iter_value_t<It>, C>; \
+template <class It, class C> requires(input_iterator<It> && !__ftl_alloc_like<C>)                                       \
+M(It, It, C) -> M<remove_const_t<typename iter_value_t<It>::first_type>, typename iter_value_t<It>::second_type, C>;    \
+template <class R> S(from_range_t, R&&) -> S<__ftl_rv_t<R>>;                                                            \
+template <class R, class C> requires(!__ftl_alloc_like<C>) S(from_range_t, R&&, C) -> S<__ftl_rv_t<R>, C>;              \
+template <class R> requires requires(R& r) { begin(r); end(r); } M(from_range_t, R&&) -> M<__ftl_rk_t<R>, __ftl_rm_t<R>>; \
+template <class R, class C> requires(!__ftl_alloc_like<C>) M(from_range_t, R&&, C) -> M<__ftl_rk_t<R>, __ftl_rm_t<R>, C>; \
+template <class K, class V> M(initializer_list<pair<K, V>>) -> M<K, V>;                                                 \
+template <class K> S(initializer_list<K>) -> S<K>;                                                                     \
+template <class K, class V, class C> requires(!__ftl_alloc_like<C>) M(initializer_list<pair<K, V>>, C) -> M<K, V, C>;
+__FTL_FLAT_GUIDES(flat_map, flat_set)
+__FTL_FLAT_GUIDES(flat_multimap, flat_multiset)
+#undef __FTL_FLAT_GUIDES
 //@section inplace_vector
 template <class T> void __ftl_iv_reverse(T* a, T* b) {
   while (a < --b) {

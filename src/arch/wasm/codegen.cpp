@@ -441,6 +441,11 @@ class FuncGen {
             case Op::Const:
                 if (want == ValType::I32) return i32c(i32(v->imm));
                 if (want == ValType::I64) return i64c(v->imm);
+                if (want == ValType::V128 && v->imm == 0) {
+                    op(Opc::V128Const);
+                    c_.insert(c_.end(), 16, 0);
+                    return;
+                }
                 i64c(v->imm);
                 return convert(ValType::I64, want);
             case Op::FConst: {
@@ -812,7 +817,7 @@ class FuncGen {
             {Opc::F64x2Add, Opc::F64x2Sub, Opc::F64x2Mul, Opc::F64x2Div, Opc::F64x2Sqrt},
             {Opc::F32x4Add, Opc::F32x4Sub, Opc::F32x4Mul, Opc::F32x4Div, Opc::F32x4Sqrt}};
         bool f32 = i->ty == Ty::V128 && i->mem == Ty::F32, lanes = f32 || i->ty == Ty::V2F64;
-        if (i->op == Op::Splat && i->ops[0]->is_const(0)) {
+        if (i->is_const(0) || (i->op == Op::Splat && i->ops[0]->is_const(0))) {
             op(Opc::V128Const);
             c_.insert(c_.end(), 16, 0);
         } else if (i->op == Op::VConst && ty_size(i->ty) == 16) {
@@ -902,7 +907,7 @@ class FuncGen {
         if (!lex_options.optimize && (!c->musttail || (g->dispatch_arg >= 0 && g->fnptr_table.empty())))
             return TailMiss::PointerAtO0;
         const Inst* r = in.back();
-        if (f_.calls_setjmp || g->name.find("setjmp") != String::npos) return TailMiss::Setjmp;
+        if (f_.calls_setjmp || IR::returns_twice(g->name)) return TailMiss::Setjmp;
         if (r->ops.size() > 1 || (r->ops.size() == 1 && r->ops[0] != c)) return TailMiss::WorkAfter;
         if ((g->undefined && target_host_function(g->name) && host_import(g->name).first.empty()) || bulk_memory(g)
             || (g->is_runtime && g->name == "__ftl_fnptr_raw") || g->params.size() != c->ops.size()

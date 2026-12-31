@@ -7,6 +7,46 @@
 
 namespace Ftl::IR {
 
+bool fold_packed_bytes(Function& f) {
+    Vec<u32> uses;
+    Replacer repl(f);
+    for (Inst* mask : insts_of(f)) {
+        if (mask->op != Op::And || mask->ty != Ty::I32 || !mask->ops[1]->is_const(255)) continue;
+        Inst* shift = mask->ops[0];
+        if (shift->op != Op::Shr || shift->ty != Ty::I32) continue;
+        Inst *load = shift->ops[0], *bits = shift->ops[1];
+        if (load->op != Op::Load || load->mem != Ty::I32 || load->ty != Ty::I32 || load->mem_signed) continue;
+        Inst* addr = load->ops[0];
+        if (addr->op != Op::Add || addr->ty != Ty::I64 || addr->ops[0]->ty != Ty::I64) continue;
+        if (bits->op == Op::Trunc && bits->ops[0]->ty == Ty::I64) bits = bits->ops[0];
+        if (bits->op != Op::Shl || !bits->ops[1]->is_const(3)) continue;
+        Inst* lane = bits->ops[0];
+        if (lane->op != Op::And || !lane->ops[1]->is_const(3)) continue;
+        Inst *index = lane->ops[0], *offset = addr->ops[1];
+        if (uses.empty()) count_operand_uses(f, uses);
+        if (uses[load->id] != 1 || uses[shift->id] != 1 || uses[addr->id] != 1) continue;
+        if (index->ty == Ty::I32) {
+            if (offset->op != Op::Shl || offset->ty != Ty::I64 || !offset->ops[1]->is_const(2) || uses[offset->id] != 1) continue;
+            Inst* ext = offset->ops[0];
+            if (ext->op != Op::ZExt || ext->ty != Ty::I64 || uses[ext->id] != 1) continue;
+            Inst* word = ext->ops[0];
+            if (word->op != Op::Shr || word->ty != Ty::I32 || word->ops[0] != index || !word->ops[1]->is_const(2)) continue;
+            set_operand(ext, 0, index);
+            index = ext;
+        } else if (index->ty != Ty::I64 || offset->op != Op::And || offset->ty != Ty::I64
+                   || offset->ops[0] != index || !offset->ops[1]->is_const(-4)) {
+            continue;
+        }
+        set_operand(addr, 1, index);
+        addr->drop_ub_flags();
+        load->mem = Ty::I8;
+        load->tbaa = 0;
+        load->set_align(1);
+        repl.set(mask, load);
+    }
+    return repl.apply(f);
+}
+
 void rebase_on_increment(Function& f) {
     Vec<Inst*> new_consts;
     UnorderedMap<Inst*, Vec<Inst*>> adds;
@@ -173,10 +213,12 @@ void disjoint_ors_as_adds(Function& f) {
 
 void xors_of_ands_as_andn(Function& f) {
     Vec<u32> uses;
+    Vec<Inst*> dead;
+    Inst* minus_one[2] = {nullptr, nullptr};
     for (Block* b : f.blocks)
         for (Inst* i : b->insts) {
-            if (i->op != Op::Xor || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
-            for (int s = 0; s < 2; ++s) {
+            if ((i->op != Op::Xor && i->op != Op::Sub) || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
+            for (int s = i->op == Op::Sub; s < 2; ++s) {
                 Inst* x = i->ops[s];
                 Inst* y = i->ops[1 - s];
                 if (x->op != Op::And || x->ty != i->ty || y->is_const() || x->ops[0] == x->ops[1]
@@ -185,13 +227,27 @@ void xors_of_ands_as_andn(Function& f) {
                 if (uses.empty()) count_operand_uses(f, uses);
                 if (usize(x->id) >= uses.size() || uses[x->id] != 1) continue;
                 Inst* a = x->ops[x->ops[0] == y ? 1 : 0];
-                x->set_op(Op::Not);
-                set_operands(x, {a});
+                bool neg = a->op == Op::Neg && a->ops[0] == y;
+                bool dec = a->op == Op::Add && a->ops[0] == y && a->ops[1]->op == Op::Const && a->ops[1]->imm == -1;
+                if (i->op == Op::Sub && !neg && !dec) continue;
+                if ((neg || dec) && uses[a->id] == 1) dead.push_back(a);
+                x->set_op(neg ? Op::Add : dec ? Op::Neg : Op::Not);
+                if (neg) {
+                    Inst*& m = minus_one[i->ty == Ty::I64];
+                    if (!m) m = f.new_inst(Op::Const, i->ty), m->imm = -1;
+                    set_operands(x, {y, m});
+                } else {
+                    set_operands(x, {dec ? y : a});
+                }
                 i->set_op(Op::And);
+                i->nsw = false;
                 set_operands(i, {y, x});
                 break;
             }
         }
+    for (Inst* d : dead) d->block->erase_at(d->block->index_near(d, 0));
+    for (Inst* m : minus_one)
+        if (m) f.blocks[0]->insert_at(0, m);
 }
 
 void widen_scaled_int_indexes(Function& f) {

@@ -778,8 +778,8 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
             case Op::Popcnt: return ranged(LaneOp::Popcnt, scalar, o[0], -1, 0, min(8 * scalar, unsigned_bits(at(o[0]).lo, at(o[0]).hi)));
             case Op::Clz:
             case Op::Ctz:
-                if (scalar != 4 || min_w_ > 4) return -1;
-                return ranged(i->op == Op::Clz ? LaneOp::Clz : LaneOp::Ctz, 4, o[0], -1, 0, 32);
+                if (min_w_ > scalar || (scalar != 4 && !has_lzcnt())) return -1;
+                return ranged(i->op == Op::Clz ? LaneOp::Clz : LaneOp::Ctz, scalar, o[0], -1, 0, 8 * scalar);
             case Op::FAdd: return fnode(LaneOp::FAdd, i->ty == Ty::F32 ? 4 : 8, o[0], o[1]);
             case Op::FSub: return fnode(LaneOp::FSub, i->ty == Ty::F32 ? 4 : 8, o[0], o[1]);
             case Op::FMul: return fnode(LaneOp::FMul, i->ty == Ty::F32 ? 4 : 8, o[0], o[1]);
@@ -1031,8 +1031,8 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
             case LaneOp::Quot: natural(value_bits(l.a), x->hi < 65536 && magic_of(u64(l.imm), 16, u64(x->hi)).m ? 2 : 4, 4); return true;
             case LaneOp::Popcnt: natural(min(8 * all, unsigned_bits(x->lo, x->hi)), 1, all); return true;
             case LaneOp::Member: l.w = 1; return true;
-            case LaneOp::MulHi32: case LaneOp::MulHi32U: case LaneOp::Clz:
-            case LaneOp::Ctz: l.w = 4; return min_w_ <= 4;
+            case LaneOp::MulHi32: case LaneOp::MulHi32U: l.w = 4; return min_w_ <= 4;
+            case LaneOp::Clz: case LaneOp::Ctz: l.w = l.scalar; return min_w_ <= l.w;
             case LaneOp::FToInt:
                 l.w = 4;
                 l.partial = l.scalar == 8;
@@ -1053,7 +1053,8 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
             case LaneOp::Sar: ops = l.w == 8 || l.w == 1 ? 4 : 1; break;
             case LaneOp::Quot: case LaneOp::MulHi32: case LaneOp::MulHi32U: case LaneOp::LongToF:
             case LaneOp::ULongToF: ops = 6; break;
-            case LaneOp::Popcnt: case LaneOp::Clz: case LaneOp::Ctz: ops = 7; break;
+            case LaneOp::Popcnt: ops = 7; break;
+            case LaneOp::Clz: case LaneOp::Ctz: ops = has_lzcnt() ? 3 : 7; break;
             case LaneOp::Bitrev: case LaneOp::Gather: case LaneOp::Member: ops = 6; break;
             case LaneOp::WordToF: case LaneOp::RotlV: ops = 4; break;
             case LaneOp::Select: case LaneOp::FSelect: ops = 2; break;
@@ -1748,6 +1749,8 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
         if (m.add) q = vmake(Op::Add, 4, {vmake(Op::Shr, 4, {vmake(Op::Sub, 4, {x, q}), imm(1)}), q});
         return m.shift ? vmake(Op::Shr, 4, {q, imm(m.shift)}) : q;
     }
+    bool has_lzcnt() const { return m_ && (isa_of(m_->isa, f_) & Avx512); }
+    Inst* lzcnt(int w, Inst* x) { return one(0x44 | map38 | vop_evex | (w == 8 ? vop_w : 0), x); }
     Inst* byte_popcount(Inst* x) {
         u8 t[32];
         for (int k = 0; k < 32; ++k) t[k] = u8(std::popcount(u32(k & 15)));
@@ -1932,6 +1935,7 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
             }
             case LaneOp::Gather: return gather(l, k);
             case LaneOp::Popcnt: {
+                if (w >= 4 && m_ && (isa_of(m_->isa, f_) & Avx512Icl)) return one(0x55 | map38 | vop_evex | (w == 8 ? vop_w : 0), x());
                 Inst* c = byte_popcount(x());
                 if (w == 1) return c;
                 if (w == 8) return two(0xF6, c, cst(4, 0));
@@ -1940,12 +1944,14 @@ class LanesVectorizer : public LoopDriver<LanesVectorizer> {
             }
             case LaneOp::Clz: {
                 Inst* v = x();
+                if (has_lzcnt()) return lzcnt(w, v);
                 Inst* top = two(0xDF, vmake(Op::Shr, 4, {v, imm(1)}), v);
                 Inst* e = vmake(Op::Shr, 4, {one(0x5B | ps, top), imm(23)});
                 return extreme_of(LaneOp::MinS, 2, false, two(0xD9, cst(4, 158), e), cst(4, 32));
             }
             case LaneOp::Ctz: {
                 Inst* v = x();
+                if (has_lzcnt()) return vmake(Op::Sub, w, {cst(w, 8 * w), lzcnt(w, two(0xDF, v, vmake(Op::Add, w, {v, cst(w, -1)})))});
                 Inst* low = vmake(Op::And, 4, {v, vmake(Op::Sub, 4, {cst(4, 0), v})});
                 Inst* f = one(0x5B | ps, low);
                 Inst* e = vmake(Op::Shr, 4, {vmake(Op::Add, 4, {f, f}), imm(24)});

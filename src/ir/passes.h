@@ -80,6 +80,8 @@ bool decision_op(Op op);
 bool if_convert(Function& f, bool wide, bool floats = false, bool extremes = false);
 bool blend_condition(const Inst* c, Ty ty);
 bool extreme_update(const Block* s);
+[[nodiscard]] int select_minmax(const Inst* i);
+[[nodiscard]] Inst* abs_source(Inst* i, bool f32);
 bool fold_branch_selects(Function& f);
 bool recognize_bit_loops(Function& f, bool popcnt);
 bool unroll_and_jam(const Module& m, Function& f);
@@ -164,6 +166,7 @@ bool fold_dominated_branches(Function& f, bool null_facts, bool* signs = nullptr
 bool fold_loop_bound_compares(Function& f);
 bool fold_ranged_checks(Function& f);
 void expand_ovf(Function& f);
+bool fold_packed_bytes(Function& f);
 bool carry_loop_values(Function& f);
 bool lower_target_ops(Function& f, bool optimized = true);
 inline constexpr i64 fp_to_u64 = 1, fp_to_u64_saturated = 2, fp_to_i64_saturated = 3;

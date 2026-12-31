@@ -150,7 +150,8 @@ void append_host_thunks(Image& img, IR::Module& m) {
     usize n = img.link.relocs.size();
     for (usize k = 0; k < n; ++k) {
         Function* f = img.link.relocs[k].func;
-        if (img.link.relocs[k].kind != RelocKind::CallRel32 || !f->undefined || f->text_pos >= 0) continue;
+        RelocKind kind = img.link.relocs[k].kind;
+        if ((kind != RelocKind::CallRel32 && kind != RelocKind::CallRel32Off) || !f->undefined || f->text_pos >= 0) continue;
         String dll, name;
         if (auto it = m.host_imports.find(f); it != m.host_imports.end())
             dll = it->second.first, name = it->second.second;
@@ -162,6 +163,7 @@ void append_host_thunks(Image& img, IR::Module& m) {
         f->text_pos = i64(img.a.pos());
         Span<const Ty> args(f->params.data(), f->params.size());
         if (dll == "*") {
+            if (args.empty()) fatal("'{}': import_module(\"*\") needs the address to call as its first parameter", f->name);
             host_call(img.a, args.subspan(1), f->ret_ty, f->ret_bool);
             continue;
         }

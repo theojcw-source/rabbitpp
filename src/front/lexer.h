@@ -57,7 +57,7 @@ enum class Tok : u8 {
     X(size_t, F) X(_Static_assert, T) X(static_assert, T) X(static_cast, 0) X(std, 0) X(strong_ordering, S)        \
     X(this, 0) X(__thread, S) X(_Thread_local, S) X(thread_local, S) X(throw, E) X(to, 0) X(try, T) X(__typeof, S) \
     X(__typeof__, S) X(typeof, S) X(typeof_unqual, S) X(__uint128_t, SE) X(uint16_t, F) X(uint32_t, F)             \
-    X(uint64_t, F) X(uint8_t, F) X(__underlying_type, S) X(union, S) X(value, 0) X(views, E) X(virtual, S)         \
+    X(uint64_t, F) X(uint8_t, F) X(__underlying_type, S) X(__remove_cv, S) X(__remove_reference, S) X(__remove_cvref, S) X(__remove_pointer, S) X(union, S) X(value, 0) X(views, E) X(virtual, S)         \
     X(__volatile__, 0) X(weak_ordering, S) K(dtor, "~") K(operator_call, "operator()") K(assign, "operator=")
 enum : u8 { NameSpec = 2, NameExpr = 4, NameStmt = 8, NameFixedInt = 16, NameBuiltin = 32, NameBuiltinKnown = 64 };
 enum : u8 { NameCls_0 = 0, NameCls_S = NameSpec, NameCls_E = NameExpr, NameCls_SE = NameSpec | NameExpr,
@@ -129,7 +129,7 @@ enum : u8 {
     SufRadix = 0x80
 };
 enum : u8 { SufChar8 = 0x08, SufChar16 = 0x10, SufChar32 = 0x20, SufWide = 0x08 };
-enum : u8 { SufStr8 = 0x04 };
+enum : u8 { SufUnevalEscape = 0x01, SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufGlobalStd = 0x20, SufGlobalGap = 0x10 };
 enum : u8 { SufFallthrough = 1 };
@@ -140,6 +140,7 @@ enum : u8 { SufCounted = 0x10, SufBlock = 0x20 };       // on the `*` read for t
 // attributes ms_struct and transparent_union.
 inline constexpr u8 suf_ms_struct = 0x80, suf_transparent = 0x40;
 enum : u8 { SufMustTail = 1 };
+enum : u8 { SufGnuAligned = 0x20 };
 
 struct Token {
     Tok kind;
@@ -305,6 +306,7 @@ struct LexResult {
         u32 name;
         u32 target;
         u8 kind;
+        bool dtor, deleted;
         SrcLoc at, target_at;
         Vec<Token> args;
         Vec<u32> outer;
@@ -381,6 +383,16 @@ struct LexOptions {
     u8 contracts = 0;
 };
 extern LexOptions lex_options;
+#if defined(__linux__) || defined(__APPLE__)
+constexpr usize template_token_room = usize{1} << 25;
+#else
+constexpr usize template_token_room = 0;
+#endif
+inline usize template_room_beside(usize room) {
+    for (usize more = template_token_room; more > template_token_room / 128; more /= 2)
+        if (void* p = std::malloc((room + more) * sizeof(Token))) return std::free(p), more;
+    return 0;
+}
 enum : u8 { ContractIgnore = 1, ContractObserve, ContractEnforce, ContractQuickEnforce };
 struct ProgramFiles {
     enum : i32 { Builtin = -1, EmptyName = -2, Unseen = INT32_MIN };
@@ -417,6 +429,7 @@ struct ProgramFiles {
     Vec<Pair<u32, u32>> line_reads;
     Vec<Vec<u32>> unit_read_sets;
     Vec<Vec<u32>> unit_exact_reads;
+    Vec<Vec<u32>> unit_read_after;
     i32 target(u32 line) const {
         auto it = std::lower_bound(includes.begin(), includes.end(), line,
                                    [](const Pair<u32, i32>& a, u32 l) { return a.first < l; });

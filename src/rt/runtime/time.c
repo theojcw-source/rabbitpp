@@ -32,6 +32,9 @@ struct stat {
   union { struct timespec st_atim; long st_atime; };
   union { struct timespec st_mtim; long st_mtime; };
   union { struct timespec st_ctim; long st_ctime; };
+#if defined(__APPLE__)
+  struct timespec st_birthtimespec;
+#endif
 #if defined(__x86_64__)
   long __unused[3];
 #else
@@ -41,7 +44,9 @@ struct stat {
 int fstat(int fd, struct stat* st);
 int S_ISREG(unsigned m) { return (m & 0170000) == 0100000; }
 int S_ISDIR(unsigned m) { return (m & 0170000) == 0040000; }
-double difftime(long a, long b) { return (double)(a - b); }
+double difftime(long a, long b) {
+  return a >= b ? (double)((unsigned long)a - (unsigned long)b) : -(double)((unsigned long)b - (unsigned long)a);
+}
 long __ftl_days_from_civil(long y, long m, long d) {
   y -= m <= 2;
   long era = (y >= 0 ? y : y - 399) / 400;

@@ -262,7 +262,7 @@ struct __ftl_rx_text {
     bool before = f & regex_constants::match_prev_avail;
     __k = __ftl_rx_width(re);
     __r = new __rep;
-    __r->s.resize((unsigned long)(distance(b, e) + before) * __k);
+    __r->s.resize((unsigned long)(std::distance(b, e) + before) * __k);
     char* d = __r->s.data();
     if (before) {
       It p = b;
@@ -338,7 +338,7 @@ template <class It, class C, class Tr> class __ftl_rx_iter {
   using iterator_concept = input_iterator_tag;
   It __b = It();
   __ftl_rx_text __t;
-  sregex_iterator __it;
+  cregex_iterator __it;
   value_type __m;
   __ftl_rx_iter() {}
   __ftl_rx_iter(It b, It e, const regex_type& re, regex_constants::match_flag_type f = regex_constants::match_default)
@@ -381,11 +381,11 @@ template <class It, class C, class Tr> class __ftl_rx_token_iter {
   using __flag = regex_constants::match_flag_type;
   It __b = It();
   __ftl_rx_text __t;
-  sregex_token_iterator __it;
+  cregex_token_iterator __it;
   value_type __cur;
   template <class S> void __init(It b, It e, const regex_type& re, const S& subs, __flag f) {
     __b = b, __t = __ftl_rx_text(b, e, re, f);
-    __it = sregex_token_iterator(__t.__b, __t.__e, __ftl_rx_narrow(re), subs, f);
+    __it = cregex_token_iterator(__t.__b, __t.__e, __ftl_rx_narrow(re), subs, f);
     __it.__it.__k = __t.__k;
     __map();
   }
@@ -412,8 +412,8 @@ template <class It, class C, class Tr> class __ftl_rx_token_iter {
   __ftl_rx_token_iter(It, It, const regex_type&&, const int (&)[N], __flag = regex_constants::match_default) = delete;
   void __map() {
     if (__it.__end) return;
-    __cur.first = next(__b, (__it->first - __t.__b) / __t.__k);
-    __cur.second = next(__b, (__it->second - __t.__b) / __t.__k);
+    __cur.first = std::next(__b, (__it->first - __t.__b) / __t.__k);
+    __cur.second = std::next(__b, (__it->second - __t.__b) / __t.__k);
     __cur.matched = __it->matched;
   }
   const value_type& operator*() const { return __cur; }
@@ -430,7 +430,10 @@ template <class It, class C, class Tr> class __ftl_rx_token_iter {
   }
   bool operator==(const __ftl_rx_token_iter& o) const {
     if (__it.__end || o.__it.__end) return __it.__end == o.__it.__end;
-    return __b == o.__b && __cur.first == o.__cur.first && __cur.second == o.__cur.second && __it.__k == o.__it.__k;
+    if (__it.__tail || o.__it.__tail) return __it.__tail == o.__it.__tail && __cur == o.__cur;
+    const sregex_iterator &x = __it.__it, &y = o.__it.__it;
+    return __b == o.__b && x.__e - x.__b == y.__e - y.__b && x.__re == y.__re && x.__f == y.__f && __it.__k == o.__it.__k
+           && x.__m.position() == y.__m.position() && x.__m.length() == y.__m.length() && __it.__subs == o.__it.__subs;
   }
   bool operator==(default_sentinel_t) const { return __it.__end; }
 };
@@ -438,9 +441,10 @@ template <class It, class C, class Tr> struct __ftl_rx_iter_of {
   using match = __ftl_rx_iter<It, C, Tr>;
   using token = __ftl_rx_token_iter<It, C, Tr>;
 };
-template <> struct __ftl_rx_iter_of<const char*, char, regex_traits<char>> {
-  using match = sregex_iterator;
-  using token = sregex_token_iterator;
+template <class It> requires (is_same_v<It, const char*> || is_same_v<It, string::const_iterator>)
+struct __ftl_rx_iter_of<It, char, regex_traits<char>> {
+  using match = __ftl_rx_cursor<It>;
+  using token = __ftl_rx_tokens<It>;
 };
 template <class It, class C = typename __ftl_rx_it<It>::value_type, class Tr = regex_traits<C>>
 using regex_iterator = typename __ftl_rx_iter_of<It, C, Tr>::match;

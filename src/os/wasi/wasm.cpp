@@ -343,7 +343,7 @@ void write_module(const char* path, Image& img, Module& m) {
     sec.push_back(1);
     put_uleb(sec, names.size());
     sec.insert(sec.end(), names.begin(), names.end());
-    put_section(out, 0, sec);
+    if (!m.strip) put_section(out, 0, sec);
     write_output_file(path, {StringView(reinterpret_cast<const char*>(out.data()), out.size())}, false);
 }
 }

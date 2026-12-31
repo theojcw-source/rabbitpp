@@ -1070,10 +1070,21 @@ int sched_getcpu(void) { return 0; }
 int sched_setaffinity(int pid, unsigned long size, const cpu_set_t* set) {
   return (int)__ftl_sysret(__ftl_syscall(203, pid, (long)size, (long)set, 0, 0, 0));
 }
-int sched_getscheduler(int pid) { return 0; }
-int sched_setscheduler(int pid, int policy, const void* p) { return policy ? (int)__ftl_sysret(-1) : 0; }
-int sched_getparam(int pid, struct sched_param* p) { return p->sched_priority = 0, 0; }
-int sched_setparam(int pid, const struct sched_param* p) { return p->sched_priority ? (int)__ftl_sysret(-22) : 0; }
+static long __ftl_wasi_sched_pid(int pid) { return pid < 0 ? -22 : pid && pid != __ftl_wasi_pid ? -3 : 0; }
+int sched_getscheduler(int pid) { return (int)__ftl_sysret(__ftl_wasi_sched_pid(pid)); }
+int sched_setscheduler(int pid, int policy, const void* p) {
+  long r = __ftl_wasi_sched_pid(pid);
+  return (int)__ftl_sysret(r ? r : policy ? -1 : 0);
+}
+int sched_getparam(int pid, struct sched_param* p) {
+  long r = __ftl_wasi_sched_pid(pid);
+  if (!r) p->sched_priority = 0;
+  return (int)__ftl_sysret(r);
+}
+int sched_setparam(int pid, const struct sched_param* p) {
+  long r = __ftl_wasi_sched_pid(pid);
+  return (int)__ftl_sysret(r ? r : p->sched_priority ? -22 : 0);
+}
 int sched_get_priority_max(int policy) { return policy == 1 || policy == 2 ? 99 : 0; }
 int sched_get_priority_min(int policy) { return policy == 1 || policy == 2 ? 1 : 0; }
 int sched_rr_get_interval(int pid, struct timespec* t) {
@@ -1096,6 +1107,7 @@ int prctl(int option, ...) {
   va_end(ap);
   if (option == 3) return 1;
   if (option == 4) return 0;
+  if (option == 31 || option == 32) return 0;
   if (option == 15) strncpy(__ftl_wasi_comm, s, 15);
   else if (option == 16) memcpy(s, __ftl_wasi_comm, 16);
   else return (int)__ftl_sysret(-22);
@@ -1399,7 +1411,8 @@ int fchmod(int fd, unsigned mode) {
 }
 int fchmodat(int dir, const char* path, unsigned mode, int flags) {
   struct stat st;
-  return (int)__ftl_sysret(flags & ~0x100 ? -22 : __ftl_wasi_fstatat(dir, path, &st, flags));
+  long r = flags & ~0x100 ? -22 : __ftl_wasi_fstatat(dir, path, &st, flags);
+  return (int)__ftl_sysret(r ? r : (flags & 0x100) && (st.st_mode & 0170000) == 0120000 ? -95 : 0);
 }
 static unsigned __ftl_wasi_umask = 022;
 unsigned umask(unsigned mask) {

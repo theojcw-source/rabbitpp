@@ -162,6 +162,9 @@ bool letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
 bool digit(char c) { return c >= '0' && c <= '9'; }
 bool space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
+// A dimension's exponent as computed, if an int holds it (nested exponents and products: no wrap to a plain number)
+bool fits(i64 x) { return x >= INT32_MIN && x <= INT32_MAX; }
+
 struct Parsed {
     f64 scale = 1;
     Dim d{};
@@ -215,7 +218,10 @@ struct Reader {
         if (e > 9) return fail(e_at, "an exponent is at most 9", i - e_at), p;
         if (neg) e = -e;
         p.scale = std::pow(p.scale, e);
-        for (int& x : p.d) x *= e;
+        for (int& x : p.d) {
+            if (!fits(i64(x) * e)) return fail(e_at, "this exponent puts a dimension out of range", i - e_at), p;
+            x *= e;
+        }
         return p;
     }
     Parsed product() {
@@ -224,14 +230,19 @@ struct Reader {
             skip_space();
             if (i >= s.size() || at() == ')') break;
             bool divide = at() == '/';
+            u32 op = i;
             if (divide || at() == '*' || at() == '.') {
-                u32 op = i++;
+                ++i;
                 skip_space();
                 if (i >= s.size()) return fail(op, "expected a unit after this '" + String(1, s[op]) + "'"), p;
             }
             Parsed q = factor();
             p.scale = divide ? p.scale / q.scale : p.scale * q.scale;
-            for (usize k = 0; k < 6; ++k) p.d[k] += divide ? -q.d[k] : q.d[k];
+            for (usize k = 0; k < 6; ++k) {
+                i64 x = i64(p.d[k]) + (divide ? -i64(q.d[k]) : i64(q.d[k]));
+                if (!fits(x)) return fail(op, "this product puts a dimension out of range"), p;
+                p.d[k] = int(x);
+            }
         }
         return p;
     }

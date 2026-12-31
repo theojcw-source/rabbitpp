@@ -212,6 +212,7 @@ inline const StdHeader std_headers[] = {
     {"format", "format format_to format_to_n formatted_size vformat vformat_to formatter format_string wformat_string format_args wformat_args make_format_args make_wformat_args basic_format_arg basic_format_args basic_format_context format_context wformat_context format_parse_context wformat_parse_context basic_format_parse_context format_error visit_format_arg runtime_format range_format format_kind range_formatter enable_nonlocking_formatter_optimization"},
     {"ranges", "ranges views"},
     {"span", "span dynamic_extent as_bytes as_writable_bytes"},
+    {"ftl/sha256.h", "sha256 sha256_hex sha256_state"},
     {"functional", "*function bind hash less greater plus minus multiplies divides modulus negate equal_to not_equal_to greater_equal less_equal logical_and logical_or logical_not bit_and bit_or bit_xor bit_not ref cref reference_wrapper invoke invoke_r mem_fn not_fn placeholders bind_front bind_back identity default_searcher boyer_moore_searcher boyer_moore_horspool_searcher move_only_function"},
 };
 //@end

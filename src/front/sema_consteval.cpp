@@ -438,7 +438,8 @@ struct ConstEval {
         return k < 32 ? ((m >> k) & 1) || (t->kind == TypeKind::Char && t->is_unsigned()) : t->is_unsigned();
     }
     [[gnu::always_inline]] static i64 wrap(i64 v, Type* t) {
-        if (!t || t->size >= 8 || !t->is_integer()) return v;
+        if (!t || !t->is_integer()) return v;
+        if (t->bitw) [[unlikely]] return Parser::wrap_int(v, t);
         switch (t->size) {
             case 1: return t->kind == TypeKind::Bool ? v != 0 : uns(t) ? u8(v) : i8(v);
             case 2: return uns(t) ? u16(v) : i16(v);
@@ -851,7 +852,7 @@ struct ConstEval {
         }
         u64 raw;
         switch (n) {
-            case 1: raw = q[0]; break;
+            case 1: return uns(t) ? i64{q[0]} : i64{i8(q[0])};
             case 2: {
                 u16 x;
                 std::memcpy(&x, q, 2);
@@ -997,7 +998,9 @@ struct ConstEval {
         B.written = true;
         if (lasting && !B.lasting) B.lasting = true, keep_floor = std::max<usize>(keep_floor, b + 1);
     }
-    bool lendable(const Var* v) const { return v->ty->size >= borrow_bytes && v->ty->size <= eval_max_block_bytes; }
+    bool lendable(const Var* v) const {
+        return (v->ty->size >= borrow_bytes || !v->crelocs().empty()) && v->ty->size <= eval_max_block_bytes;
+    }
     void lend_relocs(u32 b, Var* v) {
         mem[b].filled = u32(lenders.size());
         lenders.push_back(v);
@@ -1114,7 +1117,7 @@ struct ConstEval {
             mem[b].written = true;
         } else if (v->ty->needs_zero_init() && (depth > 0 || v->is_temp)) {
             mem[b].written = true;
-        } else if (depth == 0 && v->ty->kind == TypeKind::Ref && v->ty->base->size) {
+        } else if (depth == 0 && v->ty->kind == TypeKind::Ref && (v->ty->base->size || valueless(v->ty->base))) {
             u32 rb = new_lasting_block(v->ty->base->size);
             if (!ok) return 0;
             mem[rb].check_init = mem[rb].frozen = mem[rb].referent = true;
@@ -1145,6 +1148,19 @@ struct ConstEval {
         return load(var_addr(cur_fn->params[0]), cur_fn->params[0]->ty);
     }
 
+    void discard(Expr* e) {
+        if (!ok) return;
+        if ((e->kind == ExprKind::Var || e->kind == ExprKind::Comma || e->kind == ExprKind::Deref) && discarded_lvalue(e))
+            return;
+        eval(e);
+    }
+    [[gnu::noinline]] bool discarded_lvalue(Expr* e) {
+        if (!cxx || e->ty->is_aggregate() || (e->ty->cv & Type::cv_volatile) || e->ty->vol) return false;
+        if (e->kind == ExprKind::Var) return true;
+        if (e->kind == ExprKind::Comma) return discard(e->a), discard(e->b), true;
+        return e->kind == ExprKind::Deref && e->a->kind == ExprKind::Var && e->a->var->ty->kind == TypeKind::Ref;
+    }
+
     i64 addr(Expr* e) {
         if (!ok) return 0;
         switch (e->kind) {
@@ -1161,7 +1177,7 @@ struct ConstEval {
             case ExprKind::Member:
                 if (e->bit_width) return fail(), 0;
                 return addr(e->a) + e->ival;
-            case ExprKind::Comma: eval(e->a); return addr(e->b);
+            case ExprKind::Comma: discard(e->a); return addr(e->b);
             case ExprKind::Str: return str_addr(e->ival);
             default:
                 if (e->ty->is_aggregate()) return eval(e);
@@ -1232,11 +1248,16 @@ struct ConstEval {
             else if (a->kind == ExprKind::Str && et->kind == TypeKind::Array) {
                 const String& s = (*p->prog_.strings)[a->ival];
                 put_text(base + off, s, et->size);
-            } else if (et->is_aggregate() && overlapped_empty(ty, off, et)) {
+            } else if (et->is_aggregate() && (overlapped_empty(ty, off, et) || empty_over_data(et, base + off))) {
                 eval(a);
             } else if (et->is_aggregate()) copy(base + off, eval(a), et->size);
             else store(base + off, et, eval(a));
         }
+    }
+    bool empty_over_data(Type* t, i64 dst) const {
+        if (!cxx || !t->is_struct() || !p->empty_class(t)) return false;
+        u64 blk = blk_of(dst);
+        return blk < mem.size() && !mem[blk].partial && (!mem[blk].check_init || mem[blk].written);
     }
     bool overlapped_empty(Type* outer, i64 off, Type* et) const {
         if (!cxx || !et->is_struct() || !outer || !outer->is_struct() || !outer->sd || !p->empty_class(et))
@@ -1333,7 +1354,7 @@ struct ConstEval {
             case ExprKind::AddrOf: return addr(e->a);
             case ExprKind::Cast: {
                 if (e->ty->kind == TypeKind::Void) {
-                    eval(e->a);
+                    discard(e->a);
                     return 0;
                 }
                 if (ptr_to_int(e)) {
@@ -1361,7 +1382,7 @@ struct ConstEval {
                     return weak_test();
                 return e->a->ty->is_float() ? dbl(v) == 0 : v == 0;
             }
-            case ExprKind::Comma: eval(e->a); return eval(e->b);
+            case ExprKind::Comma: discard(e->a); return eval(e->b);
             case ExprKind::StmtExpr: {
                 Flow f = e->stmt->kind == StmtKind::Block ? exec_items(e->stmt) : exec(e->stmt);
                 if (f != Next) return fail(), 0;
@@ -1860,7 +1881,7 @@ struct ConstEval {
             {"memset", NatMemset}, {"strlen", NatStrlen}, {"memchr", NatMemchr}, {"__ftl_memchr_long", NatMemchr},
             {"memcmp", NatMemcmp}, {"__ftl_mismatch32", NatMismatch}, {"__ftl_mismatch16", NatMismatch}, {"__ftl_memeq32", NatMemeq},
             {"__ftl_find_any32", NatFindAny}, {"__ftl_rfind_any32", NatRfindAny}, {"__ftl_find_swar", NatFindSwar},
-            {"__builtin_is_constant_evaluated", NatIsConst}, {"is_constant_evaluated", NatIsConst}};
+            {"__builtin_is_constant_evaluated", NatIsConst}};
         //@end
         for (auto& [name, kind] : names)
             if (n == name) return kind;
@@ -2593,9 +2614,13 @@ struct ConstEval {
     void jumped_past(Stmt* s) {
         if (s->kind == StmtKind::Block && !s->is_default)
             for (Stmt* c : s->clist()) jumped_past(c);
-        if (Var* v = s->kind == StmtKind::Decl ? s->var : nullptr; v && !v->global && !v->at_ptr && !v->in_return_slot
-            && !elided(v) && (!s->expr || s->expr->kind == ExprKind::Int) && s->clist().empty())
-            if (u32 b = decl_block(v); ok) uninit_check(b, s);
+        if (passable_decl(s))
+            if (u32 b = decl_block(s->var); ok) uninit_check(b, s);
+    }
+    static bool passable_decl(const Stmt* s) {
+        Var* v = s->kind == StmtKind::Decl ? s->var : nullptr;
+        return v && !v->global && !v->at_ptr && !v->in_return_slot && !elided(v)
+            && (!s->expr || s->expr->kind == ExprKind::Int) && s->clist().empty();
     }
     Flow exec_items(Stmt* s) {
         for (Stmt* c : s->clist()) {
@@ -2639,9 +2664,7 @@ struct ConstEval {
             Stmt* c = block->clist()[k];
             if (c->kind == StmtKind::Case) cases = true;
             else if (c->kind == StmtKind::Block) cases = bare_decls(c, out, cases && !c->is_default) || cases;
-            else if (cases && c->kind == StmtKind::Decl && c->var && !c->var->global && !c->var->at_ptr && !elided(c->var)
-                     && !c->var->in_return_slot && c->var->ty->size <= 256 && (!c->expr || c->expr->kind == ExprKind::Int) && c->clist().empty())
-                out.push_back(c);
+            else if (cases && passable_decl(c)) out.push_back(c);
         }
         return cases;
     }
@@ -2746,7 +2769,7 @@ struct ConstEval {
                 if (s->expr) {
                     usize mark = env.size();
                     u32 t0 = temps_seen;
-                    eval(s->expr);
+                    discard(s->expr);
                     if (temps_seen != t0 && frame_temps(mark, s) && ok && user_ub()) end_temps(mark, s);
                 }
                 return Next;
@@ -2812,7 +2835,7 @@ struct ConstEval {
                     Flow f = exec(s->body);
                     if (f == Ret) return f;
                     if (f == Brk) break;
-                    if (s->step) eval(s->step);
+                    if (s->step) discard(s->step);
                     if (++steps > max_steps) return step_limit(), Next;
                 }
                 if (trace && !frames.empty() && ok) frames.back().loop = outer_loop, frames.back().iter = outer_iter;
@@ -2905,7 +2928,7 @@ Parser::ConstVal Parser::const_value(Expr* e, ConstVal::Mode mode) {
 bool Parser::const_eval_data(Expr* e, Type* t, Vec<u8>& out, Vec<Var::Reloc>* relocs_out) {
     ce_hard_ = ce_off_end_ = false;
     ce_last_ = {1, e, t, nullptr};
-    if ((!cxx() && !c_constexpr_) || !t->is_aggregate() || t->is_string() || t->is_vector()) return false;
+    if ((!cxx() && !c_constexpr_) || !t->is_aggregate() || t->is_owning()) return false;
     ConstEval ev{this};
     u32 b = ev.start(1, e, t, nullptr);
     ev.no_leak(e->loc);
@@ -2951,6 +2974,13 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
     UnorderedMap<u64, i64> str_of;
     UnorderedMap<u64, Var*> global_of;
     bool indexed = false;
+    auto byte_storage = [](auto& rec, const Type* x) -> bool {
+        if (x->vkind() == TypeKind::Array) return (x->base->is_integer() && x->base->size == 1) || rec(rec, x->base);
+        if (x->vkind() != TypeKind::Struct || !x->sd) return false;
+        return any_of(x->sd->fields, [&](const Field& f) { return f.ty && rec(rec, f.ty); })
+            || any_of(x->sd->bases, [&](const BaseSpec& s) { return rec(rec, s.ty); });
+    };
+    bool to_self = self && self->global && !byte_storage(byte_storage, t);
     for (u32 off : ptrs) {
         i64 ptr;
         bool null_only = off & null_only_offset, in_union = off & union_offset;
@@ -2976,7 +3006,7 @@ bool Parser::image_relocs(ConstEval& ev, u32 b, Type* t, Var* self, const Vec<u3
             for (auto& [si, sb] : ev.strs)
                 if (auto [it, fresh] = str_of.try_emplace(sb, si); !fresh) it->second = min(it->second, si);
             for (auto& [gv, gb] : ev.globals)
-                if (gv != self && !ev.mem[gb].dead && !gv->tls) global_of[gb] = gv;
+                if ((gv != self || to_self) && !ev.mem[gb].dead && !gv->tls) global_of[gb] = gv;
         }
         auto s = str_of.find(blk);
         i64 idx = s == str_of.end() ? -1 : s->second;

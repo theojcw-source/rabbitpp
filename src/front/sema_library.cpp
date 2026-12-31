@@ -43,10 +43,20 @@ u8 Parser::main_line(u32 line) const {
 }
 
 bool Parser::header_static_again(const Entry* e, SrcLoc loc) const {
-    if (!e || e->kind != EntryKind::Var || e->depth != 0 || e->ns != cur_ns_ || !tu_main_lines_ || !cxx()) return false;
+    if (!e || e->kind != EntryKind::Var || e->depth != 0 || e->ns != cur_ns_ || !tu_main_lines_ || !cxx() || in_runtime()
+        || !parse_setup.line_reads)
+        return false;
     const Var* v = static_cast<const Var*>(e->p);
     u32 r = read_of_line(loc.line);
-    return v->header_static && r && r != read_of_line(v->loc.line);
+    return v->header_static && (r ? r != read_of_line(v->loc.line) : v->loc.line < toks_[tu_start_].line && main_line(v->loc.line) != 1);
+}
+
+bool Parser::header_static_unseen(const Entry* e) const {
+    if (!e || e->kind != EntryKind::Var || e->depth != 0 || e->ns != cur_ns_ || !cxx() || in_runtime() || foreign_pos()
+        || !static_cast<const Var*>(e->p)->header_static || tu_count_ >= parse_setup.exact_reads->size())
+        return false;
+    u32 line = static_cast<const Var*>(e->p)->loc.line, r = read_of_line(line);
+    return r ? !reads_have((*parse_setup.exact_reads)[tu_count_], r) : line < toks_[tu_start_].line;
 }
 
 Var* Parser::header_static_pick(Var* v) const {
@@ -54,7 +64,7 @@ Var* Parser::header_static_pick(Var* v) const {
         u32 r = read_of_line(w->loc.line);
         return r && reads_have((*parse_setup.exact_reads)[tu_count_], r);
     };
-    if (no_static_pick_ || pos_ < tu_start_ || tu_count_ >= parse_setup.exact_reads->size() || !read_of_line(v->loc.line) || read_in(v))
+    if (no_static_pick_ || foreign_pos() || tu_count_ >= parse_setup.exact_reads->size() || !read_of_line(v->loc.line) || read_in(v))
         return v;
     const auto& st = table_[v->name];
     auto at = std::ranges::find(st, static_cast<void*>(v), &Entry::p);
@@ -67,7 +77,8 @@ Var* Parser::header_static_pick(Var* v) const {
 
 [[gnu::noinline]] Var* Parser::header_static_use(Var* v, SrcLoc loc) {
     if (v->header_static == 2) v = header_static_pick(v);
-    if (fn_ && !in_tu_main(fn_ == global_init_ || fn_ == tls_lazy_ ? loc : fn_->loc)) v->header_code_use = true;
+    if (SrcLoc at = !fn_ || fn_ == global_init_ || fn_ == tls_lazy_ ? loc : fn_->loc; fn_ && (!in_tu_main(at) || in_group_header(at)))
+        v->header_code_use = true;
     return v;
 }
 
@@ -162,50 +173,14 @@ Expr* Parser::string_conversion(Expr* e, bool copy_init, SrcLoc loc, bool member
     return nullptr;
 }
 
-Expr* Parser::string_arg(Expr* e, bool copy_init, SrcLoc loc, StrArg kinds) {
-    if (kinds == StrArg::Ptr || kinds == StrArg::PtrN) {
-        if (!cxx() || !e->ty->is_class() || string_like_base(e->ty)) return e;
-        bool amb, namb;
-        Type* cp = ptr(Types::qual(char_type, Type::cv_const));
-        Func* p = best_conversion(e, cp, false, &amb);
-        if (!p || amb) return soft_error(loc, "no matching function: the argument has no conversion to a const char*");
-        if (kinds == StrArg::PtrN && best_conversion(e, ulong_type, false, &namb) && !namb)
-            return soft_error(loc, "ambiguous overload: the argument converts to a const char* and to a count");
-        return cast(conversion_call(p, e, loc), cp);
+Expr* Parser::string_arg(Expr* e, bool copy_init, SrcLoc loc) {
+    if (Expr* s = string_conversion(e, copy_init, loc)) return s;
+    if (!cxx() || !e->ty->is_class() || is_str_view(e->ty)) return e;
+    for (Type* t : {ptr(Types::qual(char_type, Type::cv_const)), char_type}) {
+        bool amb;
+        if (Func* f = best_conversion(e, t, false, &amb); f && !amb) return cast(conversion_call(f, e, loc), t);
     }
-    bool member = kinds != StrArg::Init, view = kinds == StrArg::BothView;
-    if (!member) kinds = StrArg::Any;
-    Expr* s = kinds == StrArg::Char ? nullptr : string_conversion(e, copy_init, loc, member);
-    if (kinds == StrArg::BothView && s && s->ty->is_string()) s = nullptr;
-    if (kinds == StrArg::BothView) kinds = StrArg::Both;
-    if (!cxx() || !e->ty->is_struct() || e->ty->is_string() || is_str_view(e->ty)) return s ? s : e;
-    bool pamb = false;
-    Type* cp = ptr(Types::qual(char_type, Type::cv_const));
-    if (member && kinds != StrArg::Sub && s && unref(s->ty)->is_string() && best_conversion(e, cp, false, &pamb) && !pamb)
-        return soft_error(loc, "ambiguous overload: the argument converts to a string and to a const char*");
-    if (s && (kinds == StrArg::Any || kinds == StrArg::Str || kinds == StrArg::Sub)) return s;
-    if (kinds == StrArg::Sub && !string_like_base(e->ty))
-        return soft_error(loc, "no matching function: the argument converts to neither a string nor a string view");
-    bool amb = false;
-    Func* c = best_conversion(e, char_type, false, &amb);
-    if (amb) c = nullptr;
-    if (kinds == StrArg::Char && !c && (string_conversion(e, copy_init, loc) || best_conversion(e, cp, false, &pamb)))
-        return soft_error(loc, "no matching function: the argument converts to a string, not to a char");
-    if (kinds != StrArg::Char) {
-        Func* p = s ? nullptr : best_conversion(e, cp, false, &pamb);
-        if (kinds == StrArg::Both && c && (s || p))
-            return soft_error(loc, "ambiguous overload: the argument converts to a char and to a string");
-        if (s) return s;
-        if (p && !pamb) return cast(conversion_call(p, e, loc), cp);
-        if (kinds == StrArg::Str && c)
-            return soft_error(loc, "no matching function: the argument converts to a char, not to a string");
-    }
-    if (member && !view && kinds != StrArg::Char && !c && e->ty->sd && !lib_base_type(e->ty)
-        && any_of(e->ty->sd->methods, [&](Func* m) {
-               return !m->is_ctor && ((m->is_explicit && unref(m->ty->base)->is_string()) || is_str_view(unref(m->ty->base)));
-           }))
-        return soft_error(loc, "no matching function: the argument has no implicit conversion to a string");
-    return c ? cast(conversion_call(c, e, loc), char_type) : e;
+    return e;
 }
 
 Expr* Parser::once_lvalue(Expr* l, Expr** pre) {
@@ -217,8 +192,13 @@ Expr* Parser::once_lvalue(Expr* l, Expr** pre) {
 
 bool Parser::char_list(const Expr* list) const {
     if (list->args().empty()) return false;
+    auto to_arith = [](const Func* m) {
+        return conversion_fn(m) && !m->is_explicit && unref(m->ty->base)->is_arith();
+    };
     for (const Expr* a : list->args())
-        if (!a->ty->is_arith() || scoped_enum(Types::unqual(a->ty))) return false;
+        if (a->ty->is_struct() && a->ty->sd && !a->ty->is_owning() ? none_of(a->ty->sd->methods, to_arith)
+                                                                   : !a->ty->is_arith() || scoped_enum(Types::unqual(a->ty)))
+            return false;
     return true;
 }
 
@@ -227,8 +207,7 @@ Expr* Parser::string_from_list(Expr* list, SrcLoc loc, bool direct) {
     if (list->args().size() == 1 && !char_list(list))
         return assign(var_ref(tmp, loc), direct ? view_template_arg(list->args()[0]) : list->args()[0]);
     if (!char_list(list) && list->args().size() >= 2) {
-        Vec<Expr*> args = list->args();
-        return comma(string_ctor_n(var_ref(tmp, loc), args, loc), var_ref(tmp, loc));
+        return comma(string_ctor_n(var_ref(tmp, loc), list->args(), loc), var_ref(tmp, loc));
     }
     Expr* seq = nullptr;
     for (Expr* a : list->args()) {
@@ -294,7 +273,7 @@ Expr* Parser::moved_owning(Expr* r) {
     return steal_owning(r, r->loc);
 }
 
-Expr* Parser::string_rhs_first(Expr* l, Expr*& r) {
+Expr* Parser::object_rhs_first(Expr* l, Expr*& r) {
     const Expr* base = l;
     while (base->kind == ExprKind::Member) base = base->a;
     if (base->kind == ExprKind::Deref && base->a->kind == ExprKind::Var && !base->a->var->global
@@ -307,7 +286,7 @@ Expr* Parser::string_rhs_first(Expr* l, Expr*& r) {
         r = var_ref(t, r->loc);
         return first;
     }
-    if (r->kind == ExprKind::Comma && (r->ty->is_vector() || r->ty->is_string())) {
+    if (r->kind == ExprKind::Comma && r->ty->is_owning()) {
         Expr* last = comma_last(r);
         if (last->is_lvalue() && !(last->kind == ExprKind::Var && last->var->is_temp)) {
             Expr* pre = nullptr;
@@ -364,14 +343,14 @@ static Expr* lvalue_comma(Expr* e) {
 
 Expr* Parser::string_append(Expr* l, Expr* r, SrcLoc loc) {
     if (r->kind == ExprKind::InitList && cxx()) r = string_from_list(r, loc);
-    if (Expr* first = string_rhs_first(l, r)) return lvalue_comma(comma(first, string_append(l, r, loc)));
+    if (Expr* first = object_rhs_first(l, r)) return lvalue_comma(comma(first, string_append(l, r, loc)));
     Expr* pre;
     l = once_lvalue(l, &pre);
     if (pre) return lvalue_comma(comma(pre, string_append(l, r, loc)));
     Expr* dst = addr_of(l);
     if (r->ty->is_string()) {
         Expr* rpre;
-        Expr* rs = str_bind(r, &rpre);
+        Expr* rs = bind_owning(r, &rpre);
         Expr* app = rt_call(HookId::rt_str_append_raw, {dst, str_data(rs), cast(str_size(rs), long_type)}, loc);
         return lvalue_comma(comma(comma(rpre, app), l));
     }
@@ -434,7 +413,7 @@ Expr* Parser::string_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
         if (l->moved && !is_pure(r) && (r->ty->is_string() || r->ty->is_scalar())) {
             Expr* rpre;
             Var* v = r->ty->is_string() ? nullptr : new_temp(r->ty, loc);
-            r = v ? (rpre = assign(var_ref(v, loc), r), var_ref(v, loc)) : str_bind(r, &rpre);
+            r = v ? (rpre = assign(var_ref(v, loc), r), var_ref(v, loc)) : bind_owning(r, &rpre);
             if (rpre) return comma(rpre, string_binary(op, l, r, loc));
         }
         if (l->moved && l->ty->is_string() && ((r->ty->is_string() && r->is_lvalue()) || r->ty->is_scalar())) {
@@ -524,26 +503,24 @@ Expr* Parser::lib_call(StringView fn, Vec<Expr*> args, SrcLoc loc) {
     return call_overload_set(e, args, nullptr, loc);
 }
 
-Expr* Parser::str_mask(Expr* s) { return bin(ExprKind::Shr, long_type, str_flag(s), int_lit(63, long_type)); }
+Expr* Parser::str_select(Expr* s, Expr* heap, Expr* local) {
+    Expr* large = bin(ExprKind::Lt, cmp_type(), str_flag(s), int_lit(0, long_type));
+    Expr* e = select(long_type, large, heap, local, s->loc);
+    e->eager_select = true;
+    return e;
+}
 
 Expr* Parser::str_data(Expr* s) {
-    Expr* m = str_mask(s);
-    Expr* heap_part = bin(ExprKind::BitAnd, long_type, cast(member(s, str_off(HookId::str_data), char_ptr_type), long_type), m);
-    Expr* in_part =
-        bin(ExprKind::BitAnd, long_type, cast(addr_of(s), long_type),
-            un(ExprKind::BitNot, long_type, str_mask(s)));
     Type* pt = cxx() && obj_const(s) ? ptr(Types::qual(char_type, Type::cv_const)) : char_ptr_type;
-    return cast(bin(ExprKind::BitOr, long_type, heap_part, in_part), pt);
+    Expr* heap = member(s, str_off(HookId::str_data), char_ptr_type);
+    return cast(str_select(s, cast(heap, long_type), cast(addr_of(s), long_type)), pt);
 }
 
 Expr* Parser::str_size(Expr* s) {
-    Expr* heap_part = bin(ExprKind::BitAnd, long_type, member(s, str_off(HookId::str_size), long_type), str_mask(s));
-    Expr* in_part =
-        bin(ExprKind::BitAnd, long_type, str_flag(s), un(ExprKind::BitNot, long_type, str_mask(s)));
-    return cast(bin(ExprKind::BitOr, long_type, heap_part, in_part), ulong_type);
+    return cast(str_select(s, member(s, str_off(HookId::str_size), long_type), str_flag(s)), ulong_type);
 }
 
-Expr* Parser::str_bind(Expr* s, Expr** pre) {
+Expr* Parser::bind_owning(Expr* s, Expr** pre) {
     *pre = nullptr;
     if (s->is_lvalue() && is_pure(s)) return s;
     Type* st = s->ty->is_string() ? string_type : s->ty;
@@ -556,7 +533,7 @@ Expr* Parser::evaluate_first(Expr* arg, Expr** pre, SrcLoc loc) {
     if (arg->kind == ExprKind::InitList || is_pure(arg)) return arg;
     Expr* set;
     if (arg->ty->is_struct() || arg->ty->is_string()) {
-        arg = str_bind(arg, &set);
+        arg = bind_owning(arg, &set);
     } else {
         arg = arg->ty->kind == TypeKind::Array ? decay(arg) : rvalue(arg);
         Var* t = new_temp(arg->ty, loc);
@@ -685,7 +662,7 @@ bool Parser::str_piece(Expr* e, Expr** data, Expr** size, Expr** pre, SrcLoc loc
         return true;
     }
     if (e->ty->is_string()) {
-        Expr* b = str_bind(e, pre);
+        Expr* b = bind_owning(e, pre);
         *data = str_data(b);
         *size = cast(str_size(b), long_type);
         return true;
@@ -703,7 +680,7 @@ bool Parser::str_piece(Expr* e, Expr** data, Expr** size, Expr** pre, SrcLoc loc
 Expr* Parser::str_view_compare(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     Expr *ld, *ls, *lpre, *rd, *rs, *rpre;
     if (!str_piece(l, &ld, &ls, &lpre, loc) || !str_piece(r, &rd, &rs, &rpre, loc)) return nullptr;
-    Expr* pre = lpre ? (rpre ? comma(lpre, rpre) : lpre) : rpre;
+    Expr* pre = comma(lpre, rpre);
     Expr* res;
     if (op == ExprKind::Eq || op == ExprKind::Ne) {
         Expr* eq = lib_call(HookId::lib_sv_eq, {ld, ls, rd, rs}, loc);
@@ -745,7 +722,9 @@ bool Parser::std_modifier(StringView name) {
 }
 
 [[gnu::noinline]] void Parser::check_const_modifier(Expr* obj, StringView name, SrcLoc loc) {
-    if (in_runtime() || !cxx() || (in_template_code() && !soft_probe()) || !obj_const(obj) || !std_modifier(name)) return;
+    if (in_runtime() || !cxx() || (in_pattern_ && !soft_probe()) || !obj_const(obj)
+        || !(std_modifier(name) || name == "operator=" || name == "operator+="))
+        return;
     const_modifier_error(obj->ty, name, loc);
 }
 
@@ -765,78 +744,14 @@ bool Parser::std_modifier(StringView name) {
     const_modifier_error(ptr ? x->ty->base : x->ty, n, loc);
 }
 
-[[gnu::noinline]] Parser::StrArg Parser::string_member_kind(StringView name, const Vec<Expr*>& args, usize i, usize nc,
-                                                             bool search) {
-    auto pos = [&](usize k) { return args[k]->ty->is_integer() && !args[k]->ty->is_ptr(); };
-    const Type* p = i ? args[i - 1]->ty : nullptr;
-    if (name == "push_back"
-        || (p && i + 1 == args.size()
-            && ((args.size() == nc && p->is_integer() && !p->is_ptr()) || (name == "insert" && i == 1 && p->is_ptr()))))
-        return StrArg::Char;
-    if ((args.size() == 3 && i == 0 && (name == "append" || name == "assign"))
-        || (args.size() == 4 && i == 1 && name == "insert") || (args.size() == 5 && i == 2 && (name == "replace" || name == "compare")))
-        return StrArg::Sub;
-    bool find = name.find("find") != StringView::npos;
-    if ((args.size() == 3 && i == 0 && find) || (args.size() == 4 && i == 2 && name == "replace" && !pos(0) && pos(3)))
-        return search ? StrArg::Ptr : StrArg::PtrN;
-    if (search && i == 0) return find ? StrArg::Both : StrArg::BothView;
-    return args.size() == 1 && (name == "append" || name == "assign") ? StrArg::Str : StrArg::Any;
-}
-
-Expr* Parser::string_method(Expr* s0, StringView name, Vec<Expr*>& args, SrcLoc loc) {
-    if (name == "operator=" && args.size() == 1)
-        return assign_expr(s0, args[0]->ty->kind == TypeKind::Ref ? deref(args[0], loc) : args[0], loc);
-    check_const_modifier(s0, name, loc);
-    bool search = name.find("find") != StringView::npos || name.ends_with("with") || name == "contains";
-    for (Expr*& a : args)
-        if (a->kind == ExprKind::InitList && a->args().size() == 1 && a->args()[0]->ty->is_integer() && search)
-            a = a->args()[0];
-        else if (a->kind == ExprKind::InitList && (name.find("find") != StringView::npos || name == "compare"))
-            a = string_from_list(a, loc);
-    if (cxx() && name == "push_back" && args.size() == 1 && (args[0]->ty->is_ptr() || args[0]->ty->kind == TypeKind::Array))
-        return soft_error(loc, "no matching member function for call to 'push_back' (it takes one character)");
-    for (Expr*& a : args)
-        if (a->ty->nullp) a = cast(rvalue(a), ptr(name == "copy" ? char_type : Types::qual(char_type, Type::cv_const)));
-    usize nc = name == "append" || name == "assign" || name == "resize" ? 2 : name == "insert" ? 3 : name == "replace" ? 4 : 0;
-    auto pos = [&](usize i) { return args[i]->ty->is_integer() && !args[i]->ty->is_ptr(); };
-    if (Expr* x = args.empty() ? nullptr : args.back(); cxx() && x && x->ty->is_arith() && !x->ty->is_struct()
-        && !(x->kind == ExprKind::Int && x->ival == 0 && x->ty->kind >= TypeKind::Int && x->ty->kind <= TypeKind::ULong)
-        && ((args.size() == 1 && (name == "append" || name == "assign")) || (args.size() == 2 && name == "insert" && pos(0))
-            || (args.size() == 3 && name == "replace" && pos(0) && pos(1))))
-        return soft_error(loc, (String("no matching member function for call to '") + String(name) + "' with a lone '"
-                                + Types::display(x->ty) + "' (it takes a count before a character)").c_str());
-    for (usize i = 0; i < args.size(); ++i)
-        if (Type* t = args[i]->ty; t->is_struct() && !t->is_string())
-            args[i] = string_arg(args[i], true, loc, string_member_kind(name, args, i, nc, search));
-    if (name == "at" || name == "operator[]" || (name == "compare" && args.size() == 1 && args[0]->ty->is_string()))
-        ++not_noexcept_;
+Expr* Parser::string_method(Expr* obj, StringView name, Vec<Expr*>& args, SrcLoc loc) {
+    check_const_modifier(obj, name, loc);
     Expr* pre;
-    Expr* s = str_bind(s0, &pre);
-    auto is_pos = [&](usize i) { return args.size() > i && args[i]->ty->is_integer() && !args[i]->ty->is_ptr(); };
-    auto range_check = [&](Expr* pos, Expr* str, StringView member) {
-        Expr* what = str_literal(String(member), loc);
-        return cast(lib_call(HookId::lib_str_range, {pos, cast(str_size(str), ulong_type), what}, loc), void_type);
-    };
-    usize pi = name == "copy" ? 2 : 0;
-    usize si = name == "append" || name == "assign" ? 0
-        : name == "insert"                          ? 1
-        : name == "replace" || name == "compare"    ? 2
-                                                    : 9;
-    bool at_pos = is_pos(pi)
-        && (name == "substr" || name == "erase" || name == "replace" || (name == "insert" && args.size() >= 2)
-            || (name == "compare" && args.size() >= 3) || name == "copy");
-    bool part = is_pos(si + 1) && args[si]->ty->is_string() && (si != 1 || args.size() >= 3);
-    if (at_pos) args[pi] = cast(rvalue(args[pi]), ulong_type);
-    if (part) args[si + 1] = cast(rvalue(args[si + 1]), ulong_type);
-    for (usize i = 0; (at_pos || part) && i < args.size(); ++i) {
-        Expr*& arg = args[target_args_right_to_left ? args.size() - 1 - i : i];
-        arg = evaluate_first(arg, &pre, loc);
-    }
-    Expr* part_check = part ? range_check(args[si + 1], args[si], name) : nullptr;
-    if (name != "compare") pre = comma(pre, part_check), part_check = nullptr;
-    if (at_pos)
-        pre = comma(pre, range_check(args[pi], s, name == "insert" && !(args.size() == 3 && is_pos(1)) ? StringView("replace") : name));
-    pre = comma(pre, part_check);
+    bool moves = fn_ && !in_runtime() && obj->is_lvalue()
+        && any_of(args, [obj](Expr* a) { return has_effects(a) && index_moves(obj, a); });
+    Expr* first = moves ? pin_address(obj, loc) : nullptr;
+    Expr* s = bind_owning(obj, &pre);
+    pre = comma(first, pre);
     Expr* r = string_method_on(s, name, args, loc);
     if (pre && r->kind == ExprKind::Comma && r->b->kind == ExprKind::Var && r->b->var->prvalue)
         return comma(comma(pre, r->a), r->b);
@@ -844,8 +759,7 @@ Expr* Parser::string_method(Expr* s0, StringView name, Vec<Expr*>& args, SrcLoc 
 }
 
 Expr* Parser::string_method_on(Expr* s, StringView name, Vec<Expr*>& args, SrcLoc loc) {
-    if (name == "size" || name == "length") return str_size(s);
-    if (name == "empty") return bin(ExprKind::Eq, cmp_type(), str_size(s), int_lit(0, ulong_type));
+    if (Expr* r = owning_observer(s, name, args, loc)) return r;
     if (name == "c_str" || name == "data") {
         bool writable = name == "data" && !obj_const(s);
         Expr* p = rt_call(HookId::rt_str_cstr, {addr_of(materialize(s))}, loc);
@@ -861,359 +775,9 @@ Expr* Parser::string_method_on(Expr* s, StringView name, Vec<Expr*>& args, SrcLo
             {addr_of(s), binary(ExprKind::Sub, cast(str_size(s), long_type), int_lit(1, long_type), loc)}, loc
         ), void_type);
     if (name == "clear") return cast(rt_call(HookId::rt_str_setlen, {addr_of(s), int_lit(0, long_type)}, loc), void_type);
-    if (name == "back") return index(s, binary(ExprKind::Sub, str_size(s), int_lit(1, int_type), loc), loc);
-    if (name == "front") return index(s, int_lit(0, int_type), loc);
-    if (name == "at") {
-        Expr* i = lib_call(
-            "__ftl_check_index", {cast(arg_at(args, 0), long_type), cast(str_size(s), long_type), int_lit(1, int_type)},
-            loc
-        );
-        return index(s, i, loc);
-    }
-    if ((name == "append" || name == "assign") && args.size() == 3
-        && (args[0]->ty->is_class()
-            || ((args[0]->ty->is_ptr() || args[0]->ty->kind == TypeKind::Array)
-                && args[0]->ty->base->kind == TypeKind::Char))
-        && args[1]->ty->is_arith()
-        && args[2]->ty->is_arith()) {
-        Var* t = owned_temp(string_type, loc);
-        Expr* sub = string_ctor_n(var_ref(t, loc), args, loc);
-        return comma(
-            sub, name == "append" ? string_append(s, var_ref(t, loc), loc) : string_assign(s, var_ref(t, loc))
-        );
-    }
-    if (name == "append"
-        && (args.size() == 3
-            || (args.size() == 2 && args[0]->ty->is_string() && args[1]->ty->is_integer()))) {
-        Expr* pre;
-        Expr* d = once_lvalue(s, &pre);
-        Expr* src = args[0]->is_lvalue() ? args[0] : materialize(args[0]);
-        Expr* app = lib_call(
-            HookId::rt_str_append_sub,
-            {addr_of(d), addr_of(src), cast(args[1], long_type),
-             args.size() == 3 ? cast(args[2], long_type) : int_lit(-1, long_type)},
-            loc
-        );
-        return comma(comma(pre, app), d);
-    }
-    if (name == "append" && args.size() == 2) {
-        Type* at = args[0]->ty->kind == TypeKind::Array ? ptr(args[0]->ty->base) : args[0]->ty;
-        if (at->is_ptr() && at->base->kind == TypeKind::Char && args[1]->ty->is_arith()) {
-            Expr* pre;
-            Expr* d = once_lvalue(s, &pre);
-            Expr* p = cast(args[0]->ty->kind == TypeKind::Array ? decay(args[0]) : rvalue(args[0]), at);
-            Expr* app = rt_call(HookId::rt_str_append_raw,
-                                {addr_of(d), p, str_len_checked(cast(args[1], long_type), nullptr, "basic_string::append", loc)}, loc);
-            return comma(comma(pre, app), d);
-        }
-        Type* lt = args[1]->ty->kind == TypeKind::Array ? ptr(args[1]->ty->base) : args[1]->ty;
-        if (at->is_ptr() && lt->is_ptr() && at->base->kind == TypeKind::Char && lt->base->kind == TypeKind::Char) {
-            Expr* pre;
-            Expr* d = once_lvalue(s, &pre);
-            Var* f = new_temp(at, loc);
-            Expr* set = assign(var_ref(f, loc), args[0]->ty->kind == TypeKind::Array ? decay(args[0]) : rvalue(args[0]));
-            Expr* l = cast(args[1]->ty->kind == TypeKind::Array ? decay(args[1]) : rvalue(args[1]), at);
-            Expr* n = cast(binary(ExprKind::Sub, l, var_ref(f, loc), loc), long_type);
-            Expr* app = rt_call(HookId::rt_str_append_raw, {addr_of(d), var_ref(f, loc), n}, loc);
-            return comma(comma(pre, comma(set, app)), d);
-        }
-        if (i64 k; args[0]->ty->is_integer() && args[1]->ty->is_arith() && constant_int(args[0], &k) && k == 1) {
-            Expr* pre;
-            Expr* d = once_lvalue(s, &pre);
-            Expr* app = rt_call(HookId::rt_str_push, {addr_of(d), cast(args[1], int_type)}, loc);
-            return comma(comma(pre, app), d);
-        }
-        Var* t = owned_temp(string_type, loc);
-        if (args[0]->ty->is_integer() && args[1]->ty->is_arith()) {
-            Expr* pre;
-            Expr* d = once_lvalue(s, &pre);
-            Expr* n = str_len_checked(cast(args[0], long_type), str_size(d), "basic_string::_M_replace_aux", loc);
-            Expr* app = comma(string_ctor2(var_ref(t, loc), n, args[1], loc), string_append(d, var_ref(t, loc), loc));
-            return comma(pre, app);
-        }
-        return comma(string_ctor2(var_ref(t, loc), args[0], args[1], loc), string_append(s, var_ref(t, loc), loc));
-    }
-    if (name == "append") return string_append(s, arg_at(args, 0), loc);
-    if (name == "begin" || name == "end") return name == "begin" ? str_data(s) : binary(ExprKind::Add, str_data(s), str_size(s), loc);
-    if (name == "cbegin" || name == "cend") {
-        Expr* p = name == "cbegin" ? str_data(s) : binary(ExprKind::Add, str_data(s), str_size(s), loc);
-        return cxx() ? cast(p, ptr(Types::qual(char_type, Type::cv_const))) : p;
-    }
     if (name == "capacity") return cast(rt_call(HookId::rt_str_capacity, {addr_of(s)}, loc), ulong_type);
-    if (name == "reserve")
-        return rt_call(HookId::rt_str_reserve,
-                       {addr_of(s), guarded_count(str_len_checked(cast(arg_at(args, 0), long_type), nullptr, "basic_string::_M_create", loc), 1, loc)}, loc);
-    if (name == "shrink_to_fit") return rt_call(HookId::rt_str_shrink, {addr_of(s)}, loc);
-    if (name == "erase" || name == "insert" || name == "replace") {
-        if (args.empty() && name == "erase") args.push_back(int_lit(0, ulong_type, loc));
-        Var* ps = new_temp(ptr(string_type), loc);
-        Expr* seq = assign(var_ref(ps, loc), addr_of(s));
-        Expr* str = deref(var_ref(ps, loc), loc);
-        Expr* pos;
-        if (arg_at(args, 0)->ty->is_ptr())
-            pos = binary(ExprKind::Sub, rvalue(args[0]), str_data(str), loc);
-        else pos = cast(args[0], long_type);
-        Var* p0 = new_temp(long_type, loc);
-        seq = comma(seq, assign(var_ref(p0, loc), pos));
-        Expr* cut = int_lit(0, long_type);
-        Expr* ins = nullptr;
-        if (name == "erase") {
-            if (args.size() == 1 && args[0]->ty->is_ptr()) cut = int_lit(1, long_type);
-            else if (args.size() == 1) cut = int_lit(-1, long_type);
-            else if (args[1]->ty->is_ptr())
-                cut = binary(
-                    ExprKind::Sub, binary(ExprKind::Sub, rvalue(args[1]), str_data(str), loc), var_ref(p0, loc),
-                    loc
-                );
-            else cut = cast(args[1], long_type);
-        } else if (name == "insert") {
-            ins = arg_at(args, 1);
-            if (args.size() >= 3) {
-                Var* f = new_temp(string_type, loc);
-                temp_dtor(f);
-                Vec<Expr*> rest(args.begin() + 1, args.end());
-                if (args.size() == 3 && args[1]->ty->is_integer() && args[2]->ty->is_arith())
-                    rest[0] = str_len_checked(cast(args[1], long_type), str_size(str), "basic_string::_M_replace_aux", loc);
-                seq = comma(seq, rest.size() == 2 && (rest[0]->ty->is_ptr() || rest[0]->ty->kind == TypeKind::Array)
-                                     ? string_ctor2(var_ref(f, loc), rest[0], rest[1], loc, "basic_string::_M_replace")
-                                     : string_ctor_n(var_ref(f, loc), rest, loc));
-                ins = var_ref(f, loc);
-            }
-        } else {
-            if (arg_at(args, 0)->ty->is_ptr())
-                cut = binary(
-                    ExprKind::Sub, binary(ExprKind::Sub, rvalue(arg_at(args, 1)), str_data(str), loc),
-                    var_ref(p0, loc), loc
-                );
-            else cut = cast(arg_at(args, 1), long_type);
-            ins = arg_at(args, 2);
-            u32 sv_off;
-            bool is_str = ins->ty->is_string() || sv_offset(ins->ty, &sv_off);
-            if (args.size() == 5 || (args.size() == 4 && is_str && args[3]->ty->is_arith())) {
-                Vec<Expr*> sub{args[3]};
-                if (args.size() == 5) sub.push_back(args[4]);
-                if (!ins->ty->is_string()) {
-                    Var* t = owned_temp(string_type, loc);
-                    ins = comma(assign(var_ref(t, loc), ins), var_ref(t, loc));
-                }
-                ins = string_method(ins, "substr", sub, loc);
-            } else if (args.size() == 4) {
-                Var* f = new_temp(string_type, loc);
-                temp_dtor(f);
-                Expr* cnt = args[2];
-                if (args[2]->ty->is_integer() && args[3]->ty->is_arith() && !arg_at(args, 0)->ty->is_ptr()) {
-                    Expr* sz = cast(str_size(str), long_type);
-                    Var* l = new_temp(long_type, loc);
-                    seq = comma(seq, assign(var_ref(l, loc), cast(args[1], long_type)));
-                    Expr* keep = select(long_type, binary(ExprKind::Gt, var_ref(l, loc), sz, loc), int_lit(0, long_type),
-                                        binary(ExprKind::Sub, cast(str_size(str), long_type), var_ref(l, loc), loc), loc);
-                    cnt = str_len_checked(cast(args[2], long_type), keep, "basic_string::_M_replace_aux", loc);
-                    cut = var_ref(l, loc);
-                }
-                seq = comma(seq, string_ctor2(var_ref(f, loc), cnt, args[3], loc, "basic_string::_M_replace"));
-                ins = var_ref(f, loc);
-            }
-        }
-        Var* n = new_temp(long_type, loc);
-        seq = comma(seq, assign(var_ref(n, loc), cut));
-        Expr* ip = int_lit(0, ptr(char_type));
-        Expr* ik = int_lit(0, long_type);
-        if (ins) {
-            if (!ins->ty->is_string()) {
-                Var* f = new_temp(string_type, loc);
-                temp_dtor(f);
-                seq = comma(seq, assign(var_ref(f, loc), ins));
-                ins = var_ref(f, loc);
-            }
-            Expr* ipre;
-            Expr* is = str_bind(ins, &ipre);
-            seq = comma(seq, ipre);
-            Var* ipv = new_temp(ptr(char_type), loc);
-            Var* ikv = new_temp(long_type, loc);
-            seq = comma(seq, assign(var_ref(ipv, loc), str_data(is)));
-            seq = comma(seq, assign(var_ref(ikv, loc), cast(str_size(is), long_type)));
-            ip = var_ref(ipv, loc);
-            ik = var_ref(ikv, loc);
-        }
-        seq = comma(
-            seq, rt_call(HookId::rt_str_splice, {var_ref(ps, loc), var_ref(p0, loc), var_ref(n, loc), ip, ik}, loc)
-        );
-        if (name != "replace" && arg_at(args, 0)->ty->is_ptr())
-            return comma(seq, binary(ExprKind::Add, str_data(deref(var_ref(ps, loc), loc)), var_ref(p0, loc), loc));
-        return comma(seq, deref(var_ref(ps, loc), loc));
-    }
-    if (name == "compare" && args.size() == 3) {
-        Expr *od, *on, *pre;
-        if (str_piece(args[2], &od, &on, &pre, loc)) {
-            Expr* c = rt_call(
-                HookId::rt_str_cmp_sub,
-                {addr_of(materialize(s)), cast(args[0], long_type), cast(args[1], long_type), od,
-                 cast(on, long_type)},
-                loc
-            );
-            return comma(pre, c);
-        }
-    }
-    if (name == "compare" && args.size() >= 3) {
-        Vec<Expr*> sub{args[0], args[1]};
-        Expr* lhs = string_method(s, "substr", sub, loc);
-        Expr* o = args[2];
-        Type* ot = o->ty;
-        if (args.size() == 4 && ((ot->is_ptr() || ot->kind == TypeKind::Array) && ot->base->kind == TypeKind::Char)) {
-            Var* t = owned_temp(string_type, loc);
-            o = comma(string_ctor2(var_ref(t, loc), o, args[3], loc), var_ref(t, loc));
-        } else if (args.size() >= 4) {
-            if (!o->ty->is_string()) {
-                Var* t = owned_temp(string_type, loc);
-                o = comma(assign(var_ref(t, loc), o), var_ref(t, loc));
-            }
-            Vec<Expr*> sub2{args[3]};
-            if (args.size() >= 5) sub2.push_back(args[4]);
-            o = string_method(o, "substr", sub2, loc);
-        }
-        Vec<Expr*> one{o};
-        return string_method(lhs, "compare", one, loc);
-    }
-    if (name == "compare") {
-        Expr* a = addr_of(materialize(s));
-        Expr* o = arg_at(args, 0);
-        if (o->ty->is_string()) return rt_call(HookId::rt_str_cmp, {a, addr_of(materialize(o))}, loc);
-        if (u32 off; sv_offset(o->ty, &off)) {
-            Expr *od, *on, *pre;
-            str_piece(o, &od, &on, &pre, loc);
-            Expr* c = rt_call(HookId::rt_str_cmp_raw, {a, od, on}, loc);
-            return comma(pre, c);
-        }
-        if (o->kind == ExprKind::Str) {
-            i64 n;
-            Expr* p = str_lit_expr(o, &n);
-            return rt_call(HookId::rt_str_cmp_lit, {a, p, int_lit(n, long_type)}, loc);
-        }
-        return rt_call(HookId::rt_str_cmp_cstr, {a, rvalue(o)}, loc);
-    }
-    if (name == "substr") {
-        Var* t = owned_temp(string_type, loc);
-        Expr* pos = !args.empty() ? args[0] : int_lit(0, long_type);
-        Expr* n = args.size() > 1 ? args[1] : int_lit(-1, long_type);
-        Expr* c = rt_call(HookId::rt_str_substr, {addr_of(var_ref(t, loc)), addr_of(materialize(s)), pos, n}, loc);
-        return comma(c, var_ref(t, loc));
-    }
-    if (name == "find") {
-        u32 voff;
-        Expr* a = addr_of(materialize(s));
-        Expr* from = args.size() > 1 ? args[1] : int_lit(0, long_type);
-        Expr* needle = arg_at(args, 0);
-        if (needle->ty->is_integer())
-            return cast(rt_call(HookId::rt_str_find_char, {a, cast(needle, char_type), from}, loc), ulong_type);
-        if (args.size() == 3)
-            return cast(
-                rt_call(HookId::rt_str_find_raw, {a, decay(needle), cast(args[2], long_type), from}, loc),
-                ulong_type
-            );
-        if (needle->kind == ExprKind::Str) {
-            i64 n;
-            Expr* p = str_lit_expr(needle, &n);
-            return cast(rt_call(HookId::rt_str_find_raw, {a, p, int_lit(n, long_type), from}, loc), ulong_type);
-        }
-        if (needle->ty->is_string() || sv_offset(needle->ty, &voff)) {
-            Expr *nd, *nn, *pre;
-            str_piece(needle, &nd, &nn, &pre, loc);
-            Expr* call = rt_call(HookId::rt_str_find_raw, {a, nd, nn, from}, loc);
-            return cast(comma(pre, call), ulong_type);
-        }
-        return cast(rt_call(HookId::rt_str_find_cstr, {a, needle, from}, loc), ulong_type);
-    }
-    if (name == "starts_with" || name == "ends_with" || name == "contains")
-        return lib_call(
-            name == "starts_with" ? HookId::lib_str_starts_with
-                : name == "ends_with" ? HookId::lib_str_ends_with
-                                      : HookId::lib_str_contains,
-            {s, arg_at(args, 0)}, loc
-        );
-    if (name == "rbegin" || name == "rend" || name == "crbegin" || name == "crend") {
-        Expr* p = name.ends_with("begin") ? binary(ExprKind::Add, str_data(s), str_size(s), loc) : str_data(s);
-        return lib_call(HookId::lib_make_rev, {name[0] == 'c' && cxx() ? cast(p, ptr(Types::qual(char_type, Type::cv_const))) : p}, loc);
-    }
-    if (name == "rfind") {
-        Vec<Expr*> a{s, arg_at(args, 0), args.size() > 1 ? cast(args[1], long_type) : int_lit(-1, long_type)};
-        if (args.size() == 3) a.push_back(cast(args[2], long_type));
-        return lib_call(HookId::lib_str_rfind, a, loc);
-    }
-    if (name == "find_first_of" || name == "find_last_of" || name == "find_first_not_of"
-        || name == "find_last_not_of") {
-        bool fwd = name.starts_with("find_first"), in = name.find("not") == StringView::npos;
-        Expr* pos = args.size() > 1 ? cast(args[1], long_type) : int_lit(fwd ? 0 : -1, long_type);
-        if (args.size() == 3)
-            return lib_call(
-                HookId::lib_str_find_of_n,
-                {s, arg_at(args, 0), cast(args[2], long_type), pos, int_lit(in, bool_type),
-                 int_lit(fwd, bool_type)},
-                loc
-            );
-        Expr* needle = arg_at(args, 0);
-        if (in && needle->ty->is_integer())
-            return fwd ? cast(
-                             rt_call(HookId::rt_str_find_char, {addr_of(materialize(s)), cast(needle, char_type), pos}, loc),
-                             ulong_type
-                         )
-                       : lib_call(HookId::lib_str_rfind, {s, needle, pos}, loc);
-        return lib_call(
-            HookId::lib_str_find_of, {s, arg_at(args, 0), pos, int_lit(in, bool_type), int_lit(fwd, bool_type)}, loc
-        );
-    }
-    if (name == "remove_prefix" || name == "remove_suffix")
-        return lib_call(
-            name == "remove_prefix" ? HookId::lib_str_remove_prefix : HookId::lib_str_remove_suffix,
-            {s, cast(arg_at(args, 0), long_type)}, loc
-        );
-    if (name == "resize") {
-        Expr* c = args.size() > 1 ? cast(args[1], int_type) : int_lit(0, int_type);
-        return lib_call(HookId::lib_str_resize, {s, cast(arg_at(args, 0), long_type), c}, loc);
-    }
-    if (name == "assign") {
-        if (args.size() == 2 && args[0]->ty->is_integer()) {
-            Var* t = owned_temp(string_type, loc);
-            return comma(
-                rt_call(
-                    HookId::rt_str_fill,
-                    {addr_of(var_ref(t, loc)), guarded_count(str_len_checked(cast(args[0], long_type), nullptr, "basic_string::_M_replace_aux", loc), 1, loc), cast(args[1], int_type)}, loc
-                ),
-                string_assign(s, var_ref(t, loc))
-            );
-        }
-        if (args.size() == 3 && args[0]->ty->is_string()) {
-            Var* t = owned_temp(string_type, loc);
-            Expr* sub = rt_call(
-                HookId::rt_str_substr,
-                {addr_of(var_ref(t, loc)), addr_of(materialize(args[0])), cast(args[1], long_type),
-                 cast(args[2], long_type)},
-                loc
-            );
-            return comma(sub, string_assign(s, var_ref(t, loc)));
-        }
-        if (args.size() == 2) {
-            Type* at = args[0]->ty->kind == TypeKind::Array ? ptr(args[0]->ty->base) : args[0]->ty;
-            if (at->is_ptr() && at->base->kind == TypeKind::Char && args[1]->ty->is_arith() && s->is_lvalue()
-                && is_pure(s))
-                return comma(string_ctor2(s, args[0], args[1], loc, "basic_string::_M_replace"), s);
-            Var* t = owned_temp(string_type, loc);
-            return comma(string_ctor2(var_ref(t, loc), args[0], args[1], loc), string_assign(s, var_ref(t, loc)));
-        }
-        return string_assign(s, arg_at(args, 0));
-    }
     if (name == "swap") return swap_bits(s, arg_at(args, 0), string_type, loc);
-    if (name == "npos") return int_lit(-1, ulong_type, loc);
-    if (Expr* r = vector_library_member(s, name, args, loc, HookId::lib_str_members)) return r;
-    if (!diag_quiet()) {
-        static const char* const string_members[] = {"size", "length", "empty", "push_back", "pop_back", "append",
-            "substr", "find", "rfind", "c_str", "data", "clear", "insert", "erase", "replace", "begin", "end",
-            "back", "front", "at", "compare", "reserve", "resize", "capacity", "find_first_of", "find_last_of",
-            "find_first_not_of", "find_last_not_of", "starts_with", "ends_with", "contains", "assign", "swap",
-            "rbegin", "rend", nullptr};
-        suggest_from(name, string_members);
-    }
-    member_entities(string_type, name, loc);
-    fatal(loc, "no member named '{}' in 'std::string'", name);
+    return require_owning_member(s, name, args, loc);
 }
 
 void Parser::close_angle() {
@@ -1228,6 +792,7 @@ void Parser::close_angle() {
 }
 
 bool Parser::needs_elem_helper(Type* et) {
+    complete_lazy(et);
     if (et->is_string()) return false;
     if (et->is_vector())
         return et->base->needs_zero_init() || (et->base->is_class() && !trivial_copy_type(et->base));
@@ -1323,13 +888,15 @@ static bool literal_list(const Expr* e) {
 }
 
 Expr* Parser::vector_from_list(Expr* v, Expr* list) {
-    Type* et = v->ty->base;
+    Type* et = vector_element(v->ty);
     bool reassign = vec_reassign_;
     vec_reassign_ = false;
+    if (cxx() && !reassign && obj_const(v))
+        v = pointee_obj(Types::unqual(v->ty), cast(addr_of(v), ptr(Types::unqual(v->ty))));
     if (cxx() && list->args().size() == 1 && list->args()[0]->kind == ExprKind::InitList
         && list->args()[0]->args().size() > 1
         && (et->is_scalar()
-            || ((et->is_class() || et->is_owning()) && !conv_seq(nullptr, et, list->args()[0], false).viable())))
+            || (et->is_struct() && !conv_seq(nullptr, et, list->args()[0], false).viable())))
         list = list->args()[0];
     if (cxx() && list->args().size() == 1 && list->args()[0]->kind != ExprKind::InitList
         && list->args()[0]->ty->is_vector() && same_type(list->args()[0]->ty, v->ty))
@@ -1353,7 +920,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
             if (args.size() == 2 && args[0]->kind == ExprKind::InitList) return vector_from_list(v, args[0]);
             return vector_init_at([&] { return v; }, v->ty, args, nullptr, list->loc);
         }
-    if (cxx() && !reassign && (et->is_string() || et->is_vector() || et->is_class() || et->is_ptr() || et->is_enum)
+    if (cxx() && !reassign && (et->is_struct() || et->is_ptr() || et->is_enum)
         && !list->args().empty() && list->args().size() <= 2 && list->args()[0]->kind != ExprKind::InitList
         && list->args()[0]->ty->is_integer()
         && (et->is_class() ? !converts(list->args()[0], et)
@@ -1390,7 +957,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
     }
     bool plain_et = trivial_copy_type(et) && !elem_needs_dtor(et);
     if (reassign && cxx() && !in_runtime()
-        && (et->is_string() || et->is_vector()
+        && (et->is_owning()
             || (et->is_class() && !plain_et
                 && (!std::ranges::all_of(list->args(), literal_list)
                     || none_of(list->args(), [](Expr* a) { return a->kind == ExprKind::InitList; })))))
@@ -1443,7 +1010,7 @@ Expr* Parser::vector_from_list(Expr* v, Expr* list) {
                 a = var_ref(t, list->loc);
             }
             Expr* init = nullptr;
-            if (!reassign && cxx() && et->is_struct() && !et->is_owning()) {
+            if (!reassign && cxx() && et->is_class()) {
                 Vec<Expr*> one{a};
                 init = a->kind == ExprKind::InitList                      ? list_init(et, slot, a, list->loc, elk)
                     : a->ty->is_struct() && a->ty->sd == et->sd ? copy_into(slot, a, list->loc, true)
@@ -1870,24 +1437,6 @@ Expr* Parser::bool_elem_swap(Expr* a, Expr* b, Type* elem, SrcLoc loc) {
     return cast(comma(seq, assign(deref(var_ref(pb, loc), loc), var_ref(t, loc))), void_type);
 }
 
-Expr* Parser::vector_library_member(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc loc, HookId hid) {
-    bool vec = hid == HookId::lib_vec_members;
-    TemplateDef* td = cxx() ? hook_template(hid) : nullptr;
-    if (!td) return nullptr;
-    Type* host = instantiate_class(td, {TArg{vec ? v->ty->base : char_type, 0}});
-    u32 sym = interner().intern(name);
-    if (vec) declare_lazy_members(host, sym);
-    if (!class_member_named(host, sym)
-        && none_of(host->sd->member_templates, [&](const TemplateDef* m) { return m->name == sym; }))
-        return nullptr;
-    Expr* pre = nullptr;
-    Expr* obj = v;
-    for (; obj->kind == ExprKind::Comma; obj = obj->b) pre = comma(pre, obj->a);
-    if (!obj->is_lvalue()) return nullptr;
-    Expr* self = deref(cast(addr_of(obj), ptr(Types::qual(host, v->ty->cv))), loc);
-    return comma(pre, method_call(self, sym, args, loc));
-}
-
 static bool writes_in(const Expr* e, int d = 0) {
     if (!e || d > 16) return false;
     if (e->kind == ExprKind::Assign || e->kind == ExprKind::PreInc || e->kind == ExprKind::PostInc
@@ -1897,20 +1446,18 @@ static bool writes_in(const Expr* e, int d = 0) {
 }
 
 Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc loc) {
-    if (name == "operator=" && args.size() == 1)
-        return assign_expr(v, args[0]->ty->kind == TypeKind::Ref ? deref(args[0], loc) : args[0], loc);
-    if (cxx() && fn_ && !unevaluated() && v->is_lvalue() && writes_in(v) && name != "emplace_back") {
+    auto moves = [&] { return !in_runtime() && any_of(args, [v](Expr* a) { return has_effects(a) && index_moves(v, a); }); };
+    if (cxx() && fn_ && !unevaluated() && v->is_lvalue() && ((writes_in(v) && name != "emplace_back") || moves())) {
         Var* p = new_temp(obj_const(v) ? pointee_const_ptr(v->ty) : ptr(v->ty), loc);
         Expr* pre = assign(var_ref(p, loc), addr_of(v));
         return comma(pre, vector_method(un(ExprKind::Deref, v->ty, var_ref(p, loc)), name, args, loc));
     }
     if (!emplacing_) check_const_modifier(v, name, loc);
-    if (name == "at") ++not_noexcept_;
-    Type* et = v->ty->base;
+    Type* et = vector_element(v->ty);
     if (name == "emplace_back" && cxx()
         && (args.size() != 1 || (et->is_class() && !(args[0]->ty->is_class() && args[0]->ty->sd == et->sd)))
         && none_of(args, [](const Expr* a) { return a->kind == ExprKind::InitList; }))
-        if (Expr* r = vector_library_member(v, name, args, loc)) return r;
+        if (Expr* r = owning_library_member(v, name, args, loc)) return r;
     auto last_elem = [&](Var* pv) {
         return index(
             deref(var_ref(pv, loc), loc),
@@ -1927,8 +1474,6 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         }
         return comma(comma(set, cast(r, void_type)), last_elem(pv));
     }
-    if (name == "size") return un(ExprKind::Cast, ulong_type, vec_size(v));
-    if (name == "empty") return bin(ExprKind::Eq, cmp_type(), vec_size(v), int_lit(0, ulong_type));
     if (name == "emplace_back" && et->is_class() && cxx()
         && !(args.size() == 1 && args[0]->ty->is_class() && args[0]->ty->sd == et->sd)) {
         return vec_append(
@@ -1980,7 +1525,7 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         return vector_push(v, x, loc, false, InitKind::Copy);
     }
     if (name == "pop_back" && cxx() && et->is_struct() && dtor_may_throw(et, true))
-        if (Expr* r = vector_library_member(v, name, args, loc)) return r;
+        if (Expr* r = owning_library_member(v, name, args, loc)) return r;
     if (name == "pop_back" && cxx() && elem_needs_dtor(et)) {
         Var* pv = new_temp(ptr(v->ty), loc);
         Expr* seq = assign(var_ref(pv, loc), addr_of(v));
@@ -1989,54 +1534,144 @@ Expr* Parser::vector_method(Expr* v, StringView name, Vec<Expr*>& args, SrcLoc l
         return cast(comma(seq, destroy_any(last)), void_type);
     }
     if (name == "clear" && cxx() && elem_needs_dtor(et))
-        if (Expr* r = vector_library_member(v, name, args, loc)) return r;
+        if (Expr* r = owning_library_member(v, name, args, loc)) return r;
     if (name == "pop_back")
         return cast(compound_assign(ExprKind::Sub, vec_size(v), int_lit(1, int_type), loc), void_type);
     if (name == "clear") return cast(assign(vec_size(v), int_lit(0, ulong_type)), void_type);
-    if (name == "back") {
-        Expr* pre;
-        Expr* o = once_lvalue(v, &pre);
-        Expr* r = index(o, binary(ExprKind::Sub, vec_size(o), int_lit(1, int_type), loc), loc);
-        return comma(pre, r);
-    }
-    if (name == "front") return index(v, int_lit(0, int_type), loc);
-    if (name == "at") {
-        Expr* pre;
-        Expr* d = once_lvalue(v, &pre);
-        Expr* i = lib_call(
-            "__ftl_check_index",
-            {cast(arg_at(args, 0), long_type), cast(vec_size(d), long_type),
-             int_lit(et->kind == TypeKind::Bool ? 2 : 0, int_type)}, loc
-        );
-        Expr* r = index(d, i, loc);
-        return comma(pre, r);
-    }
-    auto iter_data = [&] { return vec_data(v); };
-    if (name == "begin")
-        return binary(ExprKind::Add, iter_data(), int_lit(0, long_type, loc), loc);
-    if (name == "end") return binary(ExprKind::Add, iter_data(), vec_size(v), loc);
+    if (Expr* r = owning_observer(v, name, args, loc)) return r;
     if (Expr* d = name == "data" ? vec_data(v) : nullptr) return un(ExprKind::Cast, d->ty, d);
     if (name == "capacity") return un(ExprKind::Cast, ulong_type, vec_word(v, HookId::vec_cap));
     if (name == "swap" && args.size() == 2 && et->kind == TypeKind::Bool)
         return bool_elem_swap(args[0], args[1], et, loc);
     if (name == "swap") return swap_bits(v, arg_at(args, 0), v->ty, loc);
-    auto const_data = [&](Expr* p) { return cxx() ? cast(p, ptr(Types::qual(v->ty->base, Type::cv_const))) : p; };
-    if (name == "rbegin" || name == "rend" || name == "crbegin" || name == "crend") {
-        Expr* p = name.ends_with("begin") ? binary(ExprKind::Add, iter_data(), vec_size(v), loc) : iter_data();
-        return lib_call(HookId::lib_make_rev, {name[0] == 'c' ? const_data(p) : p}, loc);
+    return require_owning_member(v, name, args, loc);
+}
+
+Expr* Parser::vector_assign(Expr* l, Expr* r) {
+    Expr* pre;
+    l = once_lvalue(l, &pre);
+    if (pre) return comma(pre, assign(l, r));
+    if (fn_ && cxx() && r->xvalue && r->moved) {
+        const Expr* base = l;
+        while (base->kind == ExprKind::Member) base = base->a;
+        if (base->kind == ExprKind::Deref) base = base->a;
+        if (base->kind != ExprKind::Var) {
+            Expr* set = pin_address(l, l->loc);
+            return comma(set, assign(l, r));
+        }
     }
-    if (name == "cbegin" || name == "cend")
-        return const_data(
-            binary(ExprKind::Add, iter_data(), name == "cbegin" ? int_lit(0, long_type, loc) : vec_size(v), loc));
-    if (Expr* r = vector_library_member(v, name, args, loc)) return r;
-    if (!diag_quiet()) {
-        static const char* const vector_members[] = {"size", "empty", "push_back", "pop_back", "emplace_back",
-            "clear", "insert", "erase", "begin", "end", "back", "front", "at", "reserve", "resize", "capacity",
-            "data", "assign", "swap", "rbegin", "rend", "emplace", "shrink_to_fit", nullptr};
-        suggest_from(name, vector_members);
+    if (r->kind == ExprKind::InitList) return comma(vector_from_list(l, r), l);
+    if (r->ty->is_struct() && lib_base_type(r->ty)) r = lib_subobject(r);
+    if (r->ty->is_struct() && is_init_list(r->ty)) {
+        Var* il = new_temp(r->ty, r->loc);
+        Type* et = l->ty->base;
+        Expr* set = bin(ExprKind::Assign, il->ty, var_ref(il, r->loc), r);
+        Type* pt = ptr(Types::qual(et, Type::cv_const));
+        Expr* b = member(var_ref(il, r->loc), 0, pt);
+        Expr* e = binary(ExprKind::Add, member(var_ref(il, r->loc), 0, pt), member(var_ref(il, r->loc), 8, long_type), r->loc);
+        return comma(comma(set, lib_call(HookId::lib_range_assign, {l, b, e}, r->loc)), l);
     }
-    member_entities(v->ty, name, loc);
-    fatal(loc, "no member named '{}' in 'std::vector'", name);
+    if (r->ty->is_class())
+        if (Expr* c = vector_conversion(r, l->ty)) r = c;
+    if (!r->ty->is_vector()) fatal(r->loc, "cannot assign '{}' to a vector", Types::display(r->ty));
+    if (!in_runtime() && !same_type(Types::unqual(l->ty->base), Types::unqual(r->ty->base)))
+        fatal(r->loc, "cannot assign '{}' to '{}'", Types::display(r->ty), Types::display(l->ty));
+    r = moved_owning(r);
+    if (Expr* m = steal_temp(l, r)) return m;
+    if (needs_elem_helper(l->ty->base) && cxx() && !in_runtime()) {
+        Expr* dst = obj_const(l) ? pointee_obj(Types::unqual(l->ty), cast(addr_of(l), ptr(Types::unqual(l->ty)))) : l;
+        return comma(lib_call(HookId::lib_vec_copy_assign, {dst, materialize(r)}, l->loc), l);
+    }
+    if (needs_elem_helper(l->ty->base)) {
+        Type* vt = l->ty;
+        Var* pd = new_temp(ptr(vt), l->loc);
+        Var* ps = new_temp(ptr(vt), l->loc);
+        Expr* seq = comma(
+            assign(var_ref(pd, l->loc), addr_of(l)), assign(var_ref(ps, l->loc), addr_of(materialize(r)))
+        );
+        Expr* d = un(ExprKind::Deref, vt, var_ref(pd, l->loc));
+        Expr* src = un(ExprKind::Deref, vt, var_ref(ps, l->loc));
+        Var* kept = new_temp(long_type, l->loc);
+        Expr* old_n = cast(vec_size(d), long_type);
+        Expr* new_n = cast(vec_size(src), long_type);
+        Expr* mn = cond_of({long_type, bin(ExprKind::Lt, cmp_type(), old_n, new_n),
+            cast(vec_size(un(ExprKind::Deref, vt, var_ref(pd, l->loc))), long_type),
+            cast(vec_size(un(ExprKind::Deref, vt, var_ref(ps, l->loc))), long_type)}, l->loc);
+        seq = comma(seq, assign(var_ref(kept, l->loc), mn));
+        if (cxx() && vt->base->is_class() && full_dtor(vt->base))
+            seq = comma(
+                seq,
+                cast(
+                    lib_call(
+                        "__ftl_destroy_fwd",
+                        {binary(ExprKind::Add, vec_data(d), var_ref(kept, l->loc), l->loc),
+                         binary(
+                             ExprKind::Sub, cast(vec_size(un(ExprKind::Deref, vt, var_ref(pd, l->loc))), long_type),
+                             var_ref(kept, l->loc), l->loc
+                         )},
+                        l->loc
+                    ),
+                    void_type
+                )
+            );
+        seq = comma(
+            seq,
+            rt_call(
+                HookId::rt_vec_resize,
+                {var_ref(pd, l->loc), cast(vec_size(src), long_type), int_lit(vt->base->size, long_type)},
+                l->loc
+            )
+        );
+        Expr* d2 = un(ExprKind::Deref, vt, var_ref(pd, l->loc));
+        Expr* s2 = un(ExprKind::Deref, vt, var_ref(ps, l->loc));
+        seq = comma(
+            seq,
+            call(
+                elem_copy_helper(vt->base),
+                {vec_data(d), vec_data(src), var_ref(kept, l->loc), int_lit(1, long_type)}, l->loc
+            )
+        );
+        if (vt->base->is_class() && cxx()) {
+            Type* ep = ptr(vt->base);
+            Expr* off =
+                bin(ExprKind::Mul, long_type, var_ref(kept, l->loc), int_lit(vt->base->size, long_type));
+            Expr* dst_rest =
+                cast(bin(ExprKind::Add, ptr(char_type), cast(vec_data(d2), ptr(char_type)), off), ep);
+            Expr* src_rest = cast(
+                bin(ExprKind::Add, ptr(char_type), cast(vec_data(s2), ptr(char_type)),
+                    bin(ExprKind::Mul, long_type, var_ref(kept, l->loc), int_lit(vt->base->size, long_type))),
+                ep
+            );
+            Expr* rest = bin(
+                ExprKind::Sub, long_type,
+                cast(vec_size(un(ExprKind::Deref, vt, var_ref(ps, l->loc))), long_type), var_ref(kept, l->loc)
+            );
+            seq = comma(
+                seq,
+                call(
+                    elem_copy_helper(vt->base, true), {dst_rest, src_rest, rest, int_lit(1, long_type)}, l->loc
+                )
+            );
+        } else {
+            seq = comma(
+                seq,
+                call(
+                    elem_copy_helper(vt->base),
+                    {vec_data(d2), vec_data(s2), cast(vec_size(s2), long_type), int_lit(1, long_type)}, l->loc
+                )
+            );
+        }
+        return comma(seq, un(ExprKind::Deref, vt, var_ref(pd, l->loc)));
+    }
+    return comma(
+        rt_call(
+            HookId::rt_vec_copy,
+            {addr_of(l), addr_of(materialize(r)), int_lit(l->ty->base->size, long_type),
+             int_lit(copy_kind(l->ty->base), int_type)},
+            l->loc
+        ),
+        l
+    );
 }
 
 Expr* Parser::vec_construct_from(Expr* ve, Expr* src, SrcLoc loc) {
@@ -2540,7 +2175,7 @@ Expr* Parser::user_format(Expr* a, const String& spec, SrcLoc loc, Expr*& before
         {a, str_literal(spec + "}", loc), int_lit(i64(spec.size()), long_type, loc)}, loc
     );
     Expr* spre;
-    Expr* so = str_bind(materialize(us), &spre);
+    Expr* so = bind_owning(materialize(us), &spre);
     Expr* call = rt_call(HookId::rt_put_str, {str_data(so), cast(str_size(so), long_type)}, loc);
     before = comma(before, spre);
     return call;
@@ -3037,7 +2672,7 @@ Expr* Parser::c_atomic(StringView name, SrcLoc loc) {
     if (kind == ThreadFence || kind == SignalFence) {
         bool full = kind == ThreadFence && (a.empty() || seq_cst(0));
         Expr* seq = a.empty() ? nullptr : cast(a[0], void_type);
-        return cast(comma(seq, asm_op(full ? AsmOp::Mfence : AsmOp::Barrier, 0, {})), void_type);
+        return cast(comma(seq, asm_op(full ? AsmOp::Mfence : AsmOp::Barrier, full && target_is_x64, {})), void_type);
     }
     if (kind == Identity) return arg_at(a, 0);
     if (kind == LockFree) {
@@ -3344,6 +2979,8 @@ Expr* Parser::minmax_call(StringView name, bool adl, SrcLoc loc) {
                       Types::display(decl(x)).c_str());
     }
     if (!fast) {
+        if (adl && a[0]->kind != ExprKind::InitList && a[0]->ty->is_class() && a[0]->ty->sd && !a[0]->ty->sd->user_class
+            && ns_effective(a[0]->ty->sd->ns)) return back_out(at, n_temps);
         const Entry* e = explicit_t ? nullptr : lookup_q(qual_std, sym);
         if (!e || e->kind != EntryKind::Template) return back_out(at, n_temps);
         Entry copy = *e;
@@ -3909,6 +3546,7 @@ Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc l
             }
             return true;
         };
+        Vec<Func*> fit;
         for (Func* f : cands) {
             if ((f->runtime && !((own_only || unevaluated() || obj_const(x)) && f->hidden_in)) || (std_const && !f->runtime) || (f->inst_of != nullptr && !specialized(f))
                 || f->ty->params.size() != f->hidden + 2u
@@ -3920,12 +3558,17 @@ Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc l
                 same = ((pt->kind != TypeKind::Ref || pt->copy_in) && same_type(Types::unqual(unref(pt)), Types::unqual(a[i]->ty)))
                     || (pt->kind == TypeKind::Ref
                     && (same_type(Types::unqual(pt->base), Types::unqual(a[i]->ty))
-                        || (own_only && pt->base->is_class() && a[i]->ty->is_class() && is_base_of(pt->base, a[i]->ty, nullptr)))
+                        || (pt->base->is_class() && a[i]->ty->is_class() && is_base_of(pt->base, a[i]->ty, nullptr)
+                            && (own_only || !trait_value("is_move_constructible", {ty}) || !trait_value("is_move_assignable", {ty}))))
                     && (!pt->rref || !a[i]->is_lvalue() || a[i]->xvalue)
                     && (pt->rref || (pointee(pt)->cv & Type::cv_const) || (a[i]->is_lvalue() && !a[i]->xvalue))
                     && ((pointee(pt)->cv & Type::cv_const) || !((a[i]->ty->cv & Type::cv_const) || obj_const(a[i]))));
             }
-            if (same) return call_func(f, std::move(a), loc);
+            if (same) fit.push_back(f);
+        }
+        if (!fit.empty()) {
+            Func* f = fit.size() == 1 ? fit[0] : pick_overload(fit, a, loc, "function", sym);
+            return call_func(f, std::move(a), loc);
         }
         if (auto it = deleted_fns_.find(sym); it != deleted_fns_.end()) {
             Type* ot = ty;
@@ -3946,6 +3589,11 @@ Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc l
         }
     }
     if (own_only) fatal(loc, "no swap function of the arguments' namespaces takes these types");
+    for (usize i = 0; cxx() && a.size() == 2 && i < 2; ++i)
+        if (Type* t = a[i]->ty; lib_base_of(a[1 - i]->ty, t) && public_base(lib_base_type(t), t)) {
+            a[i] = lib_subobject(a[i]);
+            x = a[0], y = a[1], ty = x->ty;
+        }
     if (Type* et = unref(ty)->elem(); cxx() && a.size() == 2) {
         bool user = et->is_struct() && et->sd && et->sd->user_class;
         bool refs = et->is_struct() && et->sd && lib_tuple_like(et) && !et->sd->fields.empty()
@@ -4328,6 +3976,28 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
     }
     if (nullary("__builtin_ftl_optimizing")) return int_lit(lex_options.optimize ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_cxx26")) return int_lit(lex_options.cxx26 ? 1 : 0, bool_type, loc);
+    if (name == "__builtin_ftl_callback" && peek(1).kind == Tok::LParen) {
+        auto a = call_args();
+        Expr* f = a.size() == 1 ? decay(rvalue(a[0])) : nullptr;
+        if (f && f->kind == ExprKind::FuncRef) f = func_address(f->fn, loc);
+        if (!f || f->ty->kind != TypeKind::Ptr || f->ty->mem_of || !f->ty->base || f->ty->base->kind != TypeKind::Func)
+            fatal(loc, "'__builtin_ftl_callback' takes one pointer to a function");
+        fp_raw_.insert(sig_key(f->ty->base));
+        return callback_address(f, loc);
+    }
+    if (nullary("__builtin_ftl_glibc_bridge")) {
+        hard_off_seen_ = !glibc_bridge;
+        return int_lit(glibc_bridge, int_type, loc);
+    }
+    if (name.starts_with("__builtin_ftl_glibc_bridge_") && peek(1).kind == Tok::LParen && in_runtime()) {
+        auto a = call_args();
+        if (!glibc_bridge) return int_lit(0, int_type, loc);
+        for (StringView f : {"__ftl_glibc_bridge_exit", "__ftl_glibc_bridge_self", "__ftl_glibc_bridge_create",
+                             "__ftl_glibc_bridge_leave", "__ftl_glibc_bridge_release", "__ftl_glibc_bridge_stack",
+                             "__ftl_glibc_bridge_tid", "__ftl_glibc_bridge_fork"})
+            if (f.substr(2) == name.substr(10)) return call_func(runtime_func(f), std::move(a), loc);
+        fatal(loc, "internal: no runtime function for '{}'", String(name));
+    }
     if (nullary("__builtin_ftl_stack_protector")) return int_lit(stack_protector, int_type, loc);
     if (nullary("__builtin_ftl_hardened")) {
         hard_off_seen_ = !lex_options.hardened;
@@ -4360,6 +4030,12 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         next();
         expect(Tok::LParen);
         Type* t = type_name();
+        if (cxx() && is_dependent(t) && (in_template_code() || in_pattern_)) {
+            for (int d = 0; !is(Tok::Eof) && !(d == 0 && is(Tok::RParen)); next())
+                d += is(Tok::LParen) || is(Tok::LBrack) ? 1 : is(Tok::RParen) || is(Tok::RBrack) ? -1 : 0;
+            expect(Tok::RParen);
+            return dependent_value_ref(loc);
+        }
         expect(Tok::Comma);
         u64 off = 0;
         Expr* scaled = nullptr;
@@ -4438,7 +4114,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         Expr* out = rvalue(a[0]);
         Type* ot = out->ty;
         if (rest[0]->kind == ExprKind::Str && ot->is_ptr() && ot->base->kind == TypeKind::Char && !ot->base->alt
-            && !(ot->pcv & Type::cv_const)) {
+            && !(ot->pcv & Type::cv_const) && !lex_options.strict_std) {
             Var* o = new_temp(ot, loc);
             Var* n = new_temp(long_type, loc);
             Expr* init = comma(assign(var_ref(o, loc), out), assign(var_ref(n, loc), cast(rvalue(a[1]), long_type)));
@@ -4537,7 +4213,8 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
             return cplx_lit(re, im, cplx_type(f32 ? float_type : double_type), loc);
         return rt128(f32 ? "__ftl_cmkf" : "__ftl_cmk", {cast(a[0], double_type), cast(a[1], double_type)}, loc);
     }
-    if (cxx() && peek(1).kind == Tok::LParen && (name.starts_with("__is_") || name.starts_with("__has_")))
+    if (cxx() && peek(1).kind == Tok::LParen
+        && (name.starts_with("__is_") || name.starts_with("__has_") || name == "__builtin_is_implicit_lifetime"))
         if (Expr* tr = gnu_type_trait(name, loc)) return trait_in_context_ = false, tr;
     if (cxx() && peek(1).kind == Tok::LParen
         && (name == "__builtin_is_corresponding_member" || name == "__builtin_is_pointer_interconvertible_with_class"))
@@ -4726,6 +4403,30 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         auto a = call_args();
         return algorithm_call(name, a, loc);
     }
+    if (name == "__builtin_clear_padding") {
+        auto a = call_args();
+        Expr* p = rvalue(arg_at(a, 0));
+        if (!p->ty->is_ptr()) fatal(loc, "the argument of '__builtin_clear_padding' is not a pointer");
+        if (p->ty->const_pointee || (Types::pointee_cv(p->ty) & Type::cv_const))
+            fatal(loc, "the argument of '__builtin_clear_padding' points to a const object");
+        Type* t = Types::unqual(p->ty->base);
+        if (t->is_class()) complete_lazy(t);
+        Vec<u8> used(t->size, 0);
+        mark_value_bytes(t, 0, used);
+        Var* v = new_temp(ptr(uchar_type), loc);
+        Expr* seq = assign(var_ref(v, loc), cast(p, ptr(uchar_type)));
+        for (usize i = 0, j; i < used.size(); i = max(j, i + 1)) {
+            for (j = i; j < used.size() && !used[j]; ++j) {}
+            if (used[i] == 0xff) continue;
+            Expr* at = binary(ExprKind::Add, var_ref(v, loc), int_lit(i64(i), long_type), loc);
+            if (j == i) {
+                seq = comma(seq, assign(deref(at, loc), cast(binary(ExprKind::BitAnd, deref(at, loc), int_lit(used[i], int_type), loc), uchar_type)));
+                continue;
+            }
+            seq = comma(seq, rt_call("memset", {cast(at, ptr(void_type)), int_lit(0, int_type), int_lit(i64(j - i), long_type)}, loc));
+        }
+        return cast(seq, void_type);
+    }
     if (name == "sqrt") {
         auto a = call_args();
         Expr* x = rvalue(arg_at(a, 0));
@@ -4733,8 +4434,12 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         if (Type* t = sf_math_type(name, {x})) return sf_math(t, name, {x}, loc);
         if (!cxx() && is_cplx(x->ty) && tgmath())
             return call_func(rt(StringView(is_cplx_f(x->ty) ? " csqrtf" : " csqrt").substr(1)), {x}, loc);
-        if ((cxx() || tgmath()) && x->ty->kind == TypeKind::Float)
+        if (cxx() && x->ty->is_float() && !same_type(Types::unqual(x->ty), double_type))
+            return cast(un(ExprKind::Sqrt, double_type, cast(x, double_type)), Types::unqual(x->ty));
+        if (tgmath() && x->ty->kind == TypeKind::Float)
             return cast(un(ExprKind::Sqrt, double_type, cast(x, double_type)), float_type);
+        if ((cxx() || tgmath()) && x->ty->kind == TypeKind::Double && x->ty->alt == 1)
+            return cast(un(ExprKind::Sqrt, double_type, cast(x, double_type)), ldouble_type);
         return un(ExprKind::Sqrt, double_type, cast(x, double_type));
     }
     return nullptr;

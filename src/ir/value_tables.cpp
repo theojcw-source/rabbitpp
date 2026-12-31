@@ -510,6 +510,10 @@ bool ValueTables::form(Block* root) {
         bool own = true;
         for (const Inst* i : out.from->insts)
             for (const Inst* o : i->ops) own = own && (!made_inside(o, root) || o->block == out.from);
+        for (const Inst* i : out.to->phis()) {
+            const Inst* o = i->ops[pred_index(out.to, out.from)];
+            own = own && (!made_inside(o, root) || o->block == out.from);
+        }
         if (own) esc = {out.from, nullptr};
     }
     bool selects = guarded && !escapes && dynamic <= 2;

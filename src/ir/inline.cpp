@@ -985,6 +985,15 @@ static bool is_cold_call(
         || (c->op == Op::Ne && !(c->ops[1]->op == Op::Const && c->ops[1]->imm == 0) && !on_true);
 }
 
+static bool decided_entry_arg(const Function& g, const Inst* call) {
+    const Inst* t = g.blocks[0]->terminator();
+    const Inst* c = t && t->op == Op::CondBr ? t->ops[0] : nullptr;
+    if (!c || c->ops.size() != 2 || !is_int_compare(c->op) || c->ops[0]->op != Op::Arg || !c->ops[1]->is_const())
+        return false;
+    usize k = usize(c->ops[0]->imm);
+    return k < call->ops.size() && call->ops[k]->is_const();
+}
+
 static u32 selected_size(const Function& g, i64 k) {
     const Block* b = g.blocks[0];
     for (usize steps = 0; steps < g.blocks.size(); ++steps) {
@@ -1553,6 +1562,7 @@ u8 scan_calls(const Function& f, Vec<Function*>& callees, u8& vector_insts) {
 }
 
 static bool zmm_inst(const Inst* i) {
+    if (!target_has_x86_vector_ops) return false;
     return i->ty == Ty::V512 || i->mem == Ty::V512
         || (i->op == Op::VMem && i->ops.size() > 1 && !is_vec_ty(i->ops[1]->ty))
         || (target_has_x86_vector_ops && i->op == Op::VOp && x86_vop_is_evex(i->imm));
@@ -1672,6 +1682,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
     constexpr usize guard_clone = 6;
     constexpr u32 const_arg_inline_limit = 2000;
     constexpr u32 folded_limit = 70;
+    constexpr u32 cold_folded_limit = 50;
     constexpr u32 folded_loop_limit = 100;
     auto constant_args = [](const Inst* c) {
         u64 k = 0;
@@ -2168,6 +2179,21 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 return !g->tmpl_inst && (g->in_class || g->declared_inline) && !g->is_runtime
                     && size_of[id(g)] <= inline_limit;
             };
+            auto steady_arm = [&](Inst* c) {
+                const Function* g = c->callee;
+                auto depth = in_loop.find(c);
+                if (depth == in_loop.end() || !depth_known || !g->declared_inline || g->is_runtime) return false;
+                const Block* b = c->block;
+                const Inst* t = b->preds.size() == 1 ? b->preds[0]->terminator() : nullptr;
+                if (!t || t->op != Op::CondBr) return false;
+                const Inst* test = inl.resolved(t->ops[0]);
+                return is_int_compare(test->op) && std::all_of(test->ops.begin(), test->ops.end(), [&](Inst* o) {
+                    const Inst* x = inl.resolved(o);
+                    if (x->is_const() || x->op == Op::Arg) return true;
+                    auto d = depth_at.find(x->block);
+                    return d != depth_at.end() && d->second < depth->second;
+                });
+            };
             auto cold = [&](Inst* c) {
                 if (hot) {
                     if (hot->measured_cold(c)) return true;
@@ -2177,7 +2203,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                     || [&] {
                            bool guessed = false, arm = false;
                            return is_cold_call(c, inl, in_loop.contains(c), guessed, arm)
-                               && !(guessed && guess_ignored(c)) && !(arm && arm_ignored(c));
+                               && !(guessed && guess_ignored(c)) && !(arm && arm_ignored(c)) && !steady_arm(c);
                        }();
             };
             if (!vector_only && !depth_known && size < caller_cap)
@@ -2511,6 +2537,13 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                         && ((constant_args(c) & branchy[gi]) || ranged))
                         ok = true, gs = kept;
                 }
+                if (!ok && !vector_only && site_cold() && gs <= const_arg_inline_limit && size < cap && !recursive[gi]
+                    && decided_entry_arg(*g, c) && !(f->is_runtime && g->is_runtime) && !never_returns(g)
+                    && !noreturn_blocks.contains(c->block)) {
+                    bool loops = false;
+                    u32 kept = specialized_size(m, *g, c, cold_folded_limit, &loops);
+                    if (kept <= cold_folded_limit && !loops) ok = true, gs = kept;
+                }
                 if (!ok && !vector_only && (constant_args(c) & loop_bounds[gi]) && gs <= loop_hinted_limit
                     && sites(g) <= member_few_sites && size < cap && !recursive[gi] && !site_cold() && in_loop.contains(c))
                     ok = true;
@@ -2559,6 +2592,10 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                 inl.size_dispatch_as_call = g->dispatch_targets >= 3 && !runs_every_iteration(*f, c->block);
                 inl.inline_call(c);
                 if (noreturn_blocks.contains(call_block)) noreturn_blocks.insert(inl.last_head());
+                if (auto d = depth_at.find(call_block); d != depth_at.end()) {
+                    i32 depth = d->second;
+                    depth_at[inl.last_head()] = depth;
+                }
                 keep_o0 &= !vector;
                 if (intrinsic[gi]) {
                     if (member_intrinsic.empty()) intrinsic[id(f)] = 1;
@@ -2923,6 +2960,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
         f->reachable = f == m.main || f->name == "__ftl_exit" || f->name == "__ftl_personality"
             || (!target_start_hook.empty() && f->name == target_start_hook)
             || (stack_protector && (f->name == "__stack_chk_fail" || f->name == "__ftl_ssp_init"))
+            || (glibc_bridge && f->name == "__ftl_glibc_bridge_start")
             || (!m.main && !f->is_runtime && !(f->attrs & FnAttr::Internal));
         if (f->reachable) work.push_back(f);
     }
@@ -2934,6 +2972,7 @@ static void mark_reachable(Module& m, const Vec<Vec<Function*>>& callees, const 
     for (const auto& [w, name] : m.host_exports) visit(w);
     for (const auto& c : m.host_callbacks)
         if (c.target) visit(c.target);
+    for (const auto& [address, f] : m.callbacks) visit(f);
   again:
     while (!work.empty()) {
         Function* f = take_back(work);

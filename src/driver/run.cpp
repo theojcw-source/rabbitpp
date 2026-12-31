@@ -179,7 +179,7 @@ inline int main(int argc, char** argv, int first, bool diff) {
         if (int e = mkdtemp(tmpl) ? 0 : errno)
             fatal("cannot create a temporary directory in '{}': {}", temp_root(), std::strerror(e));
         String dir = tmpl;
-        String e0 = dir + "/O0", e1 = dir + "/opt";
+        String e0 = dir + (Ftl::target_os_windows ? "/O0.exe" : "/O0"), e1 = dir + (Ftl::target_os_windows ? "/opt.exe" : "/opt");
         auto cleanup = [&] {
             unlink(e0.c_str());
             unlink(e1.c_str());
@@ -282,7 +282,7 @@ inline int main(int argc, char** argv, int first, bool diff) {
             String tmp = exe + ".build";
             auto unchanged = [&] {
                 if (!opts.empty() || !units.empty() || !is_source(script) || script[0] == '-'
-                    || access(exe.c_str(), X_OK) != 0)
+                    || access(exe.c_str(), Ftl::target_os_windows ? F_OK : X_OK) != 0)
                     return false;
                 String flag = "--cache=on", output = "-o";
                 char* cmd[] = {const_cast<char*>(self.c_str()), flag.data(), output.data(), tmp.data(), script.data(),

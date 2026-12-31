@@ -26,7 +26,7 @@ class unique_ptr<T, default_delete<T>> {
   using deleter_type = default_delete<T>;
   deleter_type& get_deleter() noexcept { return *reinterpret_cast<deleter_type*>(this); }
   const deleter_type& get_deleter() const noexcept { return *reinterpret_cast<const deleter_type*>(this); }
-  template <class N> requires(is_same_v<N, decltype(nullptr)>) unique_ptr(N) noexcept : __p(nullptr) {}
+  unique_ptr(decltype(nullptr)) noexcept : __p(nullptr) {}
   unique_ptr(const unique_ptr&) = delete;
   unique_ptr& operator=(const unique_ptr&) = delete;
   unique_ptr& operator=(decltype(nullptr)) noexcept {
@@ -66,7 +66,7 @@ class unique_ptr<T[], default_delete<T[]>> {
   explicit unique_ptr(U* q) noexcept : __p(q) {}
   template <class U> requires(is_same_v<remove_cv_t<U>, remove_cv_t<T>> && is_convertible_v<U (*)[], T (*)[]>)
   unique_ptr(U* q, const default_delete<T[]>&) noexcept : __p(q) {}
-  template <class N> requires(is_same_v<N, decltype(nullptr)>) unique_ptr(N) noexcept : __p(nullptr) {}
+  unique_ptr(decltype(nullptr)) noexcept : __p(nullptr) {}
   unique_ptr(const unique_ptr&) = delete;
   unique_ptr& operator=(const unique_ptr&) = delete;
   unique_ptr& operator=(decltype(nullptr)) noexcept {
@@ -120,8 +120,7 @@ constexpr bool __ftl_ud_conv<UD<U, E>, Tp, D> =
     is_array_v<U> == is_array_v<Tp>
     && (is_array_v<Tp> ? is_same_v<typename UD<U, E>::pointer, remove_extent_t<U>*>
                              && is_convertible_v<remove_extent_t<U> (*)[], remove_extent_t<Tp> (*)[]>
-                       : is_convertible_v<typename UD<U, E>::pointer, typename __ftl_deleter_pointer<Tp, D>::type>)
-    && (is_reference_v<D> ? is_same_v<E, D> : is_convertible_v<E, D>);
+                       : is_convertible_v<typename UD<U, E>::pointer, typename __ftl_deleter_pointer<Tp, D>::type>);
 template <class Tp, class D>
 class unique_ptr {
   using T = typename __ftl_unique_elem<Tp>::type;
@@ -166,10 +165,11 @@ class unique_ptr {
     return *this;
   }
   unique_ptr(unique_ptr&& o) noexcept : __p(o.__p), __d(static_cast<D&&>(o.__d)) { o.__p = pointer(); }
-  template <class U, class E> requires(!is_same_v<unique_ptr<U, E>, unique_ptr> && __ftl_ud_conv<unique_ptr<U, E>, Tp, D>)
+  template <class U, class E> requires(!is_same_v<unique_ptr<U, E>, unique_ptr> && __ftl_ud_conv<unique_ptr<U, E>, Tp, D>
+                                       && (is_reference_v<D> ? is_same_v<E, D> : is_convertible_v<E, D>))
   unique_ptr(unique_ptr<U, E>&& o) noexcept : __p(o.__p), __d(static_cast<E&&>(o.get_deleter())) { o.__p = typename unique_ptr<U, E>::pointer(); }
   template <class U, class E> requires(!is_same_v<unique_ptr<U, E>, unique_ptr> && __ftl_ud_conv<unique_ptr<U, E>, Tp, D>
-                                       && (is_reference_v<D> ? false : is_assignable_v<D&, E&&>))
+                                       && is_assignable_v<D&, E&&>)
   unique_ptr& operator=(unique_ptr<U, E>&& o) noexcept {
     reset(o.release());
     __d = static_cast<E&&>(o.get_deleter());
@@ -184,13 +184,18 @@ class unique_ptr {
     return *this;
   }
   pointer operator->() const requires(!is_array_v<Tp>) { return __p; }
-  T& operator*() const { return *__p; }
+  T& operator*() const requires(!is_array_v<Tp>) { return *__p; }
   pointer get() const { return __p; }
   T& operator[](long i) const requires is_array_v<Tp> { return __p[i]; }
   D& get_deleter() { return __d; }
   const D& get_deleter() const { return __d; }
   pointer release() { pointer q = __p; __p = pointer(); return q; }
-  void reset(pointer q = pointer()) {
+  void reset(pointer q = pointer()) requires(!is_array_v<Tp>) {
+    pointer old = __p;
+    __p = q;
+    if (old != nullptr) __d(old);
+  }
+  template <class U = pointer> requires(is_array_v<Tp> && __arr_ok<U>) void reset(U q = U()) {
     pointer old = __p;
     __p = q;
     if (old != nullptr) __d(old);
@@ -329,14 +334,16 @@ template <class D> struct __ftl_cb_dhdr {
 };
 template <class T, class D, class A> struct __ftl_cb_dela : __ftl_cb_dhdr<D> {
   A a;
-  __ftl_cb_dela(T* p, D dd, const A& aa) : __ftl_cb_dhdr<D>{{1, &__ftl_cb_dhdr<D>::run, (void*)p, 1}, &__ftl_cb_dela::run, dd}, a(aa) {}
+  __ftl_cb_dela(T* p, D dd, const A& aa)
+      : __ftl_cb_dhdr<D>{{1, &__ftl_cb_dhdr<D>::run, (void*)p, 1}, &__ftl_cb_dela::run, static_cast<D&&>(dd)}, a(aa) {}
   static void run(__ftl_cb* b, int op) {
     __ftl_cb_dela* s = (__ftl_cb_dela*)b;
     if (op) {
       typename __ftl_rebind_of<A, __ftl_cb_dela>::type ra(s->a);
       s->~__ftl_cb_dela();
       allocator_traits<decltype(ra)>::__dealloc(ra, s, 1);
-    } else s->d((T*)b->obj);
+    } else if constexpr (is_null_pointer_v<T>) s->d(nullptr);
+    else s->d((T*)b->obj);
   }
 };
 template <class A, class U, class... V> void __ftl_al_make(A& a, U* p, V&&... v) {
@@ -420,33 +427,38 @@ class shared_ptr {
   shared_ptr() noexcept : __p(nullptr), __n(nullptr) {}
   shared_ptr(decltype(nullptr)) noexcept : __p(nullptr), __n(nullptr) {}
   template <class = void> explicit shared_ptr(element_type* q) requires(!is_array_v<T>) : __p(q), __n(nullptr) {
-    if (q) __n = __ftl_cb_own<T>((void*)q);
+    __n = __ftl_cb_own<T>((void*)q);
     __adopt();
   }
   template <class Y> requires __ftl_sp_ptr_ok<Y, T> explicit shared_ptr(Y* q) : __p(q), __n(nullptr) {
-    if (q) __n = __ftl_cb_own<conditional_t<is_array_v<T>, Y[], Y>>((void*)q);
+    __n = __ftl_cb_own<conditional_t<is_array_v<T>, Y[], Y>>((void*)q);
     __adopt(q);
   }
   template <class Y, class D> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d) : __p(q), __n(nullptr) {
     __n = __ftl_cb_del_own<D>(q, d);
     __adopt(q);
   }
-  template <class D, class A> shared_ptr(element_type* q, D d, A a) : __p(q), __n(nullptr) {
-    using B = __ftl_cb_dela<element_type, D, A>;
+  template <class Y, class D, class A> requires __ftl_sp_ptr_ok<Y, T> shared_ptr(Y* q, D d, A a) : __p(q), __n(nullptr) {
+    __own(q, d, a);
+    __adopt(q);
+  }
+  template <class D, class A> shared_ptr(decltype(nullptr), D d, A a) : __p(nullptr), __n(nullptr) { __own((decltype(nullptr)*)nullptr, d, a); }
+  template <class Y, class D, class A> void __own(Y* q, D& d, A& a) {
+    using B = __ftl_cb_dela<Y, D, A>;
     typename __ftl_rebind_of<A, B>::type ra(a);
     B* b = nullptr;
     try {
       b = allocator_traits<decltype(ra)>::__alloc(ra, 1);
-      ::new ((void*)b) B(q, d, a);
+      ::new ((void*)b) B(q, static_cast<D&&>(d), a);
     } catch (...) {
       if (b) allocator_traits<decltype(ra)>::__dealloc(ra, b, 1);
-      d(q);
+      if constexpr (is_null_pointer_v<Y>) d(nullptr);
+      else d(q);
       throw;
     }
     __n = &b->h.n;
-    __adopt();
   }
-  template <class U, class D> requires(!is_same_v<D, default_delete<U>> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
+  template <class U, class D> requires(!is_same_v<D, default_delete<U>> && __ftl_sp_compat<U, T> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
   shared_ptr(unique_ptr<U, D>&& o) : __p(nullptr), __n(nullptr) {
     if (o.__p) {
       auto q = o.__p;
@@ -538,7 +550,7 @@ class shared_ptr {
     }
     return *this;
   }
-  template <class U, class D> requires(!is_same_v<D, default_delete<U>> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
+  template <class U, class D> requires(!is_same_v<D, default_delete<U>> && __ftl_sp_compat<U, T> && is_convertible_v<typename unique_ptr<U, D>::pointer, element_type*>)
   shared_ptr& operator=(unique_ptr<U, D>&& o) {
     shared_ptr t(static_cast<unique_ptr<U, D>&&>(o));
     swap(t);
@@ -634,24 +646,24 @@ template <class U> struct __ftl_sh_arr_del {
   unsigned long n;
   template <class P> void operator()(P* q) const {
     for (unsigned long i = n; i--;) ((U*)q)[i].~U();
-    ::operator delete((void*)q);
+    allocator<U>().deallocate((U*)q, n);
   }
 };
 template <class T, class E = typename __ftl_make_sh<T>::elem> shared_ptr<T> __ftl_make_shared_arr(unsigned long n, const type_identity_t<E>* v) {
   using U = remove_all_extents_t<E>;
   if (n > 0x7fffffffffffffffUL / sizeof(E)) throw bad_array_new_length();
   unsigned long m = sizeof(E) / sizeof(U), cnt = n * m, i = 0;
-  if constexpr (is_trivial_v<U> || alignof(U) > 16) {
+  if constexpr (is_trivial_v<U>) {
     E* p = ::new E[n]();
     if (v) for (; i < cnt; i++) ((U*)p)[i] = ((const U*)v)[i % m];
     return shared_ptr<T>(p);
   } else {
-    U* p = (U*)::operator new(cnt * sizeof(U));
+    U* p = allocator<U>().allocate(cnt);
     try {
       for (; i < cnt; i++) v ? (void)::new ((void*)(p + i)) U(((const U*)v)[i % m]) : (void)::new ((void*)(p + i)) U();
     } catch (...) {
       for (unsigned long j = 0; j < i; j++) p[j].~U();
-      ::operator delete((void*)p);
+      allocator<U>().deallocate(p, cnt);
       throw;
     }
     return shared_ptr<T>((E*)p, __ftl_sh_arr_del<U>{cnt});
@@ -705,7 +717,8 @@ basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const shared_ptr<T>& 
 template <class C, class Tr, class P>
 requires(__ftl_is_uptr<P> && requires(basic_ostream<C, Tr>& os, const P& p) { os << p.get(); })
 basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const P& p) { return os << p.get(); }
-template <class D, class T> D* get_deleter(const shared_ptr<T>& p) {
+template <class CD, class T> CD* get_deleter(const shared_ptr<T>& p) {
+  using D = remove_cv_t<CD>;
   if (!p.__n) return nullptr;
   __ftl_cb* b = (__ftl_cb*)p.__n;
   if (b->op == &__ftl_cb_del<D>::run) return &((__ftl_cb_del<D>*)b)->d;
@@ -749,7 +762,7 @@ template <class U, class A, bool Ov> struct __ftl_cb_allocn {
       allocator_traits<decltype(ra)>::__dealloc(ra, s, k);
     } else {
       for (long i = s->n; i-- > 0;)
-        if constexpr (Ov) destroy_at((U*)s->st + i);
+        if constexpr (Ov) std::destroy_at((U*)s->st + i);
         else __ftl_al_destroy(s->a, (U*)s->st + i);
     }
   }
@@ -818,7 +831,9 @@ template <class T, class U> shared_ptr<T> dynamic_pointer_cast(const shared_ptr<
   return r;
 }
 template <class T, class U> shared_ptr<T> const_pointer_cast(const shared_ptr<U>& o) { return static_pointer_cast<T>(o); }
-template <class T, class U> shared_ptr<T> reinterpret_pointer_cast(const shared_ptr<U>& o) { return static_pointer_cast<T>(o); }
+template <class T, class U> shared_ptr<T> reinterpret_pointer_cast(const shared_ptr<U>& o) {
+  return shared_ptr<T>(o, reinterpret_cast<typename shared_ptr<T>::element_type*>(o.get()));
+}
 template <class T, class U> shared_ptr<T> static_pointer_cast(shared_ptr<U>&& o) {
   shared_ptr<T> r;
   r.__p = (typename shared_ptr<T>::element_type*)o.__p;
@@ -841,7 +856,7 @@ template <class T, class U> shared_ptr<T> const_pointer_cast(shared_ptr<U>&& o) 
   return static_pointer_cast<T>(static_cast<shared_ptr<U>&&>(o));
 }
 template <class T, class U> shared_ptr<T> reinterpret_pointer_cast(shared_ptr<U>&& o) {
-  return static_pointer_cast<T>(static_cast<shared_ptr<U>&&>(o));
+  return shared_ptr<T>(static_cast<shared_ptr<U>&&>(o), reinterpret_cast<typename shared_ptr<T>::element_type*>(o.get()));
 }
 
 template <class O> void uninitialized_default_construct(O first, O last) {

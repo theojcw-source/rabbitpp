@@ -194,7 +194,7 @@ class priority_queue {
   typedef typename Container::reference reference;
   typedef typename Container::const_reference const_reference;
   typedef Compare value_compare;
-  priority_queue() {}
+  priority_queue() requires requires { Compare(); } {}
   explicit priority_queue(const Compare& cm) : comp(cm) {}
   template <class It> priority_queue(It f, It l, const Compare& cm = Compare()) : c(f, l), comp(cm) { make(); }
   priority_queue(const Compare& cm, const Container& init) : c(init), comp(cm) { make(); }
@@ -267,7 +267,7 @@ class priority_queue {
   unsigned long size() const { return c.size(); }
   void swap(priority_queue& o) noexcept(is_nothrow_swappable_v<Container> && is_nothrow_swappable_v<Compare>) {
     __ftl_adl_swap(c, o.c);
-    if constexpr (!is_empty_v<Compare>) __ftl_adl_swap(comp, o.comp);
+    __ftl_adl_swap(comp, o.comp);
   }
 };
 template <class R> priority_queue(from_range_t, R&&) -> priority_queue<__ftl_rv_t<R>>;

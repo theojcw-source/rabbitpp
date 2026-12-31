@@ -77,6 +77,9 @@ class path {
   template <class Tr, class A> path(const basic_string<char, Tr, A>& s, format = auto_format) : __s(s.data(), s.size()) {}
   path(const char* s, format = auto_format) : __s(s) {}
   template <class S> requires is_same_v<S, string_view> path(const S& s, format = auto_format) : __s(s.data(), s.size()) {}
+  template <class C, class Tr>
+  requires(!is_same_v<basic_string_view<C, Tr>, string_view> && (is_same_v<C, char> || __ftl_wide_char<C>))
+  path(const basic_string_view<C, Tr>& s, format = auto_format) : path(s.begin(), s.end()) {}
   path(const char8_t* s, format = auto_format) : __s((const char*)s) {}
   template <class C> requires is_same_v<C, char8_t>
   path(const basic_string<C>& s, format = auto_format) : __s((const char*)s.data(), s.size()) {}
@@ -95,10 +98,18 @@ class path {
       __s = __narrow(w.data(), w.size());
     }
   }
-  basic_string<wchar_t> wstring() const { return __widen<wchar_t>(__s); }
-  basic_string<char16_t> u16string() const { return __widen<char16_t>(__s); }
-  basic_string<char32_t> u32string() const { return __widen<char32_t>(__s); }
-  basic_string<wchar_t> generic_wstring() const { return generic_string<wchar_t>(); }
+  template <class It, class C = typename iterator_traits<It>::value_type,
+            class = typename iterator_traits<It>::iterator_category>
+  requires(!is_pointer_v<It> && (is_same_v<C, char> || __ftl_wide_char<C>))
+  path(It it, format = auto_format) {
+    basic_string<C> w;
+    for (; *it != C(); ++it) w.push_back(*it);
+    *this = path(w.begin(), w.end());
+  }
+  auto wstring() const { return __widen<wchar_t>(__s); }
+  auto u16string() const { return __widen<char16_t>(__s); }
+  auto u32string() const { return __widen<char32_t>(__s); }
+  auto generic_wstring() const { return generic_string<wchar_t>(); }
   template <class C, class Tr = char_traits<C>, class A = allocator<C>> basic_string<C, Tr, A> string(const A& a = A()) const {
     if constexpr (is_same_v<basic_string<C, Tr, A>, basic_string<C>> && sizeof(C) == 1)
       return basic_string<C>((const C*)__s.data(), __s.size());
@@ -111,13 +122,14 @@ class path {
   }
   template <class C, class Tr = char_traits<C>, class A = allocator<C>>
   basic_string<C, Tr, A> generic_string(const A& a = A()) const { return path(generic_string()).string<C, Tr, A>(a); }
-  basic_string<char16_t> generic_u16string() const { return generic_string<char16_t>(); }
-  basic_string<char32_t> generic_u32string() const { return generic_string<char32_t>(); }
+  auto generic_u16string() const { return generic_string<char16_t>(); }
+  auto generic_u32string() const { return generic_string<char32_t>(); }
   const __str& native() const noexcept { return __s; }
   __str __ftl_fmt_path(int t) const { return t == '?' || t == 'G' ? __ftl_fmt_quoted(__s) : __s; }
   const char* c_str() const noexcept { return __s.c_str(); }
   __str string() const { return __s; }
   __str generic_string() const {
+    if (__s.find("//") == __str::npos) return __s;
     __str r;
     for (char c : __s)
       if (c != '/' || r.empty() || r.back() != '/') r += c;
@@ -136,13 +148,13 @@ class path {
   path root_path() const { return root_directory(); }
   bool has_root_path() const { return is_absolute(); }
   bool has_root_name() const { return false; }
-  bool has_relative_path() const { return !relative_path().empty(); }
-  bool has_stem() const { return !stem().empty(); }
+  bool has_relative_path() const { return __s.find_first_not_of('/') != __str::npos; }
+  bool has_stem() const { return has_filename(); }
   path filename() const {
     unsigned long k = __s.rfind('/');
     return k == __str::npos ? path(__s) : path(__s.substr(k + 1));
   }
-  bool has_filename() const { return !filename().empty(); }
+  bool has_filename() const { return !__s.empty() && __s.back() != '/'; }
   path parent_path() const {
     unsigned long k = __s.rfind('/');
     if (k == __str::npos) return path();
@@ -152,7 +164,7 @@ class path {
     if (e == 0) return path("/");
     return path(__s.substr(0, e));
   }
-  bool has_parent_path() const { return !parent_path().empty(); }
+  bool has_parent_path() const { return __s.find('/') != __str::npos; }
   path stem() const {
     __str f = filename().__s;
     if (f == "." || f == "..") return path(f);
@@ -165,7 +177,11 @@ class path {
     unsigned long d = f.rfind('.');
     return d == __str::npos || d == 0 ? path() : path(f.substr(d));
   }
-  bool has_extension() const { return !extension().empty(); }
+  bool has_extension() const {
+    unsigned long d = __s.rfind('.');
+    return d != __str::npos && d && __s[d - 1] != '/' && __s.find('/', d) == __str::npos
+           && !(d + 1 == __s.size() && __s[d - 1] == '.' && (d == 1 || __s[d - 2] == '/'));
+  }
   path relative_path() const {
     unsigned long k = 0;
     while (k < __s.size() && __s[k] == '/') ++k;
@@ -185,9 +201,9 @@ class path {
     __s = p.__s;
     return *this;
   }
-  template <class It> path& assign(It f, It l) { return assign(path(__str(f, l))); }
-  template <class It> path& append(It f, It l) { return *this /= path(__str(f, l)); }
-  template <class It> path& concat(It f, It l) { return *this += path(__str(f, l)); }
+  template <class It> path& assign(It f, It l) { return assign(path(f, l)); }
+  template <class It> path& append(It f, It l) { return *this /= path(f, l); }
+  template <class It> path& concat(It f, It l) { return *this += path(f, l); }
   path& operator+=(const path& p) {
     __s += p.__s;
     return *this;
@@ -196,6 +212,7 @@ class path {
     __s += c;
     return *this;
   }
+  template <class C> requires __ftl_wide_char<C> path& operator+=(C c) { return *this += path(&c, &c + 1); }
   path& concat(const path& p) { return *this += p; }
   path& remove_filename() {
     unsigned long k = __s.rfind('/');
@@ -598,7 +615,8 @@ inline path weakly_canonical(const path& p, error_code& ec) {
     if (!e) {
       unsigned long i = head.__s.size();
       while (i < p.__s.size() && p.__s[i] == '/') i++;
-      return i == p.__s.size() ? c : (c / path(p.__s.substr(i))).lexically_normal();
+      if (i == p.__s.size()) return head.__s.size() == i ? c : c / path("");
+      return (c / path(p.__s.substr(i))).lexically_normal();
     }
     if (e != errc::no_such_file_or_directory && e != errc::not_a_directory) return ec = e, path();
     path up = head.parent_path();
@@ -714,15 +732,17 @@ inline void create_hard_link(const path& target, const path& link, error_code& e
 __FTL_FS_THROWING_VOID(create_hard_link, (const path& target, const path& link), (target, link, ec),
                        "cannot create hard link", target, link)
 inline path read_symlink(const path& p, error_code& ec) {
-  char buf[4096];
   ec.clear();
-  long n = ::readlink(p.c_str(), buf, sizeof buf - 1);
-  if (n < 0) {
-    __set_errno(ec);
-    return path();
+  string buf(255, char());
+  for (;;) {
+    long n = ::readlink(p.c_str(), buf.data(), buf.size());
+    if (n < 0) {
+      __set_errno(ec);
+      return path();
+    }
+    if ((unsigned long)n < buf.size()) return buf.resize((unsigned long)n), path(buf);
+    buf.resize(buf.size() * 4);
   }
-  buf[n] = 0;
-  return path(buf);
 }
 __FTL_FS_THROWING(path, read_symlink, (const path& p), (p, ec), "read_symlink", p)
 inline void copy_symlink(const path& from, const path& to, error_code& ec) noexcept {
@@ -758,7 +778,10 @@ class directory_entry {
   file_type __ty = file_type::none;
   directory_entry() noexcept {}
   explicit directory_entry(const path& p) : __p(p) { refresh(); }
-  directory_entry(const path& p, error_code& ec) : __p(p) { refresh(ec); }
+  directory_entry(const path& p, error_code& ec) : __p(p) {
+    refresh(ec);
+    if (ec) __p.clear();
+  }
   directory_entry(const path& p, file_type t, int) : __p(p), __ty(t) {}
   const path& path() const noexcept { return __p; }
   operator const filesystem::path&() const noexcept { return __p; }
@@ -788,9 +811,7 @@ class directory_entry {
   }
   bool exists() const { return filesystem::exists(__st(nullptr)); }
   bool exists(error_code& ec) const noexcept {
-    file_status s = __st(&ec);
-    if (s.type() != file_type::none) ec.clear();
-    return filesystem::exists(s);
+    return filesystem::exists(__st(&ec));
   }
 #define __FTL_DE_IS(name)                                                                     \
   bool name() const { return filesystem::name(__st(nullptr)); }                             \
@@ -1069,7 +1090,7 @@ inline bool __fs_rm_at(int d, const char* name, unsigned long& n, error_code& ec
     long k;
     while ((k = __fs_getdents(fd, buf, 4096)) > 0)
       for (long i = 0; i < k; i += *(unsigned short*)(buf + i + 16)) {
-        const char* e = buf + i + 19;
+        const char* e = buf + i + __builtin_offsetof(struct dirent, d_name);
         if (!(e[0] == '.' && (e[1] == 0 || (e[1] == '.' && e[2] == 0)))) names.push_back(__str(e));
       }
     bool ok = k == 0 || (ec.assign((int)-k, generic_category()), false);
@@ -1185,6 +1206,9 @@ inline bool copy_file(const path& from, const path& to, copy_options opts, error
     ::close(in);
     return false;
   }
+#ifdef __linux__
+  while (::sendfile(out, in, nullptr, 1L << 30) > 0) {}
+#endif
   char buf[65536];
   long n;
   while (!ec && (n = ::read(in, buf, sizeof buf)) > 0)
@@ -1206,7 +1230,7 @@ __FTL_FS_THROWING(bool, copy_file, (const path& from, const path& to, copy_optio
                   (from, to, opts, ec), "cannot copy file", from, to)
 inline void copy(const path& from, const path& to, copy_options opts, error_code& ec) {
   ec.clear();
-  bool links = __has(opts, copy_options::copy_symlinks | copy_options::skip_symlinks);
+  bool links = __has(opts, copy_options::copy_symlinks | copy_options::skip_symlinks | copy_options::create_symlinks);
   file_status f = links ? symlink_status(from, ec) : status(from, ec);
   if (ec) return;
   error_code e2;
@@ -1217,6 +1241,7 @@ inline void copy(const path& from, const path& to, copy_options opts, error_code
   if (err) return ec.assign(err, generic_category());
   if (is_symlink(f)) {
     if (__has(opts, copy_options::skip_symlinks)) return;
+    if (exists(t) || !__has(opts, copy_options::copy_symlinks)) return ec.assign(22, generic_category());
     path target = read_symlink(from, ec);
     if (!ec) create_symlink(target, to, ec);
     return;

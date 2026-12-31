@@ -268,7 +268,7 @@ class Widener {
     static bool widenable(const Inst* v) {
         return v->ty == Ty::I32
             && (v->op == Op::Phi || ((v->op == Op::Add || v->op == Op::Sub || v->op == Op::Mul) && v->nsw)
-                || (target_has_neon_ops && v->op == Op::Shl && v->nsw && v->ops[1]->is_const())  // a product by 2^k
+                || (v->op == Op::Shl && v->nsw && v->ops[1]->is_const())
                 || (v->op == Op::Sar && v->ops[1]->is_const()));
     }
     static bool reads_low_half(const Inst* u, const Inst* v) {
@@ -460,7 +460,29 @@ class Widener {
 
 }
 
-bool widen_sign_extensions(Function& f) { return Widener(f).run(); }
+bool widen_sign_extensions(Function& f) {
+    for (Block* b : f.blocks) {
+        CountedLoop c;
+        if (!counted_loop(b, c, op_bit_lo(Op::Ne), false, true) || c.step != 1 || !c.next->nsw) continue;
+        if (none_of(b->insts, [](const Inst* i) { return i->op == Op::Call || i->op == Op::Syscall; })) c.cmp->set_op(Op::Slt);
+    }
+    bool folded = false;
+    for (Block* b : f.blocks) {
+        CountedLoop c;
+        if (!counted_loop(b, c, counted_cmps, false, true) || c.next->ty != Ty::I32 || !c.start->is_const() || !c.bound->is_const()) continue;
+        for (usize k = 0; k < b->insts.size() && b->insts[k]->op == Op::Phi; ++k) {
+            Inst *q = b->insts[k], *n = q->ops[c.back_idx], *s = q->ops[c.pre_idx];
+            if (q == c.iv || q->ty != Ty::I32 || !s->is_const() || n->op != Op::Add || n->ops[0] != q || n->nsw
+                || !n->ops[1]->is_const(c.step))
+                continue;
+            IRBuilder ib = IRBuilder(f).at_index(b, b->count_leading(Op::Phi));
+            Inst* j = ib.make(Op::Add, q->ty, {c.iv, ib.entry_const(q->ty, i32(s->imm - c.start->imm))});
+            for (Inst* u : insts_of(f)) replace_operand(u, q, j);
+            folded = true;
+        }
+    }
+    return Widener(f).run() || folded;
+}
 
 bool widen_counted_extensions(Function& f) {
     struct Range {

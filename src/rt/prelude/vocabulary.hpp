@@ -75,7 +75,9 @@ class bitset {
   template <class C>
   explicit constexpr bitset(const C* s, unsigned long n = (unsigned long)-1, C zero = C('0'), C one = C('1')) {
     unsigned long len = 0;
-    while (len < n && s[len] != C()) len++;
+    if (n != (unsigned long)-1) len = n;
+    else
+      while (s[len] != C()) len++;
     __from<char_traits<C>>(s, (long)len, zero, one);
   }
   constexpr reference operator[](unsigned long i) {
@@ -149,8 +151,8 @@ class bitset {
   template <class C = char, class Tr = char_traits<C>, class A = allocator<C>>
   constexpr basic_string<C, Tr, A> to_string(C zero = C('0'), C one = C('1')) const {
     basic_string<C, Tr, A> s(N, zero);
-    for (unsigned long i = 0; i < N; i++)
-      if ((__w[i / 64] >> (i % 64)) & 1) s[N - 1 - i] = one;
+    for (unsigned long i = 0; i < __nw(); i++)
+      for (unsigned long w = __w[i]; w; w &= w - 1) s[N - 1 - i * 64 - __builtin_ctzl(w)] = one;
     return s;
   }
   constexpr bitset& operator&=(const bitset& o) {
@@ -258,18 +260,25 @@ basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const bitset<N>& b) {
 template <class C, class Tr, unsigned long N>
 basic_istream<C, Tr>& operator>>(basic_istream<C, Tr>& is, bitset<N>& b) {
   string s;
-  const C zero = is.widen('0'), one = is.widen('1');
-  auto ex = is.exceptions();
-  is.exceptions(ios_base::goodbit);
-  if (is.flags() & ios_base::skipws) is >> ws;
-  for (typename Tr::int_type c; (long)s.size() < N && !Tr::eq_int_type(c = is.peek(), Tr::eof()); is.get()) {
-    bool on = Tr::eq(Tr::to_char_type(c), one);
-    if (!on && !Tr::eq(Tr::to_char_type(c), zero)) break;
-    s += on ? '1' : '0';
+  int state = 0;
+  if (typename basic_istream<C, Tr>::sentry ready(is); ready) {
+    const C zero = is.widen('0'), one = is.widen('1');
+    auto* from = is.rdbuf();
+    while (s.size() < N) {
+      typename Tr::int_type c = from->sgetc();
+      if (Tr::eq_int_type(c, Tr::eof())) {
+        state |= 2;
+        break;
+      }
+      bool on = Tr::eq(Tr::to_char_type(c), one);
+      if (!on && !Tr::eq(Tr::to_char_type(c), zero)) break;
+      s += on ? '1' : '0';
+      from->sbumpc();
+    }
+    if (s.empty() && N) state |= 4;
+    else b = bitset<N>(s);
   }
-  if (s.empty() && N) is.setstate(ios_base::failbit);
-  else b = bitset<N>(s);
-  is.exceptions(ex);
+  if (state) is.setstate((ios_base::iostate)state);
   return is;
 }
 template <unsigned long N> unsigned long __ftl_hash(const bitset<N>& b) noexcept {
@@ -314,7 +323,8 @@ constexpr bool __ftl_vcand =
     !is_same_v<remove_cv_t<Ti>, bool> ? !is_arithmetic_v<Ti> || requires { new Ti[1]{declval<T>()}; }
     : (!is_pointer_v<decay_t<T>> && !is_member_pointer_v<decay_t<T>> && !is_null_pointer_v<decay_t<T>>
         && !is_enum_v<remove_cvref_t<T>> && is_convertible_v<T, bool>
-        && !(is_class_v<remove_cvref_t<T>> && is_convertible_v<T, const volatile void*>));
+        && !(is_class_v<remove_cvref_t<T>> && is_convertible_v<T, const volatile void*>
+             && !requires { declval<T>().operator bool(); }));
 template <class Ti, class T> constexpr bool __ftl_vcand<Ti, T, true> =
     is_same_v<remove_cv_t<Ti>, bool> ? is_same_v<remove_cvref_t<T>, bool> : __ftl_vnarrow_ok<Ti, T>;
 template <unsigned long I, class Ti, class T, bool = __ftl_vcand<Ti, T>> struct __ftl_vsel1 {
@@ -392,6 +402,7 @@ template <class... Ts> constexpr bool __ftl_all_tma =
     ((is_trivially_move_constructible_v<Ts> && is_trivially_move_assignable_v<Ts> && is_trivially_destructible_v<Ts>) && ...);
 template <class T> constexpr bool __ftl_var_cm = !is_nothrow_copy_constructible_v<T> && is_nothrow_move_constructible_v<T>;
 template <class... Ts> struct variant {
+  static_assert(sizeof...(Ts) > 0, "variant must have at least one alternative");
   using __ftl_lazy_members = void;
   using __ftl_relocatable = void;
   using __ftl_member_swap = void;
@@ -530,6 +541,9 @@ template <class... Ts> struct variant {
   template <unsigned long... I> void __swap_same(variant& o, index_sequence<I...>) {
     ((__i == I && (__ftl_adl_swap(__ftl_alt<I>(*this), __ftl_alt<I>(o)), true)) || ...);
   }
+  template <class F> constexpr auto visit(F&& f) & -> decltype(auto) { return ::visit(static_cast<F&&>(f), *this); }
+  template <class F> constexpr auto visit(F&& f) const& -> decltype(auto) { return ::visit(static_cast<F&&>(f), *this); }
+  template <class F> constexpr auto visit(F&& f) && -> decltype(auto) { return ::visit(static_cast<F&&>(f), static_cast<variant&&>(*this)); }
   void swap(variant& o) noexcept(((is_nothrow_move_constructible_v<Ts> && is_nothrow_swappable_v<Ts>) && ...)) {
     if (o.__i < 0) {
       if (__i >= 0) o.swap(*this);
@@ -538,6 +552,9 @@ template <class... Ts> struct variant {
     if (__i == o.__i) return __swap_same(o, __ix{});
     variant t(static_cast<variant&&>(o));
     if (__i >= 0) o.__destroy(__ix{}), o.__move(*this, __ix{});
+#ifndef __FTL_STRICT_STD
+    else o.__destroy(__ix{});
+#endif
     __destroy(__ix{}), __move(t, __ix{});
   }
   template <unsigned long I, int Op> bool __rel(const variant& o) const {
@@ -712,7 +729,7 @@ class any {
     return *this;
   }
   template <class T> static constexpr bool __small = sizeof(T) <= sizeof(void*) && alignof(T) <= alignof(void*) && is_trivially_copyable_v<T>;
-  template <class T, class U, class... A> requires is_constructible_v<decay_t<T>, initializer_list<U>&, A...>
+  template <class T, class U, class... A> requires(is_copy_constructible_v<decay_t<T>> && is_constructible_v<decay_t<T>, initializer_list<U>&, A...>)
   decay_t<T>& emplace(initializer_list<U> il, A&&... a) {
     return emplace<T, initializer_list<U>&, A...>(il, static_cast<A&&>(a)...);
   }
@@ -793,7 +810,9 @@ template <class E> class bad_expected_access : public bad_expected_access<void> 
   E&& error() && noexcept { return static_cast<E&&>(__e); }
   const E&& error() const&& noexcept { return static_cast<const E&&>(__e); }
 };
+template <class E> constexpr bool __ftl_exp_err = is_object_v<E> && !is_array_v<E> && is_same_v<E, remove_cv_t<E>>;
 template <class E> class unexpected {
+  static_assert(__ftl_exp_err<E>, "the type of unexpected must be an object type without const or volatile");
  public:
   E __e;
   unexpected(const unexpected&) requires is_copy_constructible_v<E> = default;
@@ -862,6 +881,9 @@ constexpr bool __ftl_exp_not_from = (is_same_v<remove_cv_t<T>, bool> || !__ftl_e
     && !is_constructible_v<unexpected<E>, W&> && !is_constructible_v<unexpected<E>, W>
     && !is_constructible_v<unexpected<E>, const W&> && !is_constructible_v<unexpected<E>, const W>;
 template <class T, class E> class expected {
+  static_assert(__ftl_exp_err<E>, "the error type of expected must be an object type without const or volatile");
+  static_assert(!is_reference_v<T> && !is_same_v<remove_cv_t<T>, in_place_t> && !is_same_v<remove_cv_t<T>, unexpect_t>
+                && !__ftl_is_unexpected<remove_cv_t<T>>, "invalid value type of expected");
  public:
   using value_type = T;
   using error_type = E;
@@ -877,8 +899,8 @@ template <class T, class E> class expected {
   expected() noexcept(is_nothrow_default_constructible_v<T>) requires is_default_constructible_v<T> : __has(true) {
     new (&__v) T();
   }
-  expected(const T& v) requires is_copy_constructible_v<T> : __has(true) { new (&__v) T(v); }
-  expected(T&& v) requires is_move_constructible_v<T> : __has(true) { new (&__v) T(static_cast<T&&>(v)); }
+  explicit(!is_convertible_v<const T&, T>) expected(const T& v) requires is_copy_constructible_v<T> : __has(true) { new (&__v) T(v); }
+  explicit(!is_convertible_v<T, T>) expected(T&& v) requires is_move_constructible_v<T> : __has(true) { new (&__v) T(static_cast<T&&>(v)); }
   template <class U>
     requires(!is_same_v<remove_cvref_t<U>, T> && !is_same_v<remove_cvref_t<U>, expected>
              && !is_same_v<remove_cvref_t<U>, in_place_t> && !is_same_v<remove_cvref_t<U>, unexpect_t>
@@ -1053,15 +1075,17 @@ template <class T, class E> class expected {
   T* operator->() { return &__v; }
   const T* operator->() const { return &__v; }
   template <class U = remove_cv_t<T>> T value_or(U&& d) const& {
+    static_assert(is_convertible_v<U, T>);
     if (__has) return __v;
     return static_cast<T>(static_cast<U&&>(d));
   }
   template <class U = remove_cv_t<T>> T value_or(U&& d) && {
+    static_assert(is_convertible_v<U, T>);
     if (__has) return static_cast<T&&>(__v);
     return static_cast<T>(static_cast<U&&>(d));
   }
-  template <class U = E> E error_or(U&& d) const& { return __has ? static_cast<E>(static_cast<U&&>(d)) : __e; }
-  template <class U = E> E error_or(U&& d) && { return __has ? static_cast<E>(static_cast<U&&>(d)) : static_cast<E&&>(__e); }
+  template <class U = E> E error_or(U&& d) const& { static_assert(is_convertible_v<U, E>); return __has ? static_cast<E>(static_cast<U&&>(d)) : __e; }
+  template <class U = E> E error_or(U&& d) && { static_assert(is_convertible_v<U, E>); return __has ? static_cast<E>(static_cast<U&&>(d)) : static_cast<E&&>(__e); }
   template <class... A> requires is_nothrow_constructible_v<T, A...> T& emplace(A&&... a) noexcept {
     if (__has) __v.~T(), new (&__v) T(static_cast<A&&>(a)...);
     else __ftl_reinit(&__v, &__e, static_cast<A&&>(a)...), __has = true;
@@ -1082,22 +1106,24 @@ template <class T, class E> class expected {
   __FTL_EXP_OPS(const&&, static_cast<const expected&&>(*this), )
   template <class T2, class E2> requires(!is_void_v<T2>)
   friend bool operator==(const expected& x, const expected<T2, E2>& y) {
-    return x.__has == y.__has && (x.__has ? x.__v == y.__v : x.__e == y.__e);
+    return x.__has != y.__has ? false : x.__has ? static_cast<bool>(x.__v == y.__v) : static_cast<bool>(x.__e == y.__e);
   }
   template <class T2> requires(!__ftl_is_expected<T2>)
   friend bool operator==(const expected& x, const T2& v) {
-    return x.__has && x.__v == v;
+    return x.__has ? static_cast<bool>(x.__v == v) : false;
   }
-  template <class G> friend bool operator==(const expected& x, const unexpected<G>& u) { return !x.__has && x.__e == u.__e; }
+  template <class G> friend bool operator==(const expected& x, const unexpected<G>& u) { return x.__has ? false : static_cast<bool>(x.__e == u.__e); }
 };
 template <class X, class F> auto __ftl_exp_and_then(X&& x, F&& f) {
   using R = remove_cvref_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__v))>;
+  static_assert(is_same_v<typename R::error_type, typename remove_cvref_t<X>::error_type>, "and_then must keep the error type");
   if (x.__has) return invoke(static_cast<F&&>(f), static_cast<X&&>(x).__v);
   return R(unexpect, static_cast<X&&>(x).__e);
 }
 template <class X, class F> auto __ftl_exp_transform(X&& x, F&& f) {
   using E = remove_cvref_t<decltype(x.__e)>;
-  using R = remove_cvref_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__v))>;
+  using R = remove_cv_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__v))>;
+  static_assert(!is_reference_v<R>, "transform must not return a reference");
   if constexpr (is_void_v<R>) {
     if (x.__has) {
       invoke(static_cast<F&&>(f), static_cast<X&&>(x).__v);
@@ -1111,16 +1137,19 @@ template <class X, class F> auto __ftl_exp_transform(X&& x, F&& f) {
 }
 template <class X, class F> auto __ftl_exp_or_else(X&& x, F&& f) {
   using R = remove_cvref_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e))>;
+  static_assert(is_same_v<typename R::value_type, typename remove_cvref_t<X>::value_type>, "or_else must keep the value type");
   if (x.__has) return R(in_place, static_cast<X&&>(x).__v);
   return invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e);
 }
 template <class X, class F> auto __ftl_exp_transform_error(X&& x, F&& f) {
-  using T = remove_cvref_t<decltype(x.__v)>;
-  using G = remove_cvref_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e))>;
+  using T = typename remove_cvref_t<X>::value_type;
+  using G = remove_cv_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e))>;
+  static_assert(!is_reference_v<G>, "transform_error must not return a reference");
   if (x.__has) return expected<T, G>(in_place, static_cast<X&&>(x).__v);
   return expected<T, G>(__ftl_exp_err_fn{}, [&]() -> decltype(auto) { return invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e); });
 }
 template <class E> class expected<void, E> {
+  static_assert(__ftl_exp_err<E>, "the error type of expected must be an object type without const or volatile");
  public:
   using value_type = void;
   using error_type = E;
@@ -1229,8 +1258,8 @@ template <class E> class expected<void, E> {
     b.__has = false;
   }
   friend void swap(expected& x, expected& y) noexcept(noexcept(x.swap(y))) requires requires { x.swap(y); } { x.swap(y); }
-  template <class U = E> E error_or(U&& d) const& { return __has ? static_cast<E>(static_cast<U&&>(d)) : __e; }
-  template <class U = E> E error_or(U&& d) && { return __has ? static_cast<E>(static_cast<U&&>(d)) : static_cast<E&&>(__e); }
+  template <class U = E> E error_or(U&& d) const& { static_assert(is_convertible_v<U, E>); return __has ? static_cast<E>(static_cast<U&&>(d)) : __e; }
+  template <class U = E> E error_or(U&& d) && { static_assert(is_convertible_v<U, E>); return __has ? static_cast<E>(static_cast<U&&>(d)) : static_cast<E&&>(__e); }
   void emplace() noexcept {
     if (!__has) __e.~E();
     __has = true;
@@ -1242,12 +1271,13 @@ template <class E> class expected<void, E> {
 #undef __FTL_EXP_OPS
   template <class T2, class E2> requires is_void_v<T2>
   friend bool operator==(const expected& x, const expected<T2, E2>& y) {
-    return x.__has == y.__has && (x.__has || x.__e == y.__e);
+    return x.__has != y.__has ? false : x.__has ? true : static_cast<bool>(x.__e == y.__e);
   }
-  template <class G> friend bool operator==(const expected& x, const unexpected<G>& u) { return !x.__has && x.__e == u.__e; }
+  template <class G> friend bool operator==(const expected& x, const unexpected<G>& u) { return x.__has ? false : static_cast<bool>(x.__e == u.__e); }
 };
 template <class X, class F> auto __ftl_expv_and_then(X&& x, F&& f) {
   using R = remove_cvref_t<decltype(invoke(static_cast<F&&>(f)))>;
+  static_assert(is_same_v<typename R::error_type, typename remove_cvref_t<X>::error_type>, "and_then must keep the error type");
   if (x.__has) return invoke(static_cast<F&&>(f));
   return R(unexpect, static_cast<X&&>(x).__e);
 }
@@ -1267,6 +1297,7 @@ template <class X, class F> auto __ftl_expv_transform(X&& x, F&& f) {
 }
 template <class X, class F> auto __ftl_expv_or_else(X&& x, F&& f) {
   using G = remove_cvref_t<decltype(invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e))>;
+  static_assert(is_same_v<typename G::value_type, typename remove_cvref_t<X>::value_type>, "or_else must keep the value type");
   if (x.__has) return G();
   return invoke(static_cast<F&&>(f), static_cast<X&&>(x).__e);
 }
@@ -1280,7 +1311,7 @@ template <class E, bool = is_enum_v<E>> struct __ftl_underlying {};
 template <class E> struct __ftl_underlying<E, true> { using type = __underlying_type(E); };
 template <class E> struct underlying_type : __ftl_underlying<E> {};
 template <class E> using underlying_type_t = __underlying_type(E);
-template <class E> constexpr auto to_underlying(E e) { return static_cast<__underlying_type(E)>(e); }
+template <class E> requires is_enum_v<E> constexpr auto to_underlying(E e) { return static_cast<__underlying_type(E)>(e); }
 //@section type_traits functional
 template <class T> struct reference_wrapper;
 template <class T> struct unwrap_reference { using type = T; };
@@ -1331,7 +1362,8 @@ template <class F, class... A> __ftl_bindfb<true, decay_t<F>, decay_t<A>...> bin
   constexpr auto operator()(X&&... x) Q noexcept(noexcept(!invoke(declval<FQ>(), declval<X>()...)))                \
       -> decltype(!invoke(declval<FQ>(), declval<X>()...)) {                                                         \
     return !invoke(static_cast<FQ>(f), static_cast<X&&>(x)...);                                                      \
-  }
+  }                                                                                                                  \
+  template <class... X> requires(!is_invocable_v<FQ, X...>) void operator()(X&&...) Q = delete;
 template <class F> struct __ftl_not_fn {
   static constexpr bool __ftl_const_exact = true;
   F f;
@@ -1350,7 +1382,10 @@ template <class T> class reference_wrapper {
   static void __fun(T&) noexcept;
   static void __fun(T&&) requires(!is_function_v<T>) = delete;
   template <class U> requires(!is_same_v<remove_cvref_t<U>, reference_wrapper> && requires { __fun(declval<U>()); })
-  reference_wrapper(U&& r) noexcept(noexcept(__fun(declval<U>()))) : __p(&static_cast<T&>(r)) {}
+  reference_wrapper(U&& r) noexcept(noexcept(__fun(declval<U>()))) {
+    T& x = static_cast<U&&>(r);
+    __p = std::addressof(x);
+  }
   operator T&() const { return *__p; }
   T& get() const { return *__p; }
   template <class... A> requires is_invocable_v<T&, A...> decltype(auto) operator()(A&&... a) const noexcept(is_nothrow_invocable_v<T&, A...>) {
@@ -1438,10 +1473,12 @@ template <class R, class F, class... B> struct __ftl_bind_t {
       return invoke(s.__f, __ftl_bind_arg(std::get<I>(s.__b), static_cast<X&&>(x)...)...);
     else return invoke_r<R>(s.__f, __ftl_bind_arg(std::get<I>(s.__b), static_cast<X&&>(x)...)...);
   }
-  template <class... X> constexpr decltype(auto) operator()(X&&... x) {
+  template <class... X> requires is_invocable_v<F&, decltype(__ftl_bind_arg(declval<B&>(), declval<X>()...))...>
+  constexpr decltype(auto) operator()(X&&... x) {
     return __call(*this, index_sequence_for<B...>{}, static_cast<X&&>(x)...);
   }
-  template <class... X> constexpr decltype(auto) operator()(X&&... x) const {
+  template <class... X> requires is_invocable_v<const F&, decltype(__ftl_bind_arg(declval<const B&>(), declval<X>()...))...>
+  constexpr decltype(auto) operator()(X&&... x) const {
     return __call(*this, index_sequence_for<B...>{}, static_cast<X&&>(x)...);
   }
 };

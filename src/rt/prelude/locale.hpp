@@ -80,13 +80,17 @@ template <class C> struct ctype : locale::facet, ctype_base {
     return hi;
   }
 };
+inline char __ftl_loc_ct_impl(const locale& l, char c, char d, bool widen);
+inline const unsigned short* __ftl_loc_tab_impl(const locale& l);
 template <> struct ctype<char> : locale::facet, ctype_base {
   typedef char char_type;
   using __ftl_std_facet = ctype;
   static inline locale::id id;
   static constexpr unsigned long table_size = 256;
   explicit ctype(const mask* tab = nullptr, bool del = false, unsigned long refs = 0)
-      : locale::facet(refs), __tab(tab ? tab : classic_table()), __del(tab && del) {}
+      : locale::facet(refs), __tab(tab ? tab : classic_table()), __del(tab && del) {
+    __ftl_loc_ct = __ftl_loc_ct_impl, __ftl_loc_tab = __ftl_loc_tab_impl;
+  }
   bool is(mask m, char c) const { return (__tab[(unsigned char)c] & m) != 0; }
   const char* is(const char* lo, const char* hi, mask* v) const {
     for (; lo != hi; ++lo) *v++ = __tab[(unsigned char)*lo];
@@ -142,20 +146,24 @@ template <> struct ctype<char> : locale::facet, ctype_base {
   const mask* __tab;
   bool __del;
 };
-template <class C> bool isalpha(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::alpha; }
-template <class C> bool isdigit(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::digit; }
-template <class C> bool isalnum(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::alnum; }
-template <class C> bool isspace(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::space; }
-template <class C> bool ispunct(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::punct; }
-template <class C> bool isupper(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::upper; }
-template <class C> bool islower(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::lower; }
-template <class C> bool isxdigit(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::xdigit; }
-template <class C> bool iscntrl(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::cntrl; }
-template <class C> bool isprint(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::print; }
-template <class C> bool isgraph(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::graph; }
-template <class C> bool isblank(C c, const locale&) { return __ftl_ctype_of(c) & ctype_base::blank; }
-template <class C> C toupper(C c, const locale&) { return __ftl_ascii_upper(c); }
-template <class C> C tolower(C c, const locale&) { return __ftl_ascii_lower(c); }
+template <class F> const F& use_facet(const locale& l);
+template <class C> bool __ftl_ctype_is(C c, const locale& l, ctype_base::mask m) {
+  return l.__r ? use_facet<ctype<C>>(l).is(m, c) : (__ftl_ctype_of(c) & m) != 0;
+}
+template <class C> bool isalpha(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::alpha); }
+template <class C> bool isdigit(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::digit); }
+template <class C> bool isalnum(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::alnum); }
+template <class C> bool isspace(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::space); }
+template <class C> bool ispunct(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::punct); }
+template <class C> bool isupper(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::upper); }
+template <class C> bool islower(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::lower); }
+template <class C> bool isxdigit(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::xdigit); }
+template <class C> bool iscntrl(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::cntrl); }
+template <class C> bool isprint(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::print); }
+template <class C> bool isgraph(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::graph); }
+template <class C> bool isblank(C c, const locale& l) { return __ftl_ctype_is(c, l, ctype_base::blank); }
+template <class C> C toupper(C c, const locale& l) { return l.__r ? use_facet<ctype<C>>(l).toupper(c) : __ftl_ascii_upper(c); }
+template <class C> C tolower(C c, const locale& l) { return l.__r ? use_facet<ctype<C>>(l).tolower(c) : __ftl_ascii_lower(c); }
 template <class C> struct collate : locale::facet {
   typedef C char_type;
   typedef basic_string<C> string_type;
@@ -169,9 +177,12 @@ template <class C> struct collate : locale::facet {
  protected:
   ~collate() override {}
   virtual int do_compare(const C* lo1, const C* hi1, const C* lo2, const C* hi2) const {
-    using __ftl_coll_u = conditional_t<sizeof(C) == 1, unsigned char, C>;
+    if constexpr (sizeof(C) == 1) {
+      int r = __ftl_cmp_bytes((const char*)lo1, hi1 - lo1, (const char*)lo2, hi2 - lo2);
+      return (r > 0) - (r < 0);
+    }
     for (; lo1 != hi1 && lo2 != hi2; ++lo1, (void)++lo2)
-      if (*lo1 != *lo2) return (__ftl_coll_u)*lo1 < (__ftl_coll_u)*lo2 ? -1 : 1;
+      if (*lo1 != *lo2) return *lo1 < *lo2 ? -1 : 1;
     return lo1 != hi1 ? 1 : lo2 != hi2 ? -1 : 0;
   }
   virtual string_type do_transform(const C* lo, const C* hi) const { return string_type(lo, hi); }
@@ -181,7 +192,7 @@ template <class C> struct collate : locale::facet {
     return (long)h;
   }
 };
-inline ostream& __ftl_loc_put_impl(ostream& o, const char* b, int n, bool flt);
+inline ostream& __ftl_loc_put_impl(ostream& o, const void* v, int kind);
 inline bool __ftl_loc_get_impl(istream& is, void* p, int kind);
 template <class C> struct numpunct : locale::facet {
   using char_type = C;
@@ -227,6 +238,11 @@ template <class F> const F& use_facet(const locale& l) {
     return f;
   }
 }
+inline char __ftl_loc_ct_impl(const locale& l, char c, char d, bool widen) {
+  const ctype<char>& f = use_facet<ctype<char>>(l);
+  return widen ? f.widen(c) : f.narrow(c, d);
+}
+inline const unsigned short* __ftl_loc_tab_impl(const locale& l) { return use_facet<ctype<char>>(l).table(); }
 template <class C, class OutIt> OutIt __ftl_put_chars(OutIt s, const C* p, unsigned long n) {
   if constexpr (requires { typename OutIt::streambuf_type; s.__f; }) {
     if (!s.__f && s.__sb->sputn(p, (long)n) != (long)n) s.__f = true;
@@ -242,7 +258,9 @@ template <class C, class OutIt> OutIt __ftl_put_pad(OutIt s, ios_base& f, C fill
   if (!pad) return __ftl_put_chars(s, o, n);
   at = adj == ios_base::left ? n : adj == ios_base::internal ? at : 0;
   s = __ftl_put_chars(s, o, at);
-  for (; pad; pad--) *s++ = fill;
+  C b[32];
+  for (unsigned long i = 0; i < 32 && i < pad; i++) b[i] = fill;
+  for (unsigned long k; pad; pad -= k) k = pad < 32 ? pad : 32, s = __ftl_put_chars(s, b, k);
   return __ftl_put_chars(s, o + at, n - at);
 }
 template <class C, class OutIt> OutIt __ftl_put_num(OutIt s, ios_base& f, C fill, const char* b, int n, bool flt) {
@@ -307,7 +325,9 @@ template <class C, class OutIt = ostreambuf_iterator<C>> struct num_put : locale
   typedef OutIt iter_type;
   using __ftl_std_facet = conditional_t<__ftl_classic_iter<C, OutIt, ostreambuf_iterator<C>>, num_put, void>;
   static inline locale::id id;
-  explicit num_put(unsigned long refs = 0) : locale::facet(refs) {}
+  explicit num_put(unsigned long refs = 0) : locale::facet(refs) {
+    if constexpr (is_same_v<OutIt, ostreambuf_iterator<char>>) __ftl_loc_put = __ftl_loc_put_impl;
+  }
   OutIt put(OutIt s, ios_base& f, C fill, bool v) const { return do_put(s, f, fill, v); }
   OutIt put(OutIt s, ios_base& f, C fill, long v) const { return do_put(s, f, fill, v); }
   OutIt put(OutIt s, ios_base& f, C fill, long long v) const { return do_put(s, f, fill, v); }
@@ -355,8 +375,7 @@ struct __ftl_num_scan {
     unsigned long gi = 0;
     for (int k = ng - 1; k > 0; k--) {
       int gs = (signed char)g[gi];
-      if (gs > 0 && gs < 127 && grp[k] != gs) return false;
-      if (!grp[k]) return false;
+      if (gs <= 0 || gs >= 127 || grp[k] != gs) return false;
       if (gi + 1 < g.size()) gi++;
     }
     int gs = (signed char)g[gi];
@@ -423,12 +442,6 @@ template <class C, class It> bool __ftl_scan_flt(It& in, It end, ios_base& f, io
   bool ex = false, digits = false;
   for (; in != end; ++in) {
     C c = *in;
-    if (c == pt) {
-      if (!units) break;
-      units = false, z.a += '.';
-      if (!z.g.empty()) z.group();
-      continue;
-    }
     if (c == sep && !z.g.empty()) {
       if (!units) break;
       if (!z.dc) {
@@ -436,6 +449,12 @@ template <class C, class It> bool __ftl_scan_flt(It& in, It end, ios_base& f, io
         break;
       }
       z.group();
+      continue;
+    }
+    if (c == pt) {
+      if (!units) break;
+      units = false, z.a += '.';
+      if (!z.g.empty()) z.group();
       continue;
     }
     int i = __ftl_num_atom((unsigned long)c, 26);
@@ -494,7 +513,9 @@ template <class C, class InIt = istreambuf_iterator<C>> struct num_get : locale:
   typedef InIt iter_type;
   using __ftl_std_facet = conditional_t<__ftl_classic_iter<C, InIt, istreambuf_iterator<C>>, num_get, void>;
   static inline locale::id id;
-  explicit num_get(unsigned long refs = 0) : locale::facet(refs) {}
+  explicit num_get(unsigned long refs = 0) : locale::facet(refs) {
+    if constexpr (is_same_v<InIt, istreambuf_iterator<char>>) __ftl_loc_get = __ftl_loc_get_impl;
+  }
   InIt get(InIt in, InIt end, ios_base& f, ios_base::iostate& err, bool& v) const { return do_get(in, end, f, err, v); }
   InIt get(InIt in, InIt end, ios_base& f, ios_base::iostate& err, long& v) const { return do_get(in, end, f, err, v); }
   InIt get(InIt in, InIt end, ios_base& f, ios_base::iostate& err, long long& v) const {
@@ -556,13 +577,13 @@ template <class C, class InIt = istreambuf_iterator<C>> struct num_get : locale:
         break;
       }
       C c = *in;
-      ot = ot && i < t.size() && t[i] == c;
-      of = of && i < fn.size() && fn[i] == c;
-      if (!ot && !of) break;
-      ++in;
+      const bool nt = ot && i < t.size() && t[i] == c, nf = of && i < fn.size() && fn[i] == c;
+      if (!nt && !nf) break;
+      ot = nt, of = nf, ++in;
     }
-    if (ot && i == t.size()) v = true;
-    else if (of && i == fn.size()) v = false;
+    bool is_t = ot && i == t.size(), is_f = of && i == fn.size();
+    if (is_t && !is_f && i) v = true;
+    else if (is_f && !is_t && i) v = false;
     else v = false, err |= ios_base::failbit;
     if (eof) err |= ios_base::eofbit;
     return in;
@@ -606,19 +627,16 @@ template <class C, class InIt = istreambuf_iterator<C>> struct num_get : locale:
     return in;
   }
 };
-inline ostream& __ftl_loc_put_impl(ostream& o, const char* b, int n, bool flt) {
+inline ostream& __ftl_loc_put_impl(ostream& o, const void* v, int kind) {
   ostream::sentry k(o);
   if (!k) return o;
   try {
-    ostreambuf_iterator<char> it(o);
-    if (n < 0) {
-      const numpunct<char>& np = use_facet<numpunct<char>>(o.getloc());
-      string t = *(const bool*)b ? np.truename() : np.falsename();
-      it = __ftl_put_pad(it, o, o.fill(), t.data(), t.size(), 0);
-    } else {
-      it = __ftl_put_num(it, o, o.fill(), b, n, flt);
-    }
-    if (it.failed()) o.setstate(ios_base::badbit);
+    const num_put<char>& np = use_facet<num_put<char>>(o.__loc);
+    auto put = [&](auto x) { return np.put(ostreambuf_iterator<char>(o), o, o.fill(), x).failed(); };
+    if (kind == 0 ? put(*(unsigned long*)v) : kind == 1 ? put(*(long*)v) : kind == 2 ? put(*(unsigned long long*)v)
+        : kind == 3 ? put(*(long long*)v) : kind == 4 ? put(*(bool*)v) : kind == 5 ? put(*(double*)v)
+        : kind == 6 ? put(*(long double*)v) : put(*(const void**)v))
+      o.setstate(ios_base::badbit);
   } catch (...) {
     o.__caught();
   }
@@ -649,7 +667,8 @@ inline bool __ftl_loc_get_impl(istream& is, void* p, int kind) {
       case 8: g.get(in, end, is, err, *(unsigned long long*)p); break;
       case 9: g.get(in, end, is, err, *(float*)p); break;
       case 10: g.get(in, end, is, err, *(double*)p); break;
-      default: g.get(in, end, is, err, *(long double*)p); break;
+      case 11: g.get(in, end, is, err, *(long double*)p); break;
+      default: g.get(in, end, is, err, *(void**)p); break;
     }
   } catch (...) {
     is.__caught();
@@ -658,12 +677,15 @@ inline bool __ftl_loc_get_impl(istream& is, void* p, int kind) {
   if (err) is.setstate(err);
   return true;
 }
+inline bool __ftl_loc_put_time_impl(ostream& os, const tm* t, const char* fmt);
 template <class C, class OutIt = ostreambuf_iterator<C>> struct time_put : locale::facet {
   typedef C char_type;
   typedef OutIt iter_type;
   using __ftl_std_facet = conditional_t<__ftl_classic_iter<C, OutIt, ostreambuf_iterator<C>>, time_put, void>;
   static inline locale::id id;
-  explicit time_put(unsigned long refs = 0) : locale::facet(refs) {}
+  explicit time_put(unsigned long refs = 0) : locale::facet(refs) {
+    if constexpr (is_same_v<OutIt, ostreambuf_iterator<char>>) __ftl_loc_put_time = __ftl_loc_put_time_impl;
+  }
   OutIt put(OutIt out, ios_base& f, C fill, const tm* t, char format, char modifier = 0) const {
     return do_put(out, f, fill, t, format, modifier);
   }
@@ -691,6 +713,19 @@ template <class C, class OutIt = ostreambuf_iterator<C>> struct time_put : local
     return out;
   }
 };
+inline bool __ftl_loc_put_time_impl(ostream& os, const tm* t, const char* fmt) {
+  using F = time_put<char>;
+  if (!os.__loc.__find(F::id)) return false;
+  ostream::sentry k(os);
+  if (!k) return true;
+  try {
+    if (use_facet<F>(os.__loc).put(ostreambuf_iterator<char>(os), os, os.fill(), t, fmt, fmt + strlen(fmt)).failed())
+      os.setstate(ios_base::badbit);
+  } catch (...) {
+    os.__caught();
+  }
+  return true;
+}
 struct time_base {
   enum dateorder { no_order, dmy, mdy, ymd, ydm };
 };
@@ -934,6 +969,10 @@ template <class C> struct messages : locale::facet, messages_base {
 };
 //@section source_location contracts
 struct source_location {
+  struct __impl {
+    const char *_M_file_name, *_M_function_name;
+    unsigned _M_line, _M_column;
+  };
   const char* __file = "";
   const char* __func = "";
   unsigned __line = 0, __col = 0;

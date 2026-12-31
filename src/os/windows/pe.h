@@ -119,7 +119,7 @@ void write_pe(
         u32(sections[0].addr - base));
     put(base, sect_align, file_align, u16{6}, u16{2}, u16{0}, u16{0}, u16{6}, u16{2}, u32{0},
         u32(next_addr() - base), u32(headers), u32{0});
-    put(u16{windows_gui ? u16{2} : u16{3}}, u16{0x8100}, u64{8} << 20, u64{65536}, u64{1} << 20, u64{4096}, u32{0},
+    put(u16{windows_gui ? u16{2} : u16{3}}, u16{0x8100}, windows_stack_reserve, u64{65536}, u64{1} << 20, u64{4096}, u32{0},
         u32{16});
     put(exports, exports_size, img.imports.empty() ? 0u : tables_rva, img.imports.empty() ? 0u : imports_size);
     head.resize(pe_at + 24 + 240, '\0');

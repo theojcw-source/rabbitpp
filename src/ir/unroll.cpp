@@ -979,7 +979,7 @@ class FullUnroller {
             base = v;
             return coef = 0, cst = 0, true;
         }
-        if (depth > 6 || v->ops.empty()) return false;
+        if (depth > 6 || v->ops.empty() || (v->ty == Ty::I32 && !v->nsw)) return false;
         i64 c0 = 0, k0 = 0, c1 = 0, k1 = 0;
         if (v->op == Op::SExt) return affine(v->ops[0], iv, coef, cst, base, depth + 1);
         if (v->ops.size() != 2 || !affine(v->ops[0], iv, c0, k0, base, depth + 1)) return false;
@@ -1033,6 +1033,17 @@ class FullUnroller {
         return most != 0;
     }
 
+    static bool above_min(const Inst* v, int depth = 0) {
+        if (v->is_const()) return v->imm >= -(i64(1) << 30);
+        if (depth > 5) return false;
+        if (v->op == Op::Add && v->ops[1]->is_const() && v->ops[1]->imm > -64 && v->ops[1]->imm < 64)
+            return above_min(v->ops[0], depth + 1);
+        if ((v->op != Op::Select && v->op != Op::Phi) || depth > 1) return false;
+        for (usize k = v->op == Op::Select ? 1 : 0; k < v->ops.size(); ++k)
+            if (!above_min(v->ops[k], depth + 1)) return false;
+        return true;
+    }
+
     bool skip_entry(const Counted& c, i64& top) const {
         if (!c.down || c.step != -1 || c.at_most || c.head_test || c.is_unsigned || in_nest_ || local_cap_
             || nested_cap_)
@@ -1044,7 +1055,8 @@ class FullUnroller {
             k = s->ops[1]->imm, x = s->ops[0];
         if (!max_bound(x, top)) return false;
         top += k;
-        if (top - c.bound > 8 || top <= c.bound || !(entered_above(c.pre, c.iv->block, s, 0, lo)
+        bool no_wrap = k >= 0 || s->nsw || above_min(x);
+        if (top - c.bound > 8 || top <= c.bound || !((no_wrap && entered_above(c.pre, c.iv->block, s, 0, lo))
             || (x != s && entered_above(c.pre, c.iv->block, x, k, lo))) || lo <= c.bound)
             return false;
         for (Block* b : c.body)

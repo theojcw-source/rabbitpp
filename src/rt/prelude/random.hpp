@@ -13,6 +13,8 @@ class seed_seq {
   using result_type = unsigned int;
   vector<unsigned int> __v;
   seed_seq() noexcept {}
+  seed_seq(const seed_seq&) = delete;
+  seed_seq& operator=(const seed_seq&) = delete;
   seed_seq(initializer_list<unsigned int> il) : seed_seq(il.begin(), il.end()) {}
   template <class T> requires is_integral_v<T> seed_seq(initializer_list<T> il) : seed_seq(il.begin(), il.end()) {}
   template <class It> seed_seq(It first, It last) {
@@ -58,7 +60,7 @@ class mersenne_twister_engine {
   static constexpr U xor_mask = a, tempering_d = d, tempering_b = b, tempering_c = c, initialization_multiplier = f;
   static constexpr unsigned long tempering_u = u, tempering_s = s, tempering_t = t, tempering_l = l;
   static constexpr U default_seed = 5489u;
-  static constexpr U __wmask = U(~U() >> (__ftl_numeric_limits<U>::digits - w));
+  static constexpr U __wmask = U(U(~U()) >> (__ftl_numeric_limits<U>::digits - w));
   unsigned long __x[n], __p;
   static constexpr U min() { return 0; }
   static constexpr U max() { return __wmask; }
@@ -193,6 +195,7 @@ template <class U, unsigned long A, unsigned long C, unsigned long M>
 class linear_congruential_engine {
  public:
   using result_type = U;
+  static_assert(M == 0 || (A < M && C < M), "multiplier and increment must be less than the modulus");
   static constexpr U multiplier = A;
   static constexpr U increment = C;
   static constexpr U modulus = M;
@@ -212,7 +215,7 @@ class linear_congruential_engine {
     else __x = __mod(s);
   }
   template <__ftl_seed_seq Q> void seed(Q& q) {
-    constexpr int bits = M == 0 ? (int)sizeof(U) * 8 : 64 - __builtin_clzl(M);
+    constexpr int bits = M == 0 ? (int)sizeof(U) * 8 : 64 - __builtin_clzl((M - 1) | 1);
     constexpr int k = (bits + 31) / 32;
     unsigned int a[k + 3];
     q.generate(a, a + k + 3);
@@ -249,6 +252,8 @@ class random_device {
  public:
   using result_type = unsigned int;
   random_device() {}
+  random_device(const random_device&) = delete;
+  random_device& operator=(const random_device&) = delete;
   explicit random_device(const string&) {}
   static constexpr unsigned int min() { return 0; }
   static constexpr unsigned int max() { return 0xffffffffu; }
@@ -577,7 +582,8 @@ class normal_distribution {
   template <class G> T operator()(G& g, const param_type& p) { return (T)(__std(g) * p.__s + p.__m); }
   result_type min() const { return numeric_limits<result_type>::lowest(); }
   result_type max() const { return numeric_limits<result_type>::max(); }
-  bool operator==(const normal_distribution& o) const { return __m == o.__m && __s == o.__s; }
+  bool __same_state(const normal_distribution& o) const { return __has == o.__has && (!__has || __saved == o.__saved); }
+  bool operator==(const normal_distribution& o) const { return __m == o.__m && __s == o.__s && __same_state(o); }
   template <class C, class Tr>
   friend basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const normal_distribution& d) {
     return os << __ftl_nd_text<T>{d.__m, d.__s, d.__has, (T)d.__saved};
@@ -590,6 +596,14 @@ class normal_distribution {
   }
 };
 
+template <class D> bool __ftl_same_normals(const D& a, const D& b) {
+  if constexpr (requires { a.__nd; })
+    if (!a.__nd.__same_state(b.__nd)) return false;
+  if constexpr (requires { a.__gd; })
+    if (!__ftl_same_normals(a.__gd, b.__gd)) return false;
+  if constexpr (requires { a.__gx; }) return __ftl_same_normals(a.__gx, b.__gx) && __ftl_same_normals(a.__gy, b.__gy);
+  else return true;
+}
 #define __FTL_DIST_PARAM1(D, T1, a1, d1, lo, hi, ...)  \
   struct param_type {                                                                                            \
     using distribution_type = D;                                                                                 \
@@ -603,7 +617,7 @@ class normal_distribution {
   param_type param() const { return param_type(a1()); }                                                          \
   void param(const param_type& p) { *this = D(p.__1); }                                                          \
   template <class G> result_type operator()(G& g, const param_type& p) { D d(p.__1); return d(g); }              \
-  bool operator==(const D& o) const { return param() == o.param(); }                                             \
+  bool operator==(const D& o) const { return param() == o.param() && __ftl_same_normals(*this, o); }             \
   result_type min() const { return lo; }                                                                         \
   result_type max() const { return hi; }                                                                         \
   template <class C, class Tr> friend basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const D& d) {  \
@@ -630,7 +644,7 @@ class normal_distribution {
   param_type param() const { return param_type(a1(), a2()); }                                                    \
   void param(const param_type& p) { *this = D(p.__1, p.__2); }                                                   \
   template <class G> result_type operator()(G& g, const param_type& p) { D d(p.__1, p.__2); return d(g); }       \
-  bool operator==(const D& o) const { return param() == o.param(); }                                             \
+  bool operator==(const D& o) const { return param() == o.param() && __ftl_same_normals(*this, o); }             \
   result_type min() const { return lo; }                                                                         \
   result_type max() const { return hi; }                                                                         \
   template <class C, class Tr> friend basic_ostream<C, Tr>& operator<<(basic_ostream<C, Tr>& os, const D& d) {  \
@@ -767,15 +781,15 @@ class discrete_distribution {
     __init();
   }
   template <class It> discrete_distribution(It f, It l) {
-    if constexpr (forward_iterator<It>) __pr.reserve((unsigned long)distance(f, l));
+    if constexpr (forward_iterator<It>) __pr.reserve((unsigned long)std::distance(f, l));
     for (; f != l; ++f) __pr.push_back((double)*f);
     __init();
   }
   template <class F> static vector<double> __ftl_wf(unsigned long nw, double xmin, double xmax, F fw) {
-    unsigned long n = nw == 0 ? 1 : nw;
-    double delta = (xmax - xmin) / (double)n;
     vector<double> w;
-    for (unsigned long k = 0; k < n; k++) w.push_back((double)fw(xmin + (double)k * delta + delta / 2));
+    if (!nw) return w.push_back(1.0), w;
+    double delta = (xmax - xmin) / (double)nw;
+    for (unsigned long k = 0; k < nw; k++) w.push_back((double)fw(xmin + (double)k * delta + delta / 2));
     return w;
   }
   template <class F> discrete_distribution(unsigned long nw, double xmin, double xmax, F fw) {
@@ -876,7 +890,7 @@ struct __ftl_pwc {
     unsigned long i = __ftl_cp_index(__cp, p);
     return (T)(__int[i] + (p - (i ? __cp[i - 1] : 0.0)) / __den[i]);
   }
-  bool operator==(const __ftl_pwc& o) const { return __int == o.__int && __den == o.__den; }
+  bool operator==(const __ftl_pwc& o) const { return intervals() == o.intervals() && densities() == o.densities(); }
 };
 template <class T>
 struct __ftl_pwl {
@@ -934,7 +948,7 @@ struct __ftl_pwl {
     }
     return (T)(__cuts[lo] + t * (double)(__cuts[lo + 1] - __cuts[lo]));
   }
-  bool operator==(const __ftl_pwl& o) const { return __cuts == o.__cuts && __h == o.__h; }
+  bool operator==(const __ftl_pwl& o) const { return intervals() == o.intervals() && densities() == o.densities(); }
 };
 
 template <class Data, class Self> struct __ftl_pwdist {
@@ -992,8 +1006,10 @@ template <class T = double> class piecewise_linear_distribution
 template <class U, unsigned long W, unsigned long S, unsigned long R> class subtract_with_carry_engine {
  public:
   using result_type = U;
+  static_assert(0 < S && S < R && 0 < W && W <= sizeof(U) * 8,
+                "subtract_with_carry_engine needs 0 < s < r and 0 < w <= digits of UIntType");
   static constexpr unsigned long word_size = W, short_lag = S, long_lag = R;
-  static constexpr U default_seed = 19780503u;
+  static constexpr unsigned default_seed = 19780503u;
   unsigned long __x[R], __carry, __p;
   static constexpr U __mask = W >= sizeof(U) * 8 ? ~(U)0 : (((U)1 << W) - 1);
   static constexpr U min() { return 0; }
@@ -1060,6 +1076,7 @@ template <class U, unsigned long W, unsigned long S, unsigned long R> class subt
 template <class E, unsigned long P, unsigned long Rr> class discard_block_engine {
  public:
   using result_type = typename E::result_type;
+  static_assert(0 < Rr && Rr <= P, "discard_block_engine needs 0 < r <= p");
   static constexpr unsigned long block_size = P, used_block = Rr;
   E __b;
   unsigned long __n = 0;
@@ -1090,6 +1107,7 @@ template <class E, unsigned long P, unsigned long Rr> class discard_block_engine
 template <class E, unsigned long K> class shuffle_order_engine {
  public:
   using result_type = typename E::result_type;
+  static_assert(K > 0, "shuffle_order_engine needs a table");
   static constexpr unsigned long table_size = K;
   E __b;
   unsigned long __v[K], __y;
@@ -1127,6 +1145,7 @@ template <class E, unsigned long K> class shuffle_order_engine {
 };
 template <class E, unsigned long W, class U> class independent_bits_engine {
  public:
+  static_assert(0 < W && W <= sizeof(U) * 8, "independent_bits_engine needs 0 < w <= digits of UIntType");
   using result_type = U;
   E __b;
   static constexpr U min() { return 0; }
@@ -1442,8 +1461,7 @@ template <class It, class G> void shuffle(It first, It last, G&& g) {
   auto left = last - first;
   if (left < 2) return;
   for (--left; left > 0; --left)
-    if (auto pick = (decltype(left))__ftl_uniform_u(g, (unsigned long)left); pick != left)
-      iter_swap(first + left, first + pick);
+    std::iter_swap(first + left, first + (decltype(left))__ftl_uniform_u(g, (unsigned long)left));
 }
 //@section random
 template <class R>

@@ -15,6 +15,6 @@ int feholdexcept(fenv_t* e) { return fegetenv(e); }
 int fegetexcept(void) { return 0; }
 int feenableexcept(int e) { return e & __FTL_FE_ALL_EXCEPT ? -1 : 0; }
 int fedisableexcept(int e) { return 0; }
-static int __ftl_fma_check(void) { return __ftl_fma_hw = 1; }
+static int __ftl_fma_check(void) { return 1; }
 int __builtin_cpu_supports(const char* f) { return 0; }
 int __builtin_cpu_is(const char* name) { return 0; }

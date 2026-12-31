@@ -1,7 +1,7 @@
 // MIT License, see LICENSE
 // Copyright (c) 2026 Rysana, Inc.
 
-//@section-cr mach-o/dyld.h mach/mach_time.h sys/sysctl.h crt_externs.h mach/mach.h mach/mach_init.h mach/task.h mach/vm_map.h mach/semaphore.h mach/mach_error.h malloc/malloc.h os/lock.h sys/event.h libkern/OSCacheControl.h libproc.h CommonCrypto/CommonRandom.h CommonCrypto/CommonCryptoError.h mm_malloc.h
+//@section-cr mach/thread_act.h mach/thread_policy.h mach-o/dyld.h mach/mach_time.h sys/sysctl.h crt_externs.h mach/mach.h mach/mach_init.h mach/task.h mach/vm_map.h mach/semaphore.h mach/mach_error.h malloc/malloc.h os/lock.h sys/event.h libkern/OSCacheControl.h libproc.h CommonCrypto/CommonRandom.h CommonCrypto/CommonCryptoError.h mm_malloc.h
 #if defined(__APPLE__)
 typedef int kern_return_t;
 typedef struct mach_timebase_info { unsigned numer, denom; } mach_timebase_info_data_t;
@@ -34,6 +34,7 @@ CCRNGStatus CCRandomGenerateBytes(void* b, unsigned long n) { arc4random_buf(b, 
 typedef unsigned mach_port_t, mach_port_name_t, task_t, task_name_t, thread_t, thread_act_t, semaphore_t, natural_t;
 typedef unsigned mach_msg_type_number_t, task_flavor_t;
 typedef int integer_t, policy_t, *task_info_t;
+typedef thread_t* thread_array_t;
 typedef unsigned* thread_act_array_t;
 typedef unsigned long vm_address_t, vm_size_t, vm_offset_t, mach_vm_address_t, mach_vm_size_t;
 typedef struct { unsigned tv_sec; int tv_nsec; } mach_timespec_t;
@@ -50,6 +51,25 @@ typedef struct task_basic_info {
   time_value_t user_time, system_time;
   policy_t policy;
 } task_basic_info_data_t;
+typedef mach_port_t host_t;
+typedef integer_t* host_info64_t;
+typedef int host_flavor_t;
+typedef struct vm_statistics64 {
+  natural_t free_count, active_count, inactive_count, wire_count;
+  unsigned long long zero_fill_count, reactivations, pageins, pageouts, faults, cow_faults, lookups, hits, purges;
+  natural_t purgeable_count, speculative_count;
+  unsigned long long decompressions, compressions, swapins, swapouts;
+  natural_t compressor_page_count, throttled_count, external_page_count, internal_page_count;
+  unsigned long long total_uncompressed_pages_in_compressor, swapped_count;
+} *vm_statistics64_t, vm_statistics64_data_t;
+mach_port_t __darwin_mach_host_self(void);
+kern_return_t __darwin_host_page_size(host_t h, vm_size_t* n);
+kern_return_t __darwin_host_statistics64(host_t h, host_flavor_t what, host_info64_t info, mach_msg_type_number_t* n);
+kern_return_t __darwin_vm_allocate(task_t t, vm_address_t* a, vm_size_t n, int flags);
+mach_port_t mach_host_self(void) { return __darwin_mach_host_self(); }
+kern_return_t host_page_size(host_t h, vm_size_t* n) { return __darwin_host_page_size(h, n); }
+kern_return_t host_statistics64(host_t h, host_flavor_t what, host_info64_t info, mach_msg_type_number_t* n) { return __darwin_host_statistics64(h, what, info, n); }
+kern_return_t vm_allocate(task_t t, vm_address_t* a, vm_size_t n, int flags) { return __darwin_vm_allocate(t, a, n, flags); }
 mach_port_t __darwin_mach_task_self(void);
 kern_return_t __darwin_task_info(task_t t, task_flavor_t what, task_info_t info, mach_msg_type_number_t* n);
 kern_return_t __darwin_task_threads(task_t t, thread_act_array_t* list, mach_msg_type_number_t* n);
@@ -77,6 +97,11 @@ kern_return_t semaphore_timedwait(semaphore_t s, mach_timespec_t wait) {
   return __darwin_semaphore_timedwait(s, (unsigned long)(unsigned)wait.tv_nsec << 32 | wait.tv_sec);
 }
 char* mach_error_string(kern_return_t e) { return __darwin_mach_error_string(e); }
+typedef struct thread_affinity_policy { integer_t affinity_tag; } thread_affinity_policy_data_t, *thread_affinity_policy_t;
+typedef natural_t thread_policy_flavor_t;
+typedef integer_t* thread_policy_t;
+kern_return_t __darwin_thread_policy_set(thread_t t, thread_policy_flavor_t what, thread_policy_t p, mach_msg_type_number_t n);
+kern_return_t thread_policy_set(thread_t t, thread_policy_flavor_t what, thread_policy_t p, mach_msg_type_number_t n) { return __darwin_thread_policy_set(t, what, p, n); }
 typedef struct _malloc_zone_t {
   void *reserved1, *reserved2;
   unsigned long (*size)(struct _malloc_zone_t* zone, const void* p);

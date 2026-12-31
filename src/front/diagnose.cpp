@@ -82,6 +82,16 @@ String frame_name(const Func* f) {
             r.erase(b, i + 1 - b);
             i = b;
         }
+    for (usize p; (p = r.find("__ftl_contig_iter<")) != String::npos;) {
+        usize a = p + 18, e = a;
+        for (int d = 1; e < r.size() && (d += r[e] == '<' ? 1 : r[e] == '>' ? -1 : 0) > 0; ++e) {}
+        if (e == r.size()) break;
+        StringView el = StringView(r).substr(a, e - a);
+        bool cst = el.starts_with("K:") || el.starts_with("KV:");
+        if (usize k = el.find(':'); k < 3) el = el.substr(k + 1);
+        String it = contig_iter_name(el, cst);
+        r = r.substr(0, p) + it.substr(5) + r.substr(e + 1);
+    }
     for (usize p = 0; (p = r.find("pack(", p)) != String::npos;) {
         usize e = p + 5;
         for (int d = 1; e < r.size() && (d += r[e] == '(' ? 1 : r[e] == ')' ? -1 : 0) > 0;) ++e;

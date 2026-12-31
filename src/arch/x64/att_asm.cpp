@@ -92,6 +92,7 @@ constexpr Fixed fixed_ops[] = {
     {"fcos", "\xD9\xFF"}, {"fnop", "\xD9\xD0"}, {"fcompp", "\xDE\xD9"}, {"fucompp", "\xDA\xE9"},
     {"cli", "\xFA"}, {"sti", "\xFB"}, {"swapgs", "\x0F\x01\xF8"}, {"wrmsr", "\x0F\x30"}, {"rdmsr", "\x0F\x32"},
     {"rdpmc", "\x0F\x33"}, {"invd", "\x0F\x08"}, {"wbinvd", "\x0F\x09"}, {"clts", "\x0F\x06"}, {"iretq", "\x48\xCF"},
+    {"stac", "\x0F\x01\xCB"}, {"clac", "\x0F\x01\xCA"}, {"sysret", "\x0F\x07"}, {"sysretl", "\x0F\x07"}, {"sysretq", "\x48\x0F\x07"},
 };
 
 struct ExtOp {
@@ -247,9 +248,30 @@ constexpr VecOp vex_ops[] = {
     {"maskmovps", 1, 2, 0x2C, 0x2E, 0}, {"maskmovpd", 1, 2, 0x2D, 0x2F, 0}, {"pmaskmovd", 1, 2, 0x8C, 0x8E, 0},
     {"pmaskmovq", 1, 2, 0x8C, 0x8E, VW},
 };
+struct EvexPart { StringView name; char form; u8 map, opcode, w, n; bool vex; };
+constexpr EvexPart evex_parts[] = {
+    {"vbroadcastss", 'B', 2, 0x18, 0, 4, true}, {"vbroadcastsd", 'B', 2, 0x19, 1, 8, true},
+    {"vpbroadcastb", 'B', 2, 0x78, 0, 1, true}, {"vpbroadcastw", 'B', 2, 0x79, 0, 2, true},
+    {"vpbroadcastd", 'B', 2, 0x58, 0, 4, true}, {"vpbroadcastq", 'B', 2, 0x59, 1, 8, true},
+    {"vbroadcasti32x4", 'B', 2, 0x5A, 0, 16, false}, {"vbroadcasti64x2", 'B', 2, 0x5A, 1, 16, false},
+    {"vbroadcasti32x8", 'B', 2, 0x5B, 0, 32, false}, {"vbroadcasti64x4", 'B', 2, 0x5B, 1, 32, false},
+    {"vbroadcastf32x4", 'B', 2, 0x1A, 0, 16, false}, {"vbroadcastf64x2", 'B', 2, 0x1A, 1, 16, false},
+    {"vbroadcastf32x8", 'B', 2, 0x1B, 0, 32, false}, {"vbroadcastf64x4", 'B', 2, 0x1B, 1, 32, false},
+    {"vextracti32x4", 'X', 3, 0x39, 0, 16, false}, {"vextracti64x2", 'X', 3, 0x39, 1, 16, false},
+    {"vextracti32x8", 'X', 3, 0x3B, 0, 32, false}, {"vextracti64x4", 'X', 3, 0x3B, 1, 32, false},
+    {"vextractf32x4", 'X', 3, 0x19, 0, 16, false}, {"vextractf64x2", 'X', 3, 0x19, 1, 16, false},
+    {"vextractf32x8", 'X', 3, 0x1B, 0, 32, false}, {"vextractf64x4", 'X', 3, 0x1B, 1, 32, false},
+    {"vinserti32x4", 'N', 3, 0x38, 0, 16, false}, {"vinserti64x2", 'N', 3, 0x38, 1, 16, false},
+    {"vinserti32x8", 'N', 3, 0x3A, 0, 32, false}, {"vinserti64x4", 'N', 3, 0x3A, 1, 32, false},
+    {"vinsertf32x4", 'N', 3, 0x18, 0, 16, false}, {"vinsertf64x2", 'N', 3, 0x18, 1, 16, false},
+    {"vinsertf32x8", 'N', 3, 0x1A, 0, 32, false}, {"vinsertf64x4", 'N', 3, 0x1A, 1, 32, false},
+};
 struct EvexOp { StringView name; u8 form, map, pp, opcode, ext, w, tuple, bc; bool k; u8 vex; };
 constexpr EvexOp evex_table[] = {
     {"vaddpd", 'R', 1, 1, 0x58, 0, 1, 0, 8, 0, 1}, {"vaddps", 'R', 1, 0, 0x58, 0, 0, 0, 4, 0, 1},
+    {"vaesdec", 'R', 2, 1, 0xDE, 0, 0, 0, 0, 0, 1}, {"vaesdeclast", 'R', 2, 1, 0xDF, 0, 0, 0, 0, 0, 1},
+    {"vaesenc", 'R', 2, 1, 0xDC, 0, 0, 0, 0, 0, 1}, {"vaesenclast", 'R', 2, 1, 0xDD, 0, 0, 0, 0, 0, 1},
+    {"valignd", 'I', 3, 1, 0x03, 0, 0, 0, 4, 0, 0}, {"valignq", 'I', 3, 1, 0x03, 0, 1, 0, 8, 0, 0},
     {"vandnpd", 'R', 1, 1, 0x55, 0, 1, 0, 8, 0, 1}, {"vandnps", 'R', 1, 0, 0x55, 0, 0, 0, 4, 0, 1},
     {"vandpd", 'R', 1, 1, 0x54, 0, 1, 0, 8, 0, 1}, {"vandps", 'R', 1, 0, 0x54, 0, 0, 0, 4, 0, 1},
     {"vcmppd", 'I', 1, 1, 0xC2, 0, 1, 0, 8, 1, 1}, {"vcmpps", 'I', 1, 0, 0xC2, 0, 0, 0, 4, 1, 1},
@@ -314,10 +336,13 @@ constexpr EvexOp evex_table[] = {
     {"vpconflictd", '2', 2, 1, 0xC4, 0, 0, 0, 4, 0, 0}, {"vpconflictq", '2', 2, 1, 0xC4, 0, 1, 0, 8, 0, 0},
     {"vpdpbusd", 'R', 2, 1, 0x50, 0, 0, 0, 4, 0, 0}, {"vpdpbusds", 'R', 2, 1, 0x51, 0, 0, 0, 4, 0, 0},
     {"vpdpwssd", 'R', 2, 1, 0x52, 0, 0, 0, 4, 0, 0}, {"vpdpwssds", 'R', 2, 1, 0x53, 0, 0, 0, 4, 0, 0},
-    {"vpermb", 'R', 2, 1, 0x8D, 0, 0, 0, 0, 0, 0}, {"vpermi2b", 'R', 2, 1, 0x75, 0, 0, 0, 0, 0, 0},
-    {"vpermi2d", 'R', 2, 1, 0x76, 0, 0, 0, 4, 0, 0}, {"vpermi2pd", 'R', 2, 1, 0x77, 0, 1, 0, 8, 0, 0},
-    {"vpermi2ps", 'R', 2, 1, 0x77, 0, 0, 0, 4, 0, 0}, {"vpermi2q", 'R', 2, 1, 0x76, 0, 1, 0, 8, 0, 0},
-    {"vpermi2w", 'R', 2, 1, 0x75, 0, 1, 0, 0, 0, 0}, {"vpermt2b", 'R', 2, 1, 0x7D, 0, 0, 0, 0, 0, 0},
+    {"vpermb", 'R', 2, 1, 0x8D, 0, 0, 0, 0, 0, 0}, {"vpermd", 'R', 2, 1, 0x36, 0, 0, 0, 4, 0, 1},
+    {"vpermi2b", 'R', 2, 1, 0x75, 0, 0, 0, 0, 0, 0}, {"vpermi2d", 'R', 2, 1, 0x76, 0, 0, 0, 4, 0, 0},
+    {"vpermi2pd", 'R', 2, 1, 0x77, 0, 1, 0, 8, 0, 0}, {"vpermi2ps", 'R', 2, 1, 0x77, 0, 0, 0, 4, 0, 0},
+    {"vpermi2q", 'R', 2, 1, 0x76, 0, 1, 0, 8, 0, 0}, {"vpermi2w", 'R', 2, 1, 0x75, 0, 1, 0, 0, 0, 0},
+    {"vpermpd", 'R', 2, 1, 0x16, 0, 1, 0, 8, 0, 0}, {"vpermpd", 'J', 3, 1, 0x01, 0, 1, 0, 8, 0, 2},
+    {"vpermps", 'R', 2, 1, 0x16, 0, 0, 0, 4, 0, 1}, {"vpermq", 'R', 2, 1, 0x36, 0, 1, 0, 8, 0, 0},
+    {"vpermq", 'J', 3, 1, 0x00, 0, 1, 0, 8, 0, 2}, {"vpermt2b", 'R', 2, 1, 0x7D, 0, 0, 0, 0, 0, 0},
     {"vpermt2d", 'R', 2, 1, 0x7E, 0, 0, 0, 4, 0, 0}, {"vpermt2pd", 'R', 2, 1, 0x7F, 0, 1, 0, 8, 0, 0},
     {"vpermt2ps", 'R', 2, 1, 0x7F, 0, 0, 0, 4, 0, 0}, {"vpermt2q", 'R', 2, 1, 0x7E, 0, 1, 0, 8, 0, 0},
     {"vpermt2w", 'R', 2, 1, 0x7D, 0, 1, 0, 0, 0, 0}, {"vpermw", 'R', 2, 1, 0x8D, 0, 1, 0, 0, 0, 0},
@@ -352,7 +377,9 @@ constexpr EvexOp evex_table[] = {
     {"vpshrdq", 'I', 3, 1, 0x73, 0, 1, 0, 8, 0, 0}, {"vpshrdvd", 'R', 2, 1, 0x73, 0, 0, 0, 4, 0, 0},
     {"vpshrdvq", 'R', 2, 1, 0x73, 0, 1, 0, 8, 0, 0}, {"vpshrdvw", 'R', 2, 1, 0x72, 0, 1, 0, 0, 0, 0},
     {"vpshrdw", 'I', 3, 1, 0x72, 0, 1, 0, 0, 0, 0}, {"vpshufb", 'R', 2, 1, 0x00, 0, 0, 0, 0, 0, 1},
-    {"vpslld", 'R', 1, 1, 0xF2, 0, 0, 16, 0, 0, 1}, {"vpslld", 'H', 1, 1, 0x72, 6, 0, 0, 4, 0, 1},
+    {"vpshufd", 'J', 1, 1, 0x70, 0, 0, 0, 4, 0, 1}, {"vpshufhw", 'J', 1, 2, 0x70, 0, 0, 0, 0, 0, 1},
+    {"vpshuflw", 'J', 1, 3, 0x70, 0, 0, 0, 0, 0, 1}, {"vpslld", 'R', 1, 1, 0xF2, 0, 0, 16, 0, 0, 1},
+    {"vpslld", 'H', 1, 1, 0x72, 6, 0, 0, 4, 0, 1}, {"vpslldq", 'H', 1, 1, 0x73, 7, 0, 0, 0, 0, 1},
     {"vpsllq", 'R', 1, 1, 0xF3, 0, 1, 16, 0, 0, 1}, {"vpsllq", 'H', 1, 1, 0x73, 6, 1, 0, 8, 0, 1},
     {"vpsllvd", 'R', 2, 1, 0x47, 0, 0, 0, 4, 0, 1}, {"vpsllvq", 'R', 2, 1, 0x47, 0, 1, 0, 8, 0, 2},
     {"vpsllvw", 'R', 2, 1, 0x12, 0, 1, 0, 0, 0, 0}, {"vpsllw", 'R', 1, 1, 0xF1, 0, 0, 16, 0, 0, 1},
@@ -362,30 +389,32 @@ constexpr EvexOp evex_table[] = {
     {"vpsravq", 'R', 2, 1, 0x46, 0, 1, 0, 8, 0, 0}, {"vpsravw", 'R', 2, 1, 0x11, 0, 1, 0, 0, 0, 0},
     {"vpsraw", 'R', 1, 1, 0xE1, 0, 0, 16, 0, 0, 1}, {"vpsraw", 'H', 1, 1, 0x71, 4, 0, 0, 0, 0, 1},
     {"vpsrld", 'R', 1, 1, 0xD2, 0, 0, 16, 0, 0, 1}, {"vpsrld", 'H', 1, 1, 0x72, 2, 0, 0, 4, 0, 1},
-    {"vpsrlq", 'R', 1, 1, 0xD3, 0, 1, 16, 0, 0, 1}, {"vpsrlq", 'H', 1, 1, 0x73, 2, 1, 0, 8, 0, 1},
-    {"vpsrlvd", 'R', 2, 1, 0x45, 0, 0, 0, 4, 0, 1}, {"vpsrlvq", 'R', 2, 1, 0x45, 0, 1, 0, 8, 0, 2},
-    {"vpsrlvw", 'R', 2, 1, 0x10, 0, 1, 0, 0, 0, 0}, {"vpsrlw", 'R', 1, 1, 0xD1, 0, 0, 16, 0, 0, 1},
-    {"vpsrlw", 'H', 1, 1, 0x71, 2, 0, 0, 0, 0, 1}, {"vpsubb", 'R', 1, 1, 0xF8, 0, 0, 0, 0, 0, 1},
-    {"vpsubd", 'R', 1, 1, 0xFA, 0, 0, 0, 4, 0, 1}, {"vpsubq", 'R', 1, 1, 0xFB, 0, 1, 0, 8, 0, 1},
-    {"vpsubsb", 'R', 1, 1, 0xE8, 0, 0, 0, 0, 0, 1}, {"vpsubsw", 'R', 1, 1, 0xE9, 0, 0, 0, 0, 0, 1},
-    {"vpsubusb", 'R', 1, 1, 0xD8, 0, 0, 0, 0, 0, 1}, {"vpsubusw", 'R', 1, 1, 0xD9, 0, 0, 0, 0, 0, 1},
-    {"vpsubw", 'R', 1, 1, 0xF9, 0, 0, 0, 0, 0, 1}, {"vpternlogd", 'I', 3, 1, 0x25, 0, 0, 0, 4, 0, 0},
-    {"vpternlogq", 'I', 3, 1, 0x25, 0, 1, 0, 8, 0, 0}, {"vptestmb", 'R', 2, 1, 0x26, 0, 0, 0, 0, 1, 0},
-    {"vptestmd", 'R', 2, 1, 0x27, 0, 0, 0, 4, 1, 0}, {"vptestmq", 'R', 2, 1, 0x27, 0, 1, 0, 8, 1, 0},
-    {"vptestmw", 'R', 2, 1, 0x26, 0, 1, 0, 0, 1, 0}, {"vptestnmb", 'R', 2, 2, 0x26, 0, 0, 0, 0, 1, 0},
-    {"vptestnmd", 'R', 2, 2, 0x27, 0, 0, 0, 4, 1, 0}, {"vptestnmq", 'R', 2, 2, 0x27, 0, 1, 0, 8, 1, 0},
-    {"vptestnmw", 'R', 2, 2, 0x26, 0, 1, 0, 0, 1, 0}, {"vpunpckhbw", 'R', 1, 1, 0x68, 0, 0, 0, 0, 0, 1},
-    {"vpunpckhdq", 'R', 1, 1, 0x6A, 0, 0, 0, 4, 0, 1}, {"vpunpckhqdq", 'R', 1, 1, 0x6D, 0, 1, 0, 8, 0, 1},
-    {"vpunpckhwd", 'R', 1, 1, 0x69, 0, 0, 0, 0, 0, 1}, {"vpunpcklbw", 'R', 1, 1, 0x60, 0, 0, 0, 0, 0, 1},
-    {"vpunpckldq", 'R', 1, 1, 0x62, 0, 0, 0, 4, 0, 1}, {"vpunpcklqdq", 'R', 1, 1, 0x6C, 0, 1, 0, 8, 0, 1},
-    {"vpunpcklwd", 'R', 1, 1, 0x61, 0, 0, 0, 0, 0, 1}, {"vpxord", 'R', 1, 1, 0xEF, 0, 0, 0, 4, 0, 0},
-    {"vpxorq", 'R', 1, 1, 0xEF, 0, 1, 0, 8, 0, 0}, {"vshufpd", 'I', 1, 1, 0xC6, 0, 1, 0, 8, 0, 1},
-    {"vshufps", 'I', 1, 0, 0xC6, 0, 0, 0, 4, 0, 1}, {"vsqrtpd", '2', 1, 1, 0x51, 0, 1, 0, 8, 0, 1},
-    {"vsqrtps", '2', 1, 0, 0x51, 0, 0, 0, 4, 0, 1}, {"vsubpd", 'R', 1, 1, 0x5C, 0, 1, 0, 8, 0, 1},
-    {"vsubps", 'R', 1, 0, 0x5C, 0, 0, 0, 4, 0, 1}, {"vunpckhpd", 'R', 1, 1, 0x15, 0, 1, 0, 8, 0, 1},
-    {"vunpckhps", 'R', 1, 0, 0x15, 0, 0, 0, 4, 0, 1}, {"vunpcklpd", 'R', 1, 1, 0x14, 0, 1, 0, 8, 0, 1},
-    {"vunpcklps", 'R', 1, 0, 0x14, 0, 0, 0, 4, 0, 1}, {"vxorpd", 'R', 1, 1, 0x57, 0, 1, 0, 8, 0, 1},
-    {"vxorps", 'R', 1, 0, 0x57, 0, 0, 0, 4, 0, 1},
+    {"vpsrldq", 'H', 1, 1, 0x73, 3, 0, 0, 0, 0, 1}, {"vpsrlq", 'R', 1, 1, 0xD3, 0, 1, 16, 0, 0, 1},
+    {"vpsrlq", 'H', 1, 1, 0x73, 2, 1, 0, 8, 0, 1}, {"vpsrlvd", 'R', 2, 1, 0x45, 0, 0, 0, 4, 0, 1},
+    {"vpsrlvq", 'R', 2, 1, 0x45, 0, 1, 0, 8, 0, 2}, {"vpsrlvw", 'R', 2, 1, 0x10, 0, 1, 0, 0, 0, 0},
+    {"vpsrlw", 'R', 1, 1, 0xD1, 0, 0, 16, 0, 0, 1}, {"vpsrlw", 'H', 1, 1, 0x71, 2, 0, 0, 0, 0, 1},
+    {"vpsubb", 'R', 1, 1, 0xF8, 0, 0, 0, 0, 0, 1}, {"vpsubd", 'R', 1, 1, 0xFA, 0, 0, 0, 4, 0, 1},
+    {"vpsubq", 'R', 1, 1, 0xFB, 0, 1, 0, 8, 0, 1}, {"vpsubsb", 'R', 1, 1, 0xE8, 0, 0, 0, 0, 0, 1},
+    {"vpsubsw", 'R', 1, 1, 0xE9, 0, 0, 0, 0, 0, 1}, {"vpsubusb", 'R', 1, 1, 0xD8, 0, 0, 0, 0, 0, 1},
+    {"vpsubusw", 'R', 1, 1, 0xD9, 0, 0, 0, 0, 0, 1}, {"vpsubw", 'R', 1, 1, 0xF9, 0, 0, 0, 0, 0, 1},
+    {"vpternlogd", 'I', 3, 1, 0x25, 0, 0, 0, 4, 0, 0}, {"vpternlogq", 'I', 3, 1, 0x25, 0, 1, 0, 8, 0, 0},
+    {"vptestmb", 'R', 2, 1, 0x26, 0, 0, 0, 0, 1, 0}, {"vptestmd", 'R', 2, 1, 0x27, 0, 0, 0, 4, 1, 0},
+    {"vptestmq", 'R', 2, 1, 0x27, 0, 1, 0, 8, 1, 0}, {"vptestmw", 'R', 2, 1, 0x26, 0, 1, 0, 0, 1, 0},
+    {"vptestnmb", 'R', 2, 2, 0x26, 0, 0, 0, 0, 1, 0}, {"vptestnmd", 'R', 2, 2, 0x27, 0, 0, 0, 4, 1, 0},
+    {"vptestnmq", 'R', 2, 2, 0x27, 0, 1, 0, 8, 1, 0}, {"vptestnmw", 'R', 2, 2, 0x26, 0, 1, 0, 0, 1, 0},
+    {"vpunpckhbw", 'R', 1, 1, 0x68, 0, 0, 0, 0, 0, 1}, {"vpunpckhdq", 'R', 1, 1, 0x6A, 0, 0, 0, 4, 0, 1},
+    {"vpunpckhqdq", 'R', 1, 1, 0x6D, 0, 1, 0, 8, 0, 1}, {"vpunpckhwd", 'R', 1, 1, 0x69, 0, 0, 0, 0, 0, 1},
+    {"vpunpcklbw", 'R', 1, 1, 0x60, 0, 0, 0, 0, 0, 1}, {"vpunpckldq", 'R', 1, 1, 0x62, 0, 0, 0, 4, 0, 1},
+    {"vpunpcklqdq", 'R', 1, 1, 0x6C, 0, 1, 0, 8, 0, 1}, {"vpunpcklwd", 'R', 1, 1, 0x61, 0, 0, 0, 0, 0, 1},
+    {"vpxord", 'R', 1, 1, 0xEF, 0, 0, 0, 4, 0, 0}, {"vpxorq", 'R', 1, 1, 0xEF, 0, 1, 0, 8, 0, 0},
+    {"vshuff32x4", 'I', 3, 1, 0x23, 0, 0, 0, 4, 0, 0}, {"vshuff64x2", 'I', 3, 1, 0x23, 0, 1, 0, 8, 0, 0},
+    {"vshufi32x4", 'I', 3, 1, 0x43, 0, 0, 0, 4, 0, 0}, {"vshufi64x2", 'I', 3, 1, 0x43, 0, 1, 0, 8, 0, 0},
+    {"vshufpd", 'I', 1, 1, 0xC6, 0, 1, 0, 8, 0, 1}, {"vshufps", 'I', 1, 0, 0xC6, 0, 0, 0, 4, 0, 1},
+    {"vsqrtpd", '2', 1, 1, 0x51, 0, 1, 0, 8, 0, 1}, {"vsqrtps", '2', 1, 0, 0x51, 0, 0, 0, 4, 0, 1},
+    {"vsubpd", 'R', 1, 1, 0x5C, 0, 1, 0, 8, 0, 1}, {"vsubps", 'R', 1, 0, 0x5C, 0, 0, 0, 4, 0, 1},
+    {"vunpckhpd", 'R', 1, 1, 0x15, 0, 1, 0, 8, 0, 1}, {"vunpckhps", 'R', 1, 0, 0x15, 0, 0, 0, 4, 0, 1},
+    {"vunpcklpd", 'R', 1, 1, 0x14, 0, 1, 0, 8, 0, 1}, {"vunpcklps", 'R', 1, 0, 0x14, 0, 0, 0, 4, 0, 1},
+    {"vxorpd", 'R', 1, 1, 0x57, 0, 1, 0, 8, 0, 1}, {"vxorps", 'R', 1, 0, 0x57, 0, 0, 0, 4, 0, 1},
 };
 static_assert(std::ranges::is_sorted(evex_table, {}, &EvexOp::name));
 struct VecShift { StringView name; u8 opcode, ext; };
@@ -614,6 +643,9 @@ struct Assembler {
             if (t.empty()) return o.reg = 0, true;
             return t.size() == 3 && t[0] == '(' && t[1] >= '0' && t[1] <= '7' && t[2] == ')' && (o.reg = t[1] - '0', true);
         }
+        if ((s.starts_with("cr") || s.starts_with("db") || s.starts_with("dr")) && s.size() > 2)
+            for (int k = 0; k < 16; ++k)
+                if (s.substr(2) == std::to_string(k)) return o.reg = k, o.cls = s[0] == 'c' ? 11 : 12, true;
         return att_register(s, o.reg, o.cls);
     }
 
@@ -714,6 +746,7 @@ struct Assembler {
     }
 
     bool disp32_only = false;
+    bool force_vex = false;
     void modrm(int reg, const Operand& rm) {
         reg &= 7;
         if (rm.kind == 'r') return byte(0xC0 | reg << 3 | (rm.reg & 7));
@@ -838,22 +871,64 @@ struct Assembler {
         fail("a vector index register outside a gather ('" + String(name) + "')");
     }
     static constexpr int pp_prefix[] = {0, 0x66, 0xF3, 0xF2};
+    bool evex_part(StringView name, const Vec<Operand>& ops, bool ev) {
+        auto e = find(evex_parts, name, &EvexPart::name);
+        if (e == std::end(evex_parts) || (e->vex && !ev)) return false;
+        auto bad = [&] { return bad_operands(name), true; };
+        bool has_imm = e->form != 'B';
+        if (ops.size() != (e->form == 'B' ? 2 : e->form == 'X' ? 3 : 4)) return bad();
+        const Operand& dst = ops.back();
+        const Operand& part = e->form == 'X' ? dst : ops[has_imm];
+        const Operand& whole = e->form == 'X' ? ops[1] : dst;
+        int low = e->n <= 8 && e->opcode != 0x19 ? 16 : e->n == 32 ? 64 : 32;
+        if (!whole.vec() || whole.cls < low) return bad();
+        if (part.kind == 'r' ? !part.vec() || part.cls != max<int>(e->n, 16) || (e->form == 'B' && e->n > 8)
+                             : part.kind != 'm')
+            return bad();
+        if (e->form == 'N' && (!ops[2].vec() || ops[2].cls != whole.cls)) return bad();
+        for (const Operand& o : ops)
+            if (o.bcst || (&o != &dst && (o.mask || o.zero))) return bad();
+        if (dst.zero && (!dst.mask || dst.kind != 'r')) return bad();
+        if (has_imm && (ops[0].kind != 'i' || !ops[0].sym.empty() || ops[0].imm < 0 || ops[0].imm > 255)) return bad();
+        evex(1, e->map, e->w, whole.cls >> 5, e->form == 'N' ? ops[2].reg : 0, e->opcode, whole.reg, part, dst, e->n);
+        if (has_imm) imm8(ops[0].imm);
+        return true;
+    }
+    bool evex_mov(StringView name, const Vec<Operand>& ops, bool ev) {
+        bool q = name == "vmovq";
+        if (!ev || (!q && name != "vmovd")) return false;
+        const Operand none;
+        auto xmm = [](const Operand& o) { return o.vec() && o.cls == 16; };
+        auto rm = [&](const Operand& o) { return o.kind == 'm' || (o.gpr() && o.cls == (q ? 8 : 4)); };
+        for (const Operand& o : ops)
+            if (o.mask || o.zero || o.bcst) return bad_operands(name), true;
+        if (ops.size() != 2) return bad_operands(name), true;
+        const Operand &src = ops[0], &dst = ops[1];
+        int n = q ? 8 : 4;
+        if (q && xmm(dst) && xmm(src)) evex(2, 1, true, 0, 0, 0x7E, dst.reg, src, none, n);
+        else if (xmm(dst) && rm(src)) evex(1, 1, q, 0, 0, 0x6E, dst.reg, src, none, n);
+        else if (xmm(src) && rm(dst)) evex(1, 1, q, 0, 0, 0x7E, src.reg, dst, none, n);
+        else bad_operands(name);
+        return true;
+    }
     bool evex_insn(StringView name, const Vec<Operand>& ops, bool ev) {
         const Operand* dm = !ops.empty() ? &ops.back() : nullptr;
         bool has_imm = !ops.empty() && ops[0].kind == 'i';
         const EvexOp* e = nullptr;
         auto same = std::ranges::equal_range(evex_table, name, {}, &EvexOp::name);
         for (const EvexOp& t : same) {
-            if ((t.form == 'I' || t.form == 'H') != has_imm) continue;
+            if ((t.form == 'I' || t.form == 'H' || t.form == 'J') != has_imm) continue;
             bool store = dm && dm->kind == 'm';
             if (!e || (t.form == 'S' && store) || (e->form == 'S' && t.form == '2' && !store)) e = &t;
         }
         if (same.empty()) return false;
         auto bad = [&] { return bad_operands(name), true; };
         if (!e) return bad();
-        bool vx = !ev && e->vex && !(e->form == 'H' && ops.size() == 3 && ops[1].kind == 'm');
+        bool vx = !ev && (e->vex || force_vex) && !(e->form == 'H' && ops.size() == 3 && ops[1].kind == 'm');
+        if (force_vex && !e->vex && !name.starts_with("vpmadd52") && !name.starts_with("vpdp"))
+            return fail("'" + String(name) + "' has no VEX form"), true;
         bool kd = e->k && !vx;
-        usize want = e->form == 'I' ? 4 : e->form == 'R' || e->form == 'H' ? 3 : 2;
+        usize want = e->form == 'I' ? 4 : e->form == 'R' || e->form == 'H' || e->form == 'J' ? 3 : 2;
         if (ops.size() != want) return bad();
         usize f = has_imm ? 1 : 0;
         const Operand& dst = ops.back();
@@ -862,6 +937,8 @@ struct Assembler {
         const Operand* vv = e->form == 'R' || e->form == 'I' ? &ops[f + 1] : nullptr;
         int cls = dst.vec() ? dst.cls : src ? src->cls : vv ? vv->cls : rm.cls;
         if (cls != 16 && cls != 32 && cls != 64) return bad();
+        bool lanes = name.starts_with("vshuf") && name[6] != 's' && name[6] != 'd';
+        if (cls == 16 && (lanes || name == "vpermd" || name == "vpermps" || name == "vpermq" || name == "vpermpd")) return bad();
         auto vreg = [&](const Operand& o) { return o.vec() && o.cls == cls; };
         for (usize i = 0; i < ops.size(); ++i) {
             const Operand& o = ops[i];
@@ -883,6 +960,7 @@ struct Assembler {
             return bad();
         }
         if (dst.zero && (!dst.mask || dst.kind != 'r' || kd)) return bad();
+        if (dst.mask && (name == "vpslldq" || name == "vpsrldq")) return bad();
         int ll = cls == 64 ? 2 : cls == 32 ? 1 : 0;
         int n = rm.bcst ? e->bc : e->tuple ? e->tuple : cls;
         int reg = e->form == 'H' ? e->ext : src ? src->reg : dst.reg;
@@ -890,7 +968,7 @@ struct Assembler {
         const EvexOp* st = e->form == '2' && e + 1 < std::end(evex_table) && e[1].name == e->name ? e + 1 : nullptr;
         if (vx && st && rm.kind == 'r' && rm.reg >= 8 && dst.reg < 8)
             vex(e->pp, e->map, false, ll == 1, 0, st->opcode, rm.reg, dst);
-        else if (vx) vex(e->pp, e->map, e->vex == 2, ll == 1, vvvv, e->opcode, reg, rm);
+        else if (vx) vex(e->pp, e->map, e->vex == 2 || (!e->vex && e->w), ll == 1, vvvv, e->opcode, reg, rm);
         else evex(e->pp, e->map, e->w, ll, vvvv, e->opcode, reg, rm, dst, n);
         if (has_imm) imm8(ops[0].imm);
         return true;
@@ -958,7 +1036,7 @@ struct Assembler {
             evex(1, 2, t == 3, ops[1].cls >> 5, 0, 0x7A + int(min<usize>(t, 2)), ops[1].reg, ops[0], ops[1], 0);
             return true;
         }
-        if (v && evex_insn(name, ops, ev)) return true;
+        if (v && (evex_insn(name, ops, ev) || evex_part(name, ops, ev) || evex_mov(name, ops, ev))) return true;
         if (ev) return fail("'" + name + "' in its EVEX form is not supported by FTLC yet"), true;
         StringView base = v ? StringView(name).substr(1) : StringView(name);
         usize n = ops.size();
@@ -1278,9 +1356,10 @@ struct Assembler {
                 return legacy(ops[0].cls == 8 || size == 8 ? 8 : 0, t.prefix, "\x0F\x38" + String(1, char(t.opcode)), ops.data(), 0, ops[1]), true;
         if (name == "movnti" && n == 2 && ops[0].gpr() && ops[0].cls >= 4 && ops[1].kind == 'm')
             return legacy(ops[0].cls == 8 ? 8 : 0, 0, "\x0F\xC3", ops.data(), 0, ops[1]), true;
-        static constexpr MemOp load_ops[] = {{"movdir64b", 0x66, 0xF8}, {"enqcmd", 0xF2, 0xF8}, {"enqcmds", 0xF3, 0xF8}};
+        static constexpr MemOp load_ops[] = {{"movdir64b", 0x66, 0xF8}, {"enqcmd", 0xF2, 0xF8}, {"enqcmds", 0xF3, 0xF8},
+            {"invpcid", 0x66, 0x82}};
         for (const MemOp& t : load_ops)
-            if (name == t.name && n == 2 && ops[0].kind == 'm' && ops[1].kind == 'r')
+            if (name == t.name && n == 2 && ops[0].kind == 'm' && ops[1].kind == 'r' && (t.opcode != 0x82 || ops[1].cls == 8))
                 return legacy(0, t.prefix, "\x0F\x38" + String(1, char(t.opcode)), &ops[1], 0, ops[0]), true;
         if (name == "movbe" && n == 2) {
             if (!sized()) return true;
@@ -1444,6 +1523,7 @@ struct Assembler {
     }
 
     void statement(StringView s) {
+        force_vex = false;
         while (true) {
             s = asm_trim(s);
             if (s.empty()) return;
@@ -1467,6 +1547,10 @@ struct Assembler {
             }
             if (!sized.empty()) name = sized;
             if (rest.empty() && (name == "movsd" || name == "cmpsd")) name = name == "movsd" ? "movsl" : "cmpsl";
+            if (s.starts_with("{vex}") || s.starts_with("{vex3}")) {
+                force_vex = true, s = asm_trim(s.substr(s.find('}') + 1));
+                continue;
+            }
             if (name.empty()) return fail("the statement '" + String(s) + "' is not supported by FTLC yet");
             if (name[0] == '.') return directive(name, rest);
             bool prefix = false;
@@ -1533,6 +1617,13 @@ struct Assembler {
                 if ((nm != "mov" && nm != "movq") || ops.size() != 2 || !ops[0].rip || !ops[1].gpr() || ops[1].cls != 8)
                     return fail("@GOTPCREL only in 'movq sym@GOTPCREL(%rip), %reg'");
                 nm = "leaq";
+            }
+            auto sys = [](const Operand& o) { return o.kind == 'r' && (o.cls == 11 || o.cls == 12); };
+            if (any_of(ops, sys)) {
+                bool load = sys(ops[0]);
+                if ((nm != "mov" && nm != "movq") || ops.size() != 2 || !ops[load].gpr() || ops[load].cls != 8)
+                    return fail("a control or debug register only in 'mov' with a 64-bit register");
+                return legacy(0, 0, "\x0F" + String(1, char((load ? 0x20 : 0x22) + (ops[!load].cls == 12))), &ops[!load], 0, ops[load]);
             }
             if (x87(nm, ops) || kmask(nm, ops) || extend(nm, ops) || vector(nm, ops)) return;
             if (general(nm, 0, ops)) return check_sizes(nm, 0, ops);

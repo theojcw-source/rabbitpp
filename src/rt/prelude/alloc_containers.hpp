@@ -32,6 +32,9 @@ template <class A, class X, class Y> void __ftl_ua_pair(const A& a, pair<X, Y>* 
 template <class A, class X, class Y, class U, class V> void __ftl_ua_pair(const A& a, pair<X, Y>* p, U&& u, V&& v);
 template <class A, class X, class Y, class U, class V> void __ftl_ua_pair(const A& a, pair<X, Y>* p, const pair<U, V>& o);
 template <class A, class X, class Y, class U, class V> void __ftl_ua_pair(const A& a, pair<X, Y>* p, pair<U, V>&& o);
+template <class A, class X, class Y, class U, class V> void __ftl_ua_pair(const A& a, pair<X, Y>* p, pair<U, V>& o) {
+  __ftl_ua_pair(a, p, o.first, o.second);
+}
 template <class A, class X, class Y, class TA, class TB>
 void __ftl_ua_pair(const A& a, pair<X, Y>* p, piecewise_construct_t, TA ta, TB tb);
 template <class A, class T, class... Args> void __ftl_ua_construct(const A& a, T* p, Args&&... args) {
@@ -87,11 +90,7 @@ void __ftl_ua_pair(const A& a, pair<X, Y>* p, piecewise_construct_t, TA ta, TB t
   g.p = nullptr;
 }
 template <class X> void __ftl_aswap(X& a, X& b) {
-  if constexpr (allocator_traits<X>::propagate_on_container_swap::value) {
-    X x = a;
-    a = b;
-    b = x;
-  }
+  if constexpr (allocator_traits<X>::propagate_on_container_swap::value) __ftl_adl_swap(a, b);
 }
 
 namespace pmr {
@@ -578,6 +577,12 @@ public:
   using outer_allocator_type = Outer;
   using inner_allocator_type = scoped_allocator_adaptor;
   using value_type = typename Outer::value_type;
+  using size_type = typename allocator_traits<Outer>::size_type;
+  using difference_type = typename allocator_traits<Outer>::difference_type;
+  using pointer = typename allocator_traits<Outer>::pointer;
+  using const_pointer = typename allocator_traits<Outer>::const_pointer;
+  using void_pointer = typename allocator_traits<Outer>::void_pointer;
+  using const_void_pointer = typename allocator_traits<Outer>::const_void_pointer;
   using propagate_on_container_copy_assignment = bool_constant<allocator_traits<Outer>::propagate_on_container_copy_assignment::value>;
   using propagate_on_container_move_assignment = bool_constant<allocator_traits<Outer>::propagate_on_container_move_assignment::value>;
   using propagate_on_container_swap = bool_constant<allocator_traits<Outer>::propagate_on_container_swap::value>;
@@ -618,6 +623,12 @@ public:
   using outer_allocator_type = Outer;
   using inner_allocator_type = scoped_allocator_adaptor<I0, Inner...>;
   using value_type = typename Outer::value_type;
+  using size_type = typename allocator_traits<Outer>::size_type;
+  using difference_type = typename allocator_traits<Outer>::difference_type;
+  using pointer = typename allocator_traits<Outer>::pointer;
+  using const_pointer = typename allocator_traits<Outer>::const_pointer;
+  using void_pointer = typename allocator_traits<Outer>::void_pointer;
+  using const_void_pointer = typename allocator_traits<Outer>::const_void_pointer;
   using propagate_on_container_copy_assignment = bool_constant<allocator_traits<Outer>::propagate_on_container_copy_assignment::value
       || inner_allocator_type::propagate_on_container_copy_assignment::value>;
   using propagate_on_container_move_assignment = bool_constant<allocator_traits<Outer>::propagate_on_container_move_assignment::value
@@ -759,9 +770,9 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
   template <bool Fill> T* __ufill(T* d, unsigned long n, const T* x) {
     if constexpr (__flat && is_trivially_constructible_v<T, const T&> && is_trivially_assignable_v<T&, const T&> &&
                   (Fill || is_trivially_default_constructible_v<T>)) {
-      if constexpr (Fill) fill_n(d, n, T(*x));
+      if constexpr (Fill) std::fill_n(d, n, T(*x));
       else if constexpr (is_arithmetic_v<T> || is_pointer_v<T> || is_enum_v<T>) memset(d, 0, n * sizeof(T));
-      else fill_n(d, n, T());
+      else std::fill_n(d, n, T());
       return d + n;
     }
     unsigned long i = 0;
@@ -858,11 +869,11 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
       unsigned long after = static_cast<unsigned long>(oe - p);
       if (after > n) {
         __shift(p, n);
-        fill(p, p + n, xc);
+        std::fill(p, p + n, xc);
       } else {
         __e = __ufill<true>(oe, n - after, &xc);
         __e = __ucopy<1>(p, oe, __e);
-        fill(p, oe, xc);
+        std::fill(p, oe, xc);
       }
     } else {
       __grow_fill<true>(__len(n, "vector::_M_fill_insert"), at, n, &x);
@@ -991,7 +1002,7 @@ template <class T, class A> class vector : public __ftl_seq_ops<vector<T, A>> {
     vector t(__a);
     t.__steal(*this);
     __steal(o);
-    if constexpr (P) __a = o.__a;
+    if constexpr (P) __a = static_cast<A&&>(o.__a);
   }
 public:
   using value_type = T;
@@ -1078,10 +1089,10 @@ public:
       x = __e; __e = t.__e; t.__e = x;
       x = __c; __c = t.__c; t.__c = x;
     } else if (n > size()) {
-      fill(__b, __e, v);
+      std::fill(__b, __e, v);
       __e = __ufill<true>(__e, n - size(), &v);
     } else {
-      fill(__b, __b + n, v);
+      std::fill(__b, __b + n, v);
       __erase_end(__b + n);
     }
   }
@@ -1386,10 +1397,10 @@ public:
   using const_reference = const C&;
   using pointer = C*;
   using const_pointer = const C*;
-  using iterator = C*;
-  using const_iterator = const C*;
-  using reverse_iterator = __ftl_rev<C>;
-  using const_reverse_iterator = __ftl_rev<const C>;
+  using iterator = __ftl_contig_iter<C>;
+  using const_iterator = __ftl_contig_iter<const C>;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+  using const_reverse_iterator = std::reverse_iterator<const_iterator>;
   static constexpr unsigned long npos = ~0ul;
   __ftl_astring() noexcept(is_nothrow_default_constructible_v<A>) { __local[0] = C(); }
   explicit __ftl_astring(const A& a) noexcept : __a(a) { __local[0] = C(); }
@@ -1405,23 +1416,25 @@ public:
     __set_len(n);
   }
   explicit __ftl_astring(__sv v, const A& a = A()) : __a(a) { __init(v.data(), v.size()); }
-  template <class P> static constexpr bool __itp = is_pointer_v<P> && is_convertible_v<P, const C*>;
+  template <class P> static constexpr bool __itp = is_convertible_v<P, __ftl_contig_iter<const C>>;
+  template <class It> static constexpr bool __rawp = __ftl_direct_v<It> && is_same_v<remove_cv_t<__ftl_elem_t<It>>, C>;
   template <class T> static constexpr bool __svl = is_convertible_v<const T&, __sv> && !is_convertible_v<const T&, const C*>;
   template <class T> requires __svl<T> __ftl_astring(const T& t, unsigned long pos, unsigned long n, const A& a = A()) : __a(a) {
     __sv v = __sv(t).substr(pos, n);
     __init(v.data(), v.size());
   }
   template <class It> requires __ftl_iter_arg<It>
-  __ftl_astring(It f, It l, const A& a = A()) : __a(a) {
-    if constexpr (is_pointer_v<It> && is_same_v<remove_cv_t<remove_pointer_t<It>>, C>) {
-      __init(f, static_cast<unsigned long>(l - f));
+  __ftl_astring(It f0, It l0, const A& a = A()) : __a(a) {
+    if constexpr (__ftl_direct_v<It> && is_same_v<remove_cv_t<__ftl_elem_t<It>>, C>) {
+      __init(__ftl_raw_it(f0), static_cast<unsigned long>(__ftl_raw_it(l0) - __ftl_raw_it(f0)));
     } else {
       __local[0] = C();
       try {
+        auto f = __ftl_unwrap(f0), l = __ftl_unwrap(l0);
         if constexpr (__ftl_fwd17<It>()) {
           unsigned long n = 0;
           if constexpr (requires { l - f; }) n = (unsigned long)(l - f);
-          else for (It i = f; i != l; ++i) ++n;
+          else for (auto i = f; i != l; ++i) ++n;
           if (n > __lc) __p = __create(__cap = n, 0);
           for (C* d = data(); f != l; ++f) *d++ = *f;
           __set_len(n);
@@ -1465,7 +1478,7 @@ public:
     if (this == &o) return *this;
     if constexpr (__AT::propagate_on_container_move_assignment::value) {
       __dispose();
-      __a = o.__a;
+      __a = static_cast<A&&>(o.__a);
       __take(o);
     } else if (o.__p && __a == o.__a) {
       __dispose();
@@ -1483,7 +1496,7 @@ public:
   }
   __ftl_astring& operator=(__sv v) { return assign(v.data(), v.size()); }
   template <class It> requires __ftl_iter_arg<It> __ftl_astring& assign(It f, It l) {
-    if constexpr (__itp<It>) return assign((const C*)f, (unsigned long)(l - f));
+    if constexpr (__rawp<It>) return assign((const C*)__ftl_raw_it(f), (unsigned long)(__ftl_raw_it(l) - __ftl_raw_it(f)));
     else return *this = __ftl_astring(f, l, __a);
   }
   __ftl_astring& assign(const C* s, unsigned long n) {
@@ -1515,18 +1528,19 @@ public:
     return (m < d ? m : d) - 1;
   }
   bool empty() const noexcept { return __n == 0; }
-  C* begin() noexcept { return data(); }
-  const C* begin() const noexcept { return data(); }
-  C* end() noexcept { return data() + __n; }
-  const C* end() const noexcept { return data() + __n; }
-  const C* cbegin() const noexcept { return data(); }
-  const C* cend() const noexcept { return data() + __n; }
-  __ftl_rev<C> rbegin() noexcept { return __ftl_rev<C>(end()); }
-  __ftl_rev<const C> rbegin() const noexcept { return __ftl_rev<const C>(end()); }
-  __ftl_rev<C> rend() noexcept { return __ftl_rev<C>(begin()); }
-  __ftl_rev<const C> rend() const noexcept { return __ftl_rev<const C>(begin()); }
-  __ftl_rev<const C> crbegin() const noexcept { return rbegin(); }
-  __ftl_rev<const C> crend() const noexcept { return rend(); }
+  iterator begin() noexcept { return iterator(data()); }
+  const_iterator begin() const noexcept { return const_iterator(data()); }
+  iterator end() noexcept { return iterator(data() + __n); }
+  const_iterator end() const noexcept { return const_iterator(data() + __n); }
+  const_iterator cbegin() const noexcept { return begin(); }
+  const_iterator cend() const noexcept { return end(); }
+  unsigned long __off(const_iterator i) const noexcept { return (unsigned long)(i.p - data()); }
+  reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+  const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+  reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+  const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+  const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+  const_reverse_iterator crend() const noexcept { return rend(); }
   C& operator[](unsigned long i) { return data()[i]; }
   const C& operator[](unsigned long i) const { return data()[i]; }
   C& at(unsigned long i) {
@@ -1639,36 +1653,36 @@ public:
     __replace(pos, 0, nullptr, n, c);
     return *this;
   }
-  C* insert(const C* at, C c) {
-    unsigned long pos = static_cast<unsigned long>(at - data());
+  iterator insert(const_iterator at, C c) {
+    unsigned long pos = __off(at);
     __replace(pos, 0, nullptr, 1, c);
-    return data() + pos;
+    return iterator(data() + pos);
   }
-  template <class P> requires __itp<P> C* insert(P at, unsigned long n, C c) {
-    unsigned long pos = static_cast<unsigned long>(at - data());
+  template <class P> requires __itp<P> iterator insert(P at, unsigned long n, C c) {
+    unsigned long pos = __off(at);
     __replace(pos, 0, nullptr, n, c);
-    return data() + pos;
+    return iterator(data() + pos);
   }
-  template <class It> requires __ftl_iter_arg<It> C* insert(const C* at, It f, It l) {
-    unsigned long pos = static_cast<unsigned long>(at - data());
+  template <class It> requires __ftl_iter_arg<It> iterator insert(const_iterator at, It f, It l) {
+    unsigned long pos = __off(at);
     replace(at, at, f, l);
-    return data() + pos;
+    return iterator(data() + pos);
   }
-  C* insert(const C* at, initializer_list<C> il) { return insert(at, il.begin(), il.end()); }
+  iterator insert(const_iterator at, initializer_list<C> il) { return insert(at, il.begin(), il.end()); }
   __ftl_astring& erase(unsigned long pos = 0, unsigned long n = npos) {
     __check(pos, "basic_string::erase: __pos (which is %lu) > this->size() (which is %lu)");
     __replace(pos, n < __n - pos ? n : __n - pos, nullptr, 0);
     return *this;
   }
-  template <class P> requires __itp<P> C* erase(P at) {
-    unsigned long pos = static_cast<unsigned long>(at - data());
+  template <class P> requires __itp<P> iterator erase(P at) {
+    unsigned long pos = __off(at);
     __replace(pos, 1, nullptr, 0);
-    return data() + pos;
+    return iterator(data() + pos);
   }
-  template <class P> requires __itp<P> C* erase(P f, const C* l) {
-    unsigned long pos = static_cast<unsigned long>(f - data());
-    __replace(pos, static_cast<unsigned long>(l - f), nullptr, 0);
-    return data() + pos;
+  template <class P> requires __itp<P> iterator erase(P f, const_iterator l) {
+    unsigned long pos = __off(f);
+    __replace(pos, __off(l) - pos, nullptr, 0);
+    return iterator(data() + pos);
   }
   template <class R, class F> void __chars(R& r, F fn) {
     if constexpr (requires { static_cast<const C*>(r.data()); r.size(); })
@@ -1690,13 +1704,13 @@ public:
     __chars(r, [&](const C* p, unsigned long n) { assign(p, n); });
     return *this;
   }
-  template <class R> C* insert_range(const C* at, R&& r) {
-    unsigned long pos = static_cast<unsigned long>(at - data());
+  template <class R> iterator insert_range(const_iterator at, R&& r) {
+    unsigned long pos = __off(at);
     __chars(r, [&](const C* p, unsigned long n) { insert(pos, p, n); });
-    return data() + pos;
+    return iterator(data() + pos);
   }
-  template <class R> __ftl_astring& replace_with_range(const C* a, const C* b, R&& r) {
-    unsigned long pos = static_cast<unsigned long>(a - data()), k = static_cast<unsigned long>(b - a);
+  template <class R> __ftl_astring& replace_with_range(const_iterator a, const_iterator b, R&& r) {
+    unsigned long pos = __off(a), k = __off(b) - pos;
     __chars(r, [&](const C* p, unsigned long n) { replace(pos, k, p, n); });
     return *this;
   }
@@ -1713,14 +1727,14 @@ public:
     __replace(pos, n < __n - pos ? n : __n - pos, nullptr, n2, c);
     return *this;
   }
-  template <class P> requires __itp<P> __ftl_astring& replace(P a, const C* b, __sv v) { return replace(a - data(), b - a, v.data(), v.size()); }
-  template <class P> requires __itp<P> __ftl_astring& replace(P a, const C* b, const C* s, unsigned long n) { return replace(a - data(), b - a, s, n); }
-  template <class P> requires __itp<P> __ftl_astring& replace(P a, const C* b, const C* s) { return replace(a - data(), b - a, s); }
-  template <class P> requires __itp<P> __ftl_astring& replace(P a, const C* b, unsigned long n, C c) { return replace(a - data(), b - a, n, c); }
-  template <class P> requires __itp<P> __ftl_astring& replace(P a, const C* b, initializer_list<C> il) { return replace(a - data(), b - a, il.begin(), il.size()); }
-  template <class P, class It> requires(__itp<P> && __ftl_iter_arg<It>) __ftl_astring& replace(P a, const C* b, It f, It l) {
-    if constexpr (__itp<It>) return replace(a - data(), b - a, (const C*)f, (unsigned long)(l - f));
-    else return replace(a - data(), b - a, __ftl_astring(f, l, __a));
+  template <class P> requires __itp<P> __ftl_astring& replace(P a, const_iterator b, __sv v) { return replace(__off(a), __off(b) - __off(a), v.data(), v.size()); }
+  template <class P> requires __itp<P> __ftl_astring& replace(P a, const_iterator b, const C* s, unsigned long n) { return replace(__off(a), __off(b) - __off(a), s, n); }
+  template <class P> requires __itp<P> __ftl_astring& replace(P a, const_iterator b, const C* s) { return replace(__off(a), __off(b) - __off(a), s); }
+  template <class P> requires __itp<P> __ftl_astring& replace(P a, const_iterator b, unsigned long n, C c) { return replace(__off(a), __off(b) - __off(a), n, c); }
+  template <class P> requires __itp<P> __ftl_astring& replace(P a, const_iterator b, initializer_list<C> il) { return replace(__off(a), __off(b) - __off(a), il.begin(), il.size()); }
+  template <class P, class It> requires(__itp<P> && __ftl_iter_arg<It>) __ftl_astring& replace(P a, const_iterator b, It f, It l) {
+    if constexpr (__rawp<It>) return replace(__off(a), __off(b) - __off(a), (const C*)__ftl_raw_it(f), (unsigned long)(__ftl_raw_it(l) - __ftl_raw_it(f)));
+    else return replace(__off(a), __off(b) - __off(a), __ftl_astring(f, l, __a));
   }
   __ftl_astring substr(unsigned long pos = 0, unsigned long n = npos) const {
     __check(pos, "basic_string::substr: __pos (which is %lu) > this->size() (which is %lu)");
@@ -1818,7 +1832,7 @@ public:
   friend __ftl_astring operator+(const C* a, __ftl_astring&& b) { return static_cast<__ftl_astring&&>(b.insert(0, a)); }
   template <class Ch> requires is_same_v<Ch, C> friend __ftl_astring operator+(Ch c, __ftl_astring&& b) { return static_cast<__ftl_astring&&>(b.insert(static_cast<unsigned long>(0), 1, c)); }
   friend ostream& operator<<(ostream& o, const __ftl_astring& s) { return o << __sv(s); }
-  friend unsigned long __ftl_hash(const __ftl_astring& s) {
+  friend unsigned long __ftl_hash(const __ftl_astring& s) requires is_same_v<Tr, char_traits<C>> {
 #ifndef __FTL_STRICT_STD
     if constexpr (is_same_v<C, char>) return __ftl_hash_str(s.data(), static_cast<long>(s.size()));
 #endif

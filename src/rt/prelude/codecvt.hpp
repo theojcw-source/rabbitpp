@@ -311,7 +311,7 @@ template <class Codecvt, class Elem = wchar_t, class WA = allocator<Elem>, class
   template <bool In, class F, class S> bool __run(const F* f, const F* l, S& o) {
     if (!__keep) __st = state_type();
     const F* n = f;
-    const long most = __cv->max_length() + 1;
+    const long most = In && sizeof(S) && l - f > 4 ? 1 : __cv->max_length() + 1;
     unsigned long k = 0;
     codecvt_base::result r = codecvt_base::ok;
     while (n != l) {
@@ -320,7 +320,7 @@ template <class Codecvt, class Elem = wchar_t, class WA = allocator<Elem>, class
       if constexpr (In) r = __cv->in(__st, n, l, n, t, e, t);
       else r = __cv->out(__st, n, l, n, t, e, t);
       k = (unsigned long)(t - b);
-      if (r != codecvt_base::partial || e - t >= most) break;
+      if (r != codecvt_base::partial || e - t >= __cv->max_length() + 1) break;
     }
     if (r == codecvt_base::noconv) o.assign(f, l), n = l;
     else o.resize(k);

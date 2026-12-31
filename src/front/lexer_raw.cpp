@@ -541,6 +541,7 @@ struct RawLexer {
     int depth = 0;
     bool lazy_bodies = false, in_directive = false, saw_assign = false;
     bool wide_escape = false;
+    bool uneval_escape = false;
     bool in_define = false;
     bool in_if = false;
     bool at_line_start = true;
@@ -834,6 +835,7 @@ struct RawLexer {
     }
     [[gnu::noinline]] bool decode_quoted(char quote, bool wide, String& s) {
         wide_escape = false;
+        uneval_escape = false;
         if (quote == '"' && !wide)
             if (const char* close = literal_end(p)) quick_literal(close, s);
         while (p < end && *p != quote) {
@@ -873,6 +875,7 @@ struct RawLexer {
             }
             char e = r[1];
             if (u8(e - '0') < 8) {
+                uneval_escape = true;
                 u32 v = u32(e - '0'), d = u8(r[2] - '0');
                 if (d >= 8) {
                     r += 2;
@@ -902,6 +905,7 @@ struct RawLexer {
     }
     int escape() {
         char c = *p++;
+        if (StringView("\\\"'?abfnrtv").find(c) == StringView::npos) uneval_escape = true;
         switch (c) {
             case 'n': return '\n';
             case 't': return '\t';
@@ -1203,6 +1207,11 @@ struct RawLexer {
             define_line(at, "true 1");
             define_line(at, "false 0");
         }
+        if (h == "iso646.h" && c)
+            for (const char* m : {"and &&", "and_eq &=", "bitand &", "bitor |", "compl ~", "not !", "not_eq !=", "or ||", "or_eq |=",
+                                  "xor ^", "xor_eq ^="})
+                define_line(at, m);
+        if ((h == "complex.h" || h == "tgmath.h") && c) define_line(at, "complex _Complex");
         if (h == "pthread.h") {
             define_line(at, "pthread_cleanup_push(f,a) { __ftl_cleanup_t __ftl_cu = __ftl_cleanup_push(f,a);");
             define_line(at, "pthread_cleanup_pop(x) __ftl_cleanup_pop(&__ftl_cu,x); }");
@@ -1221,7 +1230,7 @@ struct RawLexer {
             : h == "alloca.h" || h == "stdlib.h"                        ? "alloca"
             : (h == "math.h" && c) || h == "tgmath.h"                   ? math
             : h == "math.h" || h == "cmath"                             ? math.substr(0, math.find(" isnan"))
-            : h == "complex.h" && c                                     ? "complex I _Complex_I CMPLX CMPLXF CMPLXL"
+            : h == "complex.h" && c                                     ? "I _Complex_I CMPLX CMPLXF CMPLXL"
             : h == "stdatomic.h" && c                                   ? "kill_dependency"
             : h == "sys/stat.h"                                         ? "st_atime st_mtime st_ctime"
             : h == "bits/stdc++.h" ? "assert offsetof va_arg va_start va_end va_copy errno stdin stdout stderr setjmp"
@@ -1270,6 +1279,20 @@ struct RawLexer {
                 k = e;
                 continue;
             }
+            char then = k + 1 < text.size() ? text[k + 1] : ' ';
+            if (Tok op = ch == '&' && then == '&' ? Tok::AmpAmp
+                    : ch == '|' && then == '|'    ? Tok::PipePipe
+                    : ch == '&' && then == '='    ? Tok::AmpEq
+                    : ch == '|' && then == '='    ? Tok::PipeEq
+                    : ch == '^' && then == '='    ? Tok::CaretEq
+                    : ch == '!' && then == '='    ? Tok::Ne
+                                                  : Tok::Eof;
+                op != Tok::Eof) {
+                x.kind = op;
+                toks.push_back(x);
+                k += 2;
+                continue;
+            }
             x.kind = ch == '{'   ? Tok::LBrace
                 : ch == '}'      ? Tok::RBrace
                 : ch == '('      ? Tok::LParen
@@ -1277,6 +1300,10 @@ struct RawLexer {
                 : ch == ','      ? Tok::Comma
                 : ch == ';'      ? Tok::Semi
                 : ch == '='      ? Tok::Assign
+                : ch == '|'      ? Tok::Pipe
+                : ch == '^'      ? Tok::Caret
+                : ch == '~'      ? Tok::Tilde
+                : ch == '!'      ? Tok::Bang
                                  : Tok::Amp;
             toks.push_back(x);
             ++k;
@@ -1491,10 +1518,7 @@ struct RawLexer {
             sym = e.sym;
             return true;
         }
-        StringView name(s, n);
-        u64 h = Interner::hash(name);
-        sym = chunk ? chunk->local(s, n, h) : serial_sym(name, h);
-        e = {lo, hi, sym};
+        sym = short_miss(s, n, e, lo, hi);
         return true;
     }
     void ident(Token& t, int first = 1) {
@@ -1699,6 +1723,7 @@ struct RawLexer {
         }
         usize use_at = outer_use != ~usize{0} ? outer_use : first_tok - 1;
         Plugin::Out o;
+        o.plugin = pl;
         const Plugin::LiteralIn::Part* empty = nullptr;
         for (const Plugin::LiteralIn::Part& p : in.parts)
             if (!empty && p.hole && !pl->empty_holes && in.part(p).find_first_not_of(" \t\r\n") == StringView::npos)
@@ -2310,6 +2335,7 @@ struct RawLexer {
                 t.kind = Tok::StrLit;
                 if (wide) t.suffix = SufWide | (prefix == 'u' ? SufChar16 : prefix == 'U' ? SufChar32 : 0);
                 else if (prefix == '8') t.suffix = SufStr8;
+                else if (uneval_escape && lex_options.cxx26) t.suffix = SufUnevalEscape;
                 t.str = u32(out.strings.size());
                 out.strings.push_back(std::move(s));
             } else if (lazy_bodies && c == '{' && depth == 0 && !in_directive && !saw_assign && !toks.empty()

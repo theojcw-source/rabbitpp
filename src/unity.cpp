@@ -17,6 +17,7 @@
 #include "front/sema_exprs.cpp"
 #include "front/sema_arith_ext.cpp"
 #include "front/sema_library.cpp"
+#include "front/sema_owning.cpp"
 #include "front/parse_exprs.cpp"
 #include "front/parse_init.cpp"
 #include "front/objc.cpp"

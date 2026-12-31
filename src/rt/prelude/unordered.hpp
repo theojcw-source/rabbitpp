@@ -597,7 +597,7 @@ template <class X> struct __ftl_gcc_hnode<X, false> {
     if (n) this->t.reserve(n);                                                                                         \
     this->__put_range(f, l, !n);                                                                                       \
   }                                                                                                                    \
-  template <class R> X(from_range_t, R&& r, unsigned long n = 0, const H& h = H(), const E& e = E()) : B(h, e) {       \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, unsigned long n = 0, const H& h = H(), const E& e = E()) : B(h, e) {       \
     if (n) this->t.reserve(n);                                                                                         \
     this->__put_range(__ftl_rb(r), __ftl_re(r), !n);                                                                   \
   }                                                                                                                    \
@@ -651,11 +651,11 @@ template <class X> struct __ftl_gcc_hnode<X, false> {
       : X(il.begin(), il.end(), n, h, e) {}                                                                            \
   X(const X& o, const type_identity_t<allocator_type>&) : X(o) {}                                                      \
   X(X&& o, const type_identity_t<allocator_type>&) : X(static_cast<X&&>(o)) {}                                         \
-  template <class R> X(from_range_t, R&& r, const allocator_type&) : X(from_range, static_cast<R&&>(r)) {}             \
-  template <class R> X(from_range_t, R&& r, unsigned long n, const allocator_type&) : X(from_range, static_cast<R&&>(r), n) {} \
-  template <class R>                                                                                                   \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const allocator_type&) : X(from_range, static_cast<R&&>(r)) {}             \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, unsigned long n, const allocator_type&) : X(from_range, static_cast<R&&>(r), n) {} \
+  template <class R> requires __ftl_compat_range<R, value_type>                                                                                                   \
   X(from_range_t, R&& r, unsigned long n, const H& h, const allocator_type&) : X(from_range, static_cast<R&&>(r), n, h) {}\
-  template <class R>                                                                                                   \
+  template <class R> requires __ftl_compat_range<R, value_type>                                                                                                   \
   X(from_range_t, R&& r, unsigned long n, const H& h, const E& e, const allocator_type&) : X(from_range, static_cast<R&&>(r), n, h, e) {}
 #define __FTL_UMAP_API(X)                                                                                              \
   typedef V mapped_type;                                                                                               \
@@ -1173,7 +1173,7 @@ template <class F> struct __ftl_ualloc : F {
       if constexpr (is_move_assignable_v<H>) this->t.__h = static_cast<H&&>(o.t.__h);
       if constexpr (is_move_assignable_v<E>) this->t.__e = static_cast<E&&>(o.t.__e);
       __tswap<false, false>(o);
-      if constexpr (pocma) this->t.__na() = o.t.__na();
+      if constexpr (pocma) this->t.__na() = static_cast<NA&&>(o.t.__na());
     } else {
       if constexpr (is_copy_assignable_v<H>) this->t.__h = o.t.__h;
       if constexpr (is_copy_assignable_v<E>) this->t.__e = o.t.__e;
@@ -1296,12 +1296,12 @@ template <class F> struct __ftl_ualloc : F {
       : X(il.begin(), il.end(), n, h, e, a) {}                                                                         \
   X(const X& o, const type_identity_t<allocator_type>& a) : B(o, a) {}                                                 \
   X(X&& o, const type_identity_t<allocator_type>& a) : B(static_cast<B&&>(o), a) {}                                    \
-  template <class R> X(from_range_t, R&& r, const allocator_type& a) : X(from_range, static_cast<R&&>(r), 0, H(), E(), a) {}\
-  template <class R> X(from_range_t, R&& r, unsigned long n, const allocator_type& a)                                  \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, const allocator_type& a) : X(from_range, static_cast<R&&>(r), 0, H(), E(), a) {}\
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, unsigned long n, const allocator_type& a)                                  \
       : X(from_range, static_cast<R&&>(r), n, H(), E(), a) {}                                                          \
-  template <class R> X(from_range_t, R&& r, unsigned long n, const H& h, const allocator_type& a)                      \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, unsigned long n, const H& h, const allocator_type& a)                      \
       : X(from_range, static_cast<R&&>(r), n, h, E(), a) {}                                                            \
-  template <class R> X(from_range_t, R&& r, unsigned long n, const H& h, const E& e, const allocator_type& a) : B(h, e, a) { \
+  template <class R> requires __ftl_compat_range<R, value_type> X(from_range_t, R&& r, unsigned long n, const H& h, const E& e, const allocator_type& a) : B(h, e, a) { \
     if (n) this->t.reserve(n);                                                                                         \
     this->__put_range(__ftl_rb(r), __ftl_re(r), !n);                                                                   \
   }

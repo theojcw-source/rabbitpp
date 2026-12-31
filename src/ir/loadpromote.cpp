@@ -10,6 +10,7 @@ namespace {
 
 using LpAddr = BaseOffset<Inst>;
 u32 lp_width(Ty t) { return is_vec_ty(t) ? 0 : ty_size(t); }
+Ty lp_value_ty(Ty mem) { return mem == Ty::I8 || mem == Ty::I16 ? Ty::I32 : mem; }
 
 struct LpCand {
     Inst* addr;
@@ -23,7 +24,15 @@ struct LpCand {
 static AddrForm carried_form(Inst* a) {
     AddrForm fa = address_form(a);
     i64 o = 0;
-    if (fa.idx && fa.idx->op == Op::Add && fa.idx->ops[1]->is_const() && fa.idx->ty == Ty::I64
+    if (Inst* s = fa.base; !fa.idx && s->op == Op::Add && s->ty == Ty::I64)
+        for (int k = 1; k >= 0 && !fa.idx; --k)
+            if (s->ops[k]->op == Op::Phi || s->ops[k]->op == Op::ZExt) {
+                auto [p, po] = base_offset(s->ops[1 - k]);
+                fa = {p, s->ops[k], 1, fa.off + po};
+            }
+    bool narrow = fa.idx && fa.idx->op == Op::ZExt && fa.idx->ops[0]->ty == Ty::I32 && !fa.off;
+    if (narrow) fa.idx = fa.idx->ops[0];
+    if (fa.idx && fa.idx->op == Op::Add && fa.idx->ops[1]->is_const() && (narrow || fa.idx->ty == Ty::I64)
         && !__builtin_mul_overflow(fa.scale, fa.idx->ops[1]->imm, &o) && !__builtin_add_overflow(fa.off, o, &o))
         fa.off = o, fa.idx = fa.idx->ops[0];
     return fa;
@@ -44,11 +53,16 @@ static i64 back_edge_step(const Block* h, const Inst* iv) {
 Inst* carried_phi(Function& f, Block* h, Block* pre, Inst* iv, const AddrForm& at, i64 off, Ty ty, u8 tbaa,
                   auto inside, auto carried) {
     IRBuilder b = IRBuilder(f).before_terminator(pre);
-    Inst* scaled = b.make(Op::Mul, Ty::I64, {iv->ops[pred_index(h, pre)], b.constant(Ty::I64, at.scale)});
-    Inst* first = b.load(ty, ty, b.offset(b.make(Op::Add, Ty::I64, {at.base, scaled}), off));
+    Inst* start = iv->ops[pred_index(h, pre)];
+    if (iv->ty == Ty::I32) {
+        start = b.make(Op::ZExt, Ty::I64, {b.make(Op::Add, Ty::I32, {start, b.constant(Ty::I32, i32(off / at.scale))})});
+        off = 0;
+    }
+    Inst* scaled = b.make(Op::Mul, Ty::I64, {start, b.constant(Ty::I64, at.scale)});
+    Inst* first = b.load(lp_value_ty(ty), ty, b.offset(b.make(Op::Add, Ty::I64, {at.base, scaled}), off));
     first->tbaa = tbaa;
     touch(first);
-    Inst* phi = IRBuilder(f).at_index(h, 0).make(Op::Phi, ty);
+    Inst* phi = IRBuilder(f).at_index(h, 0).make(Op::Phi, lp_value_ty(ty));
     for (Block* p : h->preds) add_operand(phi, inside(p) ? carried(p) : first);
     return phi;
 }
@@ -66,8 +80,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
             if (writes_unknown_memory(i)) ok = false;
             if (i->op != Op::Store || !ok) continue;
             AddrForm fa = carried_form(i->ops[0]);
-            if (!iv && fa.idx && fa.idx->op == Op::Phi && fa.idx->block == h && fa.idx->ty == Ty::I64
-                && outside_def(fa.base) && lp_width(i->mem) && i->ops[1]->ty == i->mem) {
+            if (!iv && fa.idx && fa.idx->op == Op::Phi && fa.idx->block == h && outside_def(fa.base) && lp_width(i->mem) && i->ops[1]->ty == lp_value_ty(i->mem)) {
                 iv = fa.idx, at = fa, ty = i->mem;
                 step = back_edge_step(h, iv);
                 if (!step) ok = false;
@@ -76,6 +89,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
     if (!ok || !iv) return false;
     i64 dist = 0;
     u32 w = lp_width(ty);
+    const Ty vty = lp_value_ty(ty);
     if (__builtin_mul_overflow(at.scale, step, &dist) || dist <= -64 || std::abs(dist) < i64(w) || dist >= 64)
         return false;
     auto same = [&](const AddrForm& fa) {
@@ -86,10 +100,10 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
         for (Inst* i : x->insts)
             if (i->op == Op::Store) {
                 if (same(carried_form(i->ops[0]))) {
-                    ok = ok && i->mem == ty && i->ops[1]->ty == ty;
+                    ok = ok && i->mem == ty && i->ops[1]->ty == vty;
                     stores.push_back(i);
                 }
-            } else if (i->op == Op::Load && i->ty == ty && i->mem == ty) {
+            } else if (i->op == Op::Load && i->ty == vty && i->mem == ty) {
                 AddrForm fa = carried_form(i->ops[0]);
                 if (fa.base == at.base && fa.idx == iv && fa.scale == at.scale && fa.off == at.off - dist)
                     loads.push_back(i);
@@ -117,7 +131,7 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
                 for (Block* p : x->preds) all = all && out[p], v = out[p] == v ? v : differ;
                 if (!all) v = nullptr;
                 if (v == differ && make) {
-                    v = IRBuilder(f).at_index(x, 0).make(Op::Phi, ty);
+                    v = IRBuilder(f).at_index(x, 0).make(Op::Phi, vty);
                     for (Block* p : x->preds) add_operand(v, out[p]);
                 }
             }
@@ -133,6 +147,14 @@ bool forward_carried_store(Function& f, Block* h, Block* pre, const Vec<Block*>&
     walk(true);
     Inst* phi = carried_phi(f, h, pre, iv, at, at.off - dist, ty, loads[0]->tbaa, inside,
                             [&](Block* p) { return out[p]; });
+    if (vty != ty) {
+        for (Inst* l : loads) {
+            l->set_op(ty == Ty::I8 ? l->mem_signed ? Op::SExt8 : Op::ZExt8 : l->mem_signed ? Op::SExt16 : Op::ZExt16);
+            set_operands(l, {phi});
+            l->mem = Ty::None, l->mem_signed = false, touch(l);
+        }
+        return true;
+    }
     auto replaced = [&](const Inst* i) { return contains(loads, i); };
     for (Inst* i : insts_of(f))
         map_operands(i, [&](Inst* o) { return replaced(o) ? phi : o; });

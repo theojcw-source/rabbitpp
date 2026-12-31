@@ -48,8 +48,64 @@ String Parser::member_ptr_text(const TArg& a) const {
     return m.empty() ? m : "&" + Types::gxx_display(vt->mem_of) + "::" + m;
 }
 
+String Parser::class_value_text(const Var* o, Type* t, u64 off) const {
+    t = Types::unqual(t);
+    for (const Var::Reloc& rl : o->relocs())
+        if (rl.offset == off && rl.target && (t->is_ptr() || t->kind == TypeKind::Ref) && rl.addend >= 0) {
+            Type *want = Types::unqual(t->base), *in = Types::unqual(rl.target->ty);
+            String path = object_shown_name(rl.target);
+            for (u64 at = u64(rl.addend); !(at == 0 && same_type(in, want)) && in->is_struct() && in->sd;) {
+                const Field* hit = nullptr;
+                for (const Field& fd : in->sd->fields)
+                    if (!hit && fd.name && !fd.bit_width && fd.offset <= at && at < fd.offset + fd.ty->size) hit = &fd;
+                if (!hit) break;
+                path += "." + Types::gxx_display(in) + "::" + String(interner().name(hit->name));
+                at -= hit->offset, in = Types::unqual(hit->ty);
+            }
+            if (t->is_ptr()) return "(& " + path + ")";
+            return rl.addend || path.find('.') != String::npos ? path : "((" + Types::gxx_display(t) + ")(& " + path + "))";
+        }
+    if (t->is_struct() && t->sd) {
+        String s = Types::gxx_display(t) + "{", sep;
+        for (const Field& fd : t->sd->fields)
+            if (!fd.bit_width) s += sep + class_value_text(o, fd.ty, off + fd.offset), sep = ", ";
+        return s + "}";
+    }
+    if (t->kind == TypeKind::Array && t->base->size && t->count >= 0) {
+        bool text = t->base->kind == TypeKind::Char && !t->base->alt && t->count > 0;
+        String s = text ? "\"" : Types::gxx_display(t) + "{", sep;
+        for (i64 i = 0; i < t->count && text; ++i)
+            if (u64 k = off + u64(i); k < o->data().size() && o->data()[k]) s += char(o->data()[k]);
+        if (text) return s + "\"";
+        for (i64 i = 0; i < t->count; ++i) s += sep + class_value_text(o, t->base, off + u64(i) * t->base->size), sep = ", ";
+        return s + "}";
+    }
+    if (t->is_ptr()) return "0";
+    TArg a{nullptr, 0};
+    a.vty = t;
+    if (t->is_float()) {
+        Var v{};
+        v.ty = t;
+        for (u64 k = off; k < off + t->size; ++k) v.data().push_back(k < o->data().size() ? o->data()[k] : u8(0));
+        a.set_obj(&v);
+        return targ_value_text(a, t, 0, nullptr);
+    }
+    u64 bits = 0;
+    for (u64 k = 0; k < t->size && k < 8; ++k)
+        if (off + k < o->data().size()) bits |= u64(o->data()[off + k]) << (8 * k);
+    a.value = i64(bits);
+    if (t->size < 8 && !t->is_unsigned() && t != Types::bool_type) a.value = i64(bits << (64 - 8 * t->size)) >> (64 - 8 * t->size);
+    return targ_value_text(a, t, 0, nullptr);
+}
+
+String Parser::object_shown_name(const Var* v) const {
+    auto it = vtmpl_names_.find(v);
+    return it != vtmpl_names_.end() ? it->second : String(interner().name(v->name));
+}
+
 String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) const {
     bool is_auto = tp && toks_[tp].kind == Tok::KwAuto;
+    if (!vt && a.obj() && !a.ref && a.obj()->ty && a.obj()->ty->is_struct()) vt = Types::unqual(a.obj()->ty);
     String ty = is_auto ? "auto" : vt ? Types::gxx_display(vt) : "int", val = std::to_string(a.value);
     auto subobject_text = [&]() -> String {
         if (a.ref || !a.obj() || a.obj()->crelocs().size() != 1 || !a.obj()->crelocs()[0].target) return {};
@@ -58,7 +114,7 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
         if (!pt || rl.addend < 0) return {};
         Type *want = Types::unqual(pt->base), *t = Types::unqual(rl.target->ty);
         if (same_type(t, want)) return {};
-        String path(interner().name(rl.target->name));
+        String path = object_shown_name(rl.target);
         u64 off = u64(rl.addend);
         while (t->is_struct() && t->sd) {
             const Field* hit = nullptr;
@@ -116,12 +172,14 @@ String Parser::targ_value_text(const TArg& a, Type* vt, usize tp, String* type) 
         }
         val += fl ? "f" : "";
         if (!is_auto) ty = Types::gxx_display(ft);
+    } else if (a.obj() && !a.ref && vt && vt->is_class() && vt->sd && vt->sd->complete) {
+        val = class_value_text(a.obj(), vt, 0);
     } else if (a.fn()) {
         val = interner().name(a.fn()->name);
     } else if (String sub = subobject_text(); !sub.empty()) {
         val = sub;
     } else if (!a.ref && a.obj() && a.obj()->crelocs().size() == 1 && a.obj()->crelocs()[0].target && !a.obj()->crelocs()[0].addend) {
-        val = "(& " + String(interner().name(a.obj()->crelocs()[0].target->name)) + ")";
+        val = "(& " + object_shown_name(a.obj()->crelocs()[0].target) + ")";
     } else if (vt && vt->nullp) {
         val = "nullptr";
     } else if (String m = member_ptr_text(a); !m.empty()) {
@@ -326,6 +384,16 @@ String Parser::pretty_name(const Func* f) const {
             with += (tn.empty() ? type : tn) + " " + String(interner().name(sym)) + " = " + val;
             return;
         }
+        if (a.ty->kind == TypeKind::TParam && a.ty->pack && (tp || a.ty->ntv)) {
+            String type = tp && toks_[tp].kind == Tok::KwAuto ? "auto" : "int", vals;
+            for (const Type* e : a.ty->params) {
+                TArg x{nullptr, e->count, e->nt_obj()};
+                x.set_tt(e->tmpl), x.vph = e->vph, x.vty = e->base, x.set_fn(e->nt_fn());
+                vals += (vals.empty() ? "" : ", ") + targ_value_text(x, x.vty ? Types::unqual(x.vty) : nullptr, tp, &type);
+            }
+            with += type + " ..." + String(interner().name(sym)) + " = {" + vals + "}";
+            return;
+        }
         with += String(interner().name(sym)) + " = ";
         if (a.ty->kind == TypeKind::TParam && a.ty->pack) {
             with += "{";
@@ -477,6 +545,11 @@ String Parser::display_struct_text(const Type* t) {
                 return shown + parts[0] + (map ? ", " + parts[1] : String()) + ">::"
                     + (parts.back() == "true" ? "const_iterator" : "iterator");
             }
+        if (n == "__ftl_contig_iter" && parts.size() == 1 && targs[0] && targs[0]->ty)
+            return contig_iter_name(Types::display(Types::unqual(targs[0]->ty)),
+                                    Types::obj_cv(targs[0]->ty) & Type::cv_const);
+        if (n == "__ftl_vec_members" && parts.size() == 1) return "std::vector<" + parts[0] + ">";
+        if (n == "__ftl_str_members" && parts.size() == 1 && parts[0] == "char") return "std::string";
     }
     r += '<';
     for (usize i = 0; i < parts.size(); ++i) r += (i ? ", " : "") + parts[i];

@@ -64,21 +64,22 @@ template <class F> inline auto __ftl_total_key(F d) {
   __builtin_memcpy(&i, &d, sizeof d);
   return i < 0 ? (I)(i ^ (I)((I)1 << (sizeof i * 8 - 1)) ^ (I)-1) : i;
 }
-template <class T> struct __ftl_ordbox {
-  const T& r;
-  operator const T&() const { return r; }
+template <class A, class T = remove_cvref_t<A>> struct __ftl_ordbox {
+  A&& r;
+  operator A&&() const { return static_cast<A&&>(r); }
 };
 template <class T> constexpr bool __ftl_is_ordbox = false;
-template <class T> constexpr bool __ftl_is_ordbox<__ftl_ordbox<T>> = true;
-template <class T> concept __ftl_adl_strong = requires(const __ftl_ordbox<T>& x) { strong_order(x, x); };
-template <class T> concept __ftl_adl_weak = requires(const __ftl_ordbox<T>& x) { weak_order(x, x); };
-template <class T> concept __ftl_adl_partial = requires(const __ftl_ordbox<T>& x) { partial_order(x, x); };
+template <class A, class T> constexpr bool __ftl_is_ordbox<__ftl_ordbox<A, T>> = true;
+template <class A, class B> concept __ftl_adl_strong = requires(const __ftl_ordbox<A>& a, const __ftl_ordbox<B>& b) { strong_order(a, b); };
+template <class A, class B> concept __ftl_adl_weak = requires(const __ftl_ordbox<A>& a, const __ftl_ordbox<B>& b) { weak_order(a, b); };
+template <class A, class B> concept __ftl_adl_partial = requires(const __ftl_ordbox<A>& a, const __ftl_ordbox<B>& b) { partial_order(a, b); };
 template <class C> void __ftl_ord_conv(C);
 template <class T, class C> concept __ftl_3way_to = requires(const T& a) { __ftl_ord_conv<C>(a <=> a); };
-template <class T, class U> requires(is_same_v<T, U> && !__ftl_is_ordbox<T>
-                                     && (__ftl_adl_strong<T> || is_floating_point_v<T> || __ftl_3way_to<T, strong_ordering>))
-strong_ordering strong_order(const T& a, const U& b) {
-  if constexpr (__ftl_adl_strong<T>) return strong_order(a, b);
+template <class A, class B, class T = remove_cvref_t<A>> requires(is_same_v<T, remove_cvref_t<B>> && !__ftl_is_ordbox<T>
+                                     && (__ftl_adl_strong<A, B> || is_floating_point_v<T> || __ftl_3way_to<T, strong_ordering>))
+strong_ordering strong_order(A&& a, B&& b) {
+  if constexpr (__ftl_adl_strong<A, B>)
+    return strong_order(__ftl_ordbox<A>{static_cast<A&&>(a)}, __ftl_ordbox<B>{static_cast<B&&>(b)});
   else if constexpr (is_same_v<T, long double>) {
     unsigned long ma, mb;
     unsigned short ea, eb;
@@ -91,10 +92,11 @@ strong_ordering strong_order(const T& a, const U& b) {
   else return a <=> b;
 }
 template <class T> concept __ftl_strong_ok = requires(const T& a) { strong_order(a, a); };
-template <class T, class U> requires(is_same_v<T, U> && !__ftl_is_ordbox<T>
-                                     && (__ftl_adl_weak<T> || is_floating_point_v<T> || __ftl_3way_to<T, weak_ordering> || __ftl_strong_ok<T>))
-weak_ordering weak_order(const T& a, const U& b) {
-  if constexpr (__ftl_adl_weak<T>) return weak_order(a, b);
+template <class A, class B, class T = remove_cvref_t<A>> requires(is_same_v<T, remove_cvref_t<B>> && !__ftl_is_ordbox<T>
+                                     && (__ftl_adl_weak<A, B> || is_floating_point_v<T> || __ftl_3way_to<T, weak_ordering> || __ftl_strong_ok<T>))
+weak_ordering weak_order(A&& a, B&& b) {
+  if constexpr (__ftl_adl_weak<A, B>)
+    return weak_order(__ftl_ordbox<A>{static_cast<A&&>(a)}, __ftl_ordbox<B>{static_cast<B&&>(b)});
   else if constexpr (is_floating_point_v<T>) {
     int ka = a != a ? (__builtin_signbit(a) ? -1 : 1) : 0, kb = b != b ? (__builtin_signbit(b) ? -1 : 1) : 0;
     if (ka || kb) return ka <=> kb;
@@ -123,10 +125,11 @@ template <int N> struct __ftl_cmp_cat { using type = void; };
 template <> struct __ftl_cmp_cat<0> { using type = strong_ordering; };
 template <> struct __ftl_cmp_cat<1> { using type = weak_ordering; };
 template <> struct __ftl_cmp_cat<2> { using type = partial_ordering; };
-template <class T, class U> requires(is_same_v<T, U> && !__ftl_is_ordbox<T>
-                                     && (__ftl_adl_partial<T> || __ftl_3way_to<T, partial_ordering> || __ftl_weak_ok<T>))
-partial_ordering partial_order(const T& a, const U& b) {
-  if constexpr (__ftl_adl_partial<T>) return partial_order(a, b);
+template <class A, class B, class T = remove_cvref_t<A>> requires(is_same_v<T, remove_cvref_t<B>> && !__ftl_is_ordbox<T>
+                                     && (__ftl_adl_partial<A, B> || __ftl_3way_to<T, partial_ordering> || __ftl_weak_ok<T>))
+partial_ordering partial_order(A&& a, B&& b) {
+  if constexpr (__ftl_adl_partial<A, B>)
+    return partial_order(__ftl_ordbox<A>{static_cast<A&&>(a)}, __ftl_ordbox<B>{static_cast<B&&>(b)});
   else if constexpr (__ftl_3way_to<T, partial_ordering>) return a <=> b;
   else return weak_order(a, b);
 }
@@ -282,9 +285,13 @@ template <class X, class Y> constexpr bool __ftl_tup2<tuple<X, Y>> = true;
 template <class T> constexpr bool __ftl_tup2<array<T, 2>> = true;
 template <class T> struct __ftl_val_of { using type = T; };
 template <class... Ts> struct __ftl_val_of<tuple<Ts...>> { using type = tuple<remove_cvref_t<Ts>...>; };
+template <class R, class V> constexpr bool __ftl_lproxy = is_class_v<R> && !is_same_v<R, V> && !is_base_of_v<V, R>
+    && is_convertible_v<R&, V> && is_assignable_v<R&, V>;
 template <class I> auto __ftl_val_pick() {
   if constexpr (requires { typename I::value_type; } && !__builtin_ftl_lvalue(*declval<I&>()))
     return static_cast<typename I::value_type*>(nullptr);
+  else if constexpr (requires { requires __ftl_lproxy<remove_cvref_t<decltype(*declval<I&>())>, remove_cv_t<typename I::value_type>>; })
+    return static_cast<remove_cv_t<typename I::value_type>*>(nullptr);
   else return static_cast<typename __ftl_val_of<remove_cvref_t<decltype(*declval<I&>())>>::type*>(nullptr);
 }
 template <class I> using __ftl_val_t = remove_pointer_t<decltype(__ftl_val_pick<I>())>;
@@ -358,13 +365,15 @@ struct pair {
     second = static_cast<U2&&>(p.second);
     return *this;
   }
-  template <class P> requires __ftl_tup2<remove_cvref_t<P>>
+  template <class P>
+    requires(__ftl_tup2<remove_cvref_t<P>> && is_assignable_v<A&, __ftl_pl_elem<P, 0>> && is_assignable_v<B&, __ftl_pl_elem<P, 1>>)
   pair& operator=(P&& p) {
     first = __builtin_ftl_field<0>(static_cast<P&&>(p));
     second = __builtin_ftl_field<1>(static_cast<P&&>(p));
     return *this;
   }
-  template <class P> requires __ftl_tup2<remove_cvref_t<P>>
+  template <class P>
+    requires(__ftl_tup2<remove_cvref_t<P>> && is_assignable_v<const A&, __ftl_pl_elem<P, 0>> && is_assignable_v<const B&, __ftl_pl_elem<P, 1>>)
   const pair& operator=(P&& p) const {
     first = __builtin_ftl_field<0>(static_cast<P&&>(p));
     second = __builtin_ftl_field<1>(static_cast<P&&>(p));
@@ -538,7 +547,7 @@ void __ftl_stable_sort_cmp(T* first, T* last, C cmp) {
 }
 template <class T>
 void __ftl_stable_sort_lt(T* first, T* last) {
-  if constexpr (is_integral_v<T>) sort(first, last);
+  if constexpr (is_integral_v<T>) std::sort(first, last);
   else __ftl_stable_sort_cmp(first, last, less<T>());
 }
 
@@ -546,16 +555,16 @@ template <class V, class I, class C> void __ftl_heap_up(I base, long at, V&& v, 
   while (at > 0) {
     long parent = (at - 1) / 2;
     if (!cmp(base[parent], v)) break;
-    base[at] = static_cast<V&&>(base[parent]);
+    *(base + at) = static_cast<V&&>(base[parent]);
     at = parent;
   }
   base[at] = static_cast<V&&>(v);
 }
 template <class V, class I, class C> void __ftl_heap_down(I base, long at, long n, V&& v, C& cmp) {
   for (long kid = 2 * at + 1; kid < n; kid = 2 * at + 1) {
-    if (kid + 1 < n && cmp(base[kid], base[kid + 1])) kid++;
+    if (kid + 1 < n && cmp(*(base + kid), *(base + kid + 1))) kid++;
     if (!cmp(v, base[kid])) break;
-    base[at] = static_cast<V&&>(base[kid]);
+    *(base + at) = static_cast<V&&>(base[kid]);
     at = kid;
   }
   base[at] = static_cast<V&&>(v);
@@ -581,7 +590,7 @@ template <class V, class I, class C> void __ftl_heap_drain(I base, long n, C& cm
 }
 template <class I, class C> long __ftl_heap_extent(I base, long n, C& cmp) {
   for (long k = 1; k < n; k++)
-    if (cmp(base[(k - 1) / 2], base[k])) return k;
+    if (cmp(*(base + (k - 1) / 2), *(base + k))) return k;
   return n;
 }
 inline constexpr long __ftl_sort_cut = 24;

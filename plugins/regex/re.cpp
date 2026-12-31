@@ -511,7 +511,6 @@ struct Parser {
     u32 cat() {
         Node n = mk(Node::Kind::Cat, {}, {});
         while (!failed && i < s.size() && s[i] != '|' && s[i] != ')') {
-            usize at = i;
             u32 a = atom();
             if (failed) return 0;
             Node::Kind k = nodes[a].kind;
@@ -529,7 +528,6 @@ struct Parser {
                 a = add(r);
                 k = Node::Kind::Repeat;
             }
-            (void)at;
             n.kids.push_back(a);
         }
         return add(n);
@@ -1245,9 +1243,6 @@ void literal(const LiteralIn& in, Out& out) {
         );
         return;
     }
-    auto too_complex = [&] {
-        out.error(0, "pattern too complex: its DFA needs more than 3000 states", static_cast<u32>(in.text.size()));
-    };
     if (nfa.parent.size() > 64) {
         out.error(
             0, "pattern too complex: more than 64 optional repeats that can match the empty string",

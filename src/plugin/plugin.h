@@ -22,7 +22,9 @@ struct Message {
     String fixit;
 };
 inline constexpr u32 at_call = ~0u;
+struct Plugin;
 struct Diags {
+    const Plugin* plugin = nullptr;
     Vec<Message> messages;
     void error(u32 at, StringView text, u32 len = 0) { messages.push_back({Severity::Error, at, String(text), len}); }
     void warning(u32 at, StringView text) { messages.push_back({Severity::Warning, at, String(text)}); }
@@ -83,6 +85,7 @@ struct FileIn {
     bool lax = false;
     bool cxx = true;
     Diags* diags = nullptr;
+    const Plugin* plugin = nullptr;
     void error(u32 at, StringView text, u32 len = 0) const { diags->error(at, text, len); }
     void warning(u32 at, StringView text) const { diags->warning(at, text); }
 };
@@ -299,6 +302,7 @@ struct Plugin {
     const char* collects[8] = {};
     const char* entries[8] = {};
     const char* uses[4] = {};
+    const void* userdata = nullptr;
 };
 
 inline constexpr usize registry_max = 64;
@@ -366,6 +370,7 @@ struct Diag {
     const Entity* get(DiagEntity::Kind k, usize nth = 0) const;
 };
 struct Explain {
+    const Plugin* plugin = nullptr;
     void message(DiagPos at, StringView text) { has = true, where = at, msg = String(text); }
     void note(DiagPos at, StringView text) {
         if (notes.size() < 2) notes.push_back({at, String(text)});

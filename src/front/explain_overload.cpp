@@ -122,7 +122,9 @@ String Parser::candidate_sig(Func* f) {
         if (!r.empty()) return r;
     }
     StringView n = interner().name(f->method ? f->method : f->name);
-    String r = f->is_ctor && f->cls ? display_canonical(f->cls) : String(n);
+    bool ctor = f->is_ctor || (f->intrinsic_member && n == "__ftl_construct");
+    if (f->intrinsic_member && owning_shown_ && n == "__ftl_operand") n = interner().name(owning_shown_);
+    String r = ctor && f->cls ? display_canonical(f->cls) : String(n);
     r += "(";
     usize first = (f->ty->base->is_aggregate() ? 1 : 0) + (f->cls && !f->is_static ? 1 : 0);
     for (usize i = first; i < f->ty->params.size(); ++i) {

@@ -1,6 +1,6 @@
 # Rabbit++
 
-Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.5.4, the C23 and C++23 compiler of
+Rabbit++ is a modified version of [FTLC](https://github.com/rysana-os/ftlc) 0.5.9, the C23 and C++23 compiler of
 Rysana, Inc. It adds Objective-C and Objective-C++, Apple's frameworks and Arm's NEON instructions, so that it can
 build Mac applications on Apple silicon. It is not made or endorsed by Rysana.
 
@@ -17,7 +17,9 @@ OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Appl
 - Linking with the frameworks of the macOS SDK.
 - `<arm_neon.h>`: 2,812 of the 2,907 functions of clang's header that take or give a vector.
 - `__fp16`, `ms_struct`, `transparent_union`, and Apple's layout of unnamed bit-fields.
-- Fixes for defects of FTLC, still in 0.5.4: see [the list](docs/upstream-bugs.md).
+- Fixes for defects of FTLC, four of them still in 0.5.9: see [the list](docs/upstream-bugs.md).
+
+Left out of FTLC's repository: its TypeScript compiler (`ts/`) and its release workflow.
 
 ## Build and use
 

@@ -879,6 +879,13 @@ double cosh(double x) {
   }
   if (ax < 0x1p-26) return ax < 0x1p-60 ? 1 : 1 + __ftl_opaque(0x1p-60);
   if (ax >= 22) return __ftl_hy_half_exp(ax, 1);
+  if (ax < 0.25) {
+    static const double c[6] = {0x1.1eed8eff8d898p-29, 0x1.27e4fb7789f5cp-22, 0x1.a01a01a01a01ap-16,
+                                0x1.6c16c16c16c17p-10, 0x1.5555555555555p-5, 0x1p-1};
+    double y = x * x, p = c[0];
+    for (int i = 1; i < 6; i++) p = __FTL_WFMA(p, y, c[i]);
+    return 1 + y * p;
+  }
   double A, Al, B, Bl;
   __ftl_hy_pair(ax, &A, &Al, &B, &Bl);
   double dh = A + B, v = dh - A, dl = ((A - (dh - v)) + (B - v)) + (Al + Bl);

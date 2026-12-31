@@ -65,7 +65,7 @@ void run_checks(const Vec<const Plugin*>& checks, const Program& p) {
     u64 work = 0;
     for (const Decl* d : p.decls) work += 1 + d->calls.size();
     parallel_for(iota_order(checks.size()), work * 50 * checks.size() * work_ns,
-                 [&](u32 k) { checks[k]->check(p, out[k]); });
+                 [&](u32 k) { out[k].plugin = checks[k], checks[k]->check(p, out[k]); });
     for (usize k = 0; k < checks.size(); ++k) {
         if (lex_options.plugin_trace)
             std::fprintf(stderr, "plugin %s: check: %zu message%s\n", checks[k]->name, out[k].messages.size(),
@@ -199,6 +199,7 @@ void Parser::run_collectors() {
             }
             if (internal) continue;
             Plugin::Out out;
+            out.plugin = pl;
             pl->collect(*view, attr, out);
             if (Plugin::report(pl, out.messages, at)) continue;
             if (!use_of(pl, attr)) {

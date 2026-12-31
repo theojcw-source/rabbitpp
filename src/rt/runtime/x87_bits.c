@@ -467,7 +467,7 @@ struct __ftl_ld __ftl_x87_cbrtl(struct __ftl_ld a) {
   }
   struct __ftl_ld r, third = __ftl_ld_div(__ftl_ldc(1), __ftl_ldc(3));
   __FTL_X87(18, &m, &third, &r);
-  r = __ftl_ld_sub(r, __ftl_ld_div(__ftl_ld_sub(__ftl_ld_mul(__ftl_ld_mul(r, r), r), m), __ftl_ld_mul(__ftl_ldc(3), __ftl_ld_mul(r, r))));
+  r = __ftl_ld_sub(r, __ftl_ld_div(__ftl_ld_sub(r, __ftl_ld_div(m, __ftl_ld_mul(r, r))), __ftl_ldc(3)));
   r.se |= a.se & 0x8000;
   return r;
 }
@@ -1262,9 +1262,14 @@ void __ftl_atomic_rmw16(void* p, const void* v, void* r, int op) {
   } while (!__ftl_atomic_cas16(p, o, n));
   if (r) __builtin_memcpy(r, o, 16);
 }
-void __builtin_ia32_sfence(void) { __sync_synchronize(); }
-void __builtin_ia32_lfence(void) { __sync_synchronize(); }
-void __builtin_ia32_mfence(void) { __sync_synchronize(); }
+#if defined(__x86_64__)
+void __builtin_ia32_sfence(void) { __builtin_ftl_asm(8); }
+void __builtin_ia32_lfence(void) { __builtin_ftl_asm(7); }
+#else
+void __builtin_ia32_sfence(void) { __builtin_ftl_asm(6); }
+void __builtin_ia32_lfence(void) { __builtin_ftl_asm(6); }
+#endif
+void __builtin_ia32_mfence(void) { __builtin_ftl_asm(6); }
 int __builtin_ia32_rdrand16_step(unsigned short* p) { *p = (unsigned short)__ftl_getrandom32(); return 1; }
 int __builtin_ia32_rdrand32_step(unsigned int* p) { *p = __ftl_getrandom32(); return 1; }
 int __builtin_ia32_rdrand64_step(unsigned long long* p) { *p = (unsigned long long)__ftl_getrandom32() << 32 | __ftl_getrandom32(); return 1; }
@@ -1280,11 +1285,8 @@ unsigned long long __builtin_subcll(unsigned long long a, unsigned long long b, 
 unsigned __int128 __builtin_bswap128(unsigned __int128 x) { return (unsigned __int128)__builtin_bswap64((unsigned long)x) << 64 | __builtin_bswap64((unsigned long)(x >> 64)); }
 int __builtin_isinf_sign(double x) { return x == __builtin_huge_val() ? 1 : x == -__builtin_huge_val() ? -1 : 0; }
 int __builtin_fpclassify(int nan, int inf, int normal, int subnormal, int zero, double x) {
-  double ax = x < 0 ? -x : x;
-  if (x != x) return nan;
-  if (ax == __builtin_huge_val()) return inf;
-  if (ax == 0) return zero;
-  return ax < 2.2250738585072014e-308 ? subnormal : normal;
+  int k = fpclassify(x);
+  return k == 0 ? nan : k == 1 ? inf : k == 2 ? zero : k == 3 ? subnormal : normal;
 }
 double __builtin_powi(double x, int n) {
   unsigned m = n < 0 ? 0u - (unsigned)n : (unsigned)n;

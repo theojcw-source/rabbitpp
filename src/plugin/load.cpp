@@ -364,7 +364,7 @@ struct Loader {
         if (f) doc.bytes = f->bytes;
     }
     void load(const Plugin::Plugin& fmt) {
-        fmt.load(hook_in(diags), doc);
+        fmt.load(hook_in(fmt, diags), doc);
         if (!doc.err_deferred) report_error(diags);
         report_warnings(fmt);
     }
@@ -1432,8 +1432,9 @@ struct Loader {
             );
         std::memcpy(img->data().data() + off, b.data(), b.size());
     }
-    Plugin::FileIn hook_in(Plugin::Diags& d) const {
-        return {.path = file->path, .bytes = file->bytes, .lax = lax, .cxx = cxx(), .diags = &d};
+    Plugin::FileIn hook_in(const Plugin::Plugin& fmt, Plugin::Diags& d) const {
+        d.plugin = &fmt;
+        return {.path = file->path, .bytes = file->bytes, .lax = lax, .cxx = cxx(), .diags = &d, .plugin = &fmt};
     }
     void report_hook(const Plugin::Diags& hd) {
         report_error(hd);
@@ -1473,14 +1474,14 @@ struct Loader {
         tg.type = describe(t);
         if (tg.type.array_like()) tg.elem = describe(elem_of(Types::unqual(t), classify(t)));
         Plugin::Diags hd;
-        fmt.shape(hook_in(hd), tg, doc);
+        fmt.shape(hook_in(fmt, hd), tg, doc);
         report_hook(hd);
     }
     Type* infer_hook(const Plugin::Plugin& fmt) {
         if (!fmt.infer) return nullptr;
         Plugin::Diags hd;
         Plugin::InferOut io;
-        fmt.infer(hook_in(hd), doc, io);
+        fmt.infer(hook_in(fmt, hd), doc, io);
         report_hook(hd);
         using K = Plugin::InferOut::Kind;
         if (io.kind == K::Generic) return nullptr;

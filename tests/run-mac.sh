@@ -12,6 +12,6 @@ for f in tests/codegen/*.cpp; do n=${f:t:r}; clang++ -std=c++20 -w -O1 -ffp-cont
   for o in 1 2 3; do ./rabbit++ -std=c++20 -w -O$o -ffp-contract=off $f -o build/t/r && cmp -s <(build/t/c) <(build/t/r) && print "ok   $n -O$o" || { print "FAIL $n -O$o"; bad=1; }; done; done
 for f in tests/loops/*.c; do n=${f:t:r}; clang -w -O0 -ffp-contract=off -fno-strict-aliasing $f -o build/t/c || { print "FAIL $n (clang)"; bad=1; continue; }
   for o in 1 2 3; do ./rabbit++ -w -O$o -ffp-contract=off -fno-strict-aliasing $f -o build/t/r && cmp -s <(build/t/c) <(build/t/r) && print "ok   $n -O$o" || { print "FAIL $n -O$o"; bad=1; }; done; done
-for f in tests/fma/*.c; do n=${f:t:r}; clang -w -O0 -fno-strict-aliasing $f -o build/t/c || { print "FAIL $n (clang)"; bad=1; continue; }
+for f in tests/fma/*.c*; do n=${f:t:r}; clang -w -O0 -fno-strict-aliasing $f -o build/t/c || { print "FAIL $n (clang)"; bad=1; continue; }
   for o in 0 1 2 3; do ./rabbit++ -w -O$o -fno-strict-aliasing $f -o build/t/r && cmp -s <(build/t/c) <(build/t/r) && print "ok   $n -O$o" || { print "FAIL $n -O$o"; bad=1; }; done; done
 exit $bad

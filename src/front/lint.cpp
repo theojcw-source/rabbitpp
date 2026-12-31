@@ -57,7 +57,7 @@ void Parser::check_enum_conv(Expr* e, Type* to) {
             || !((e->kind == ExprKind::Int && !e->var) || e->kind == ExprKind::Float)))
         return;
     Type* f = Types::unqual(e->ty);
-    if (f == t || !(f->is_arith() || f->is_enum)) return;
+    if (f == t || !(f->is_arith() || f->is_enum || is_rt_scalar(f))) return;
     diag_kind(DiagKind::FailedConversion, {{DiagEntity::Type, f}, {DiagEntity::Type, t}});
     fatal_printf(
         e->loc, d->scoped ? "cannot convert '%s' to '%s'" : "invalid conversion from '%s' to '%s'",

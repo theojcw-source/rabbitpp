@@ -107,7 +107,6 @@ enum WarnGroups : u16 {
     X(PackedBitfieldLayout, "packed-bitfield-layout", WDefault) \
     X(InvalidNumberLiteral, "invalid-number-literal", WDefault) \
     X(InvalidPaste, "invalid-paste", WDefault) \
-    X(SwitchNonInteger, "switch-non-integer", WDefault) \
     X(ReadOnlyAssignment, "read-only-assignment", WDefault) \
     X(RvalueRefToLvalue, "rvalue-reference-to-lvalue", WDefault) \
     X(ReorderInitList, "reorder-init-list", WDefault) \

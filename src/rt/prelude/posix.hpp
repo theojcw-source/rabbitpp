@@ -411,7 +411,7 @@ int __ftl_glob_in(const char* pat, unsigned long n, int flags, int (*errfunc)(co
   return r;
 }
 int __ftl_glob_cmp(const void* a, const void* b) { return strcoll(*(char* const*)a, *(char* const*)b); }
-int glob(const char* pattern, int flags, int (*errfunc)(const char*, int), glob_t* g) {
+int __ftl_glob_run(const char* pattern, int flags, int (*errfunc)(const char*, int), glob_t* g) {
   if (!pattern || (flags & ~0x7eff)) {
     errno = 22;
     return -1;
@@ -511,6 +511,19 @@ int glob(const char* pattern, int flags, int (*errfunc)(const char*, int), glob_
   g->gl_flags = flags | (magchar ? 256 : 0);
   return 0;
 }
+int glob(const char* pattern, int flags, int (*errfunc)(const char*, int), glob_t* g) {
+  if (!pattern || (flags & 64) || !strstr(pattern, "\\/")) return __ftl_glob_run(pattern, flags, errfunc, g);
+  char *clean = strdup(pattern), *d = clean;
+  for (const char* p = pattern; *p; p++) {
+    if (*p == '\\' && p[1] == '/') continue;
+    if (*p == '\\' && p[1]) *d++ = *p++;
+    *d++ = *p;
+  }
+  *d = 0;
+  int r = __ftl_glob_run(clean, flags, errfunc, g);
+  free(clean);
+  return r;
+}
 void globfree(glob_t* g) {
   if (g->gl_pathv) {
     for (unsigned long i = 0; i < g->gl_pathc; i++) free(g->gl_pathv[g->gl_offs + i]);
@@ -540,7 +553,8 @@ int __ftl_ftw_walk(struct __ftl_ftw* w, unsigned long len, int base, int level) 
   struct stat st;
   int phys = w->flags & 1, type = 0, r;
   if ((phys ? lstat(w->path, &st) : stat(w->path, &st)) < 0) {
-    if (!phys && lstat(w->path, &st) == 0 && S_ISLNK(st.st_mode)) type = 6;
+    if (errno == 40) return -1;
+    if (!phys && lstat(w->path, &st) == 0 && S_ISLNK(st.st_mode)) type = w->nfn ? 6 : 3;
     else if (level == 0) return -1;
     else type = 3;
   } else if (S_ISDIR(st.st_mode)) type = 1;
@@ -697,6 +711,7 @@ int tcgetsid(int fd) {
   int sid;
   return ioctl(fd, 0x5429, (long)&sid) < 0 ? -1 : sid;
 }
+//@section-cr termios.h stdlib.h cstdlib
 int posix_openpt(int flags) { return open("/dev/ptmx", flags); }
 int grantpt(int fd) {
   int n;
@@ -727,6 +742,15 @@ char* ptsname(int fd) {
   static char buf[32];
   return ptsname_r(fd, buf, sizeof buf) ? 0 : buf;
 }
+//@section-cr netinet/in.h arpa/inet.h net/route.h netdb.h netinet/icmp6.h netinet/igmp.h netinet/ip.h netinet/ip6.h netinet/ip_icmp.h resolv.h
+struct ip_mreqn { struct in_addr imr_multiaddr, imr_address; int imr_ifindex; };
+#if defined(__APPLE__)
+struct ip_mreq_source { struct in_addr imr_multiaddr, imr_sourceaddr, imr_interface; };
+#else
+struct ip_mreq_source { struct in_addr imr_multiaddr, imr_interface, imr_sourceaddr; };
+#endif
+struct group_req { unsigned int gr_interface; struct sockaddr_storage gr_group; };
+struct group_source_req { unsigned int gsr_interface; struct sockaddr_storage gsr_group, gsr_source; };
 //@section-cr netdb.h libintl.h
 struct protoent { char* p_name; char** p_aliases; int p_proto; };
 struct servent { char* s_name; char** s_aliases; int s_port; char* s_proto; };
@@ -739,18 +763,42 @@ struct protoent* getprotobyname(const char* name) {
     if (!strcmp(name, names[i])) return p.p_name = (char*)names[i], p.p_aliases = none, p.p_proto = nums[i], &p;
   return 0;
 }
-struct servent* getservbyname(const char* name, const char* proto) {
-  static const char* names[] = {"ftp", "ssh", "telnet", "smtp", "domain", "http", "pop3", "https"};
-  static const int ports[] = {21, 22, 23, 25, 53, 80, 110, 443};
+int __ftl_find_service(const char* name, int port, const char* proto, char* name_out, char* proto_out);
+static struct servent* __ftl_getserv(const char* name, int port, const char* proto) {
+  static char official[64], with[16];
   static char* none[1];
   static struct servent s;
-  for (int i = 0; i < 8; i++)
-    if (!strcmp(name, names[i])
-        && (!proto || !strcmp(proto, "tcp") || (!strcmp(proto, "udp") && (i == 4 || i == 7)))) {
-      s.s_name = (char*)names[i], s.s_aliases = none, s.s_port = htons((unsigned short)ports[i]);
-      return s.s_proto = (char*)(proto && *proto == 'u' ? "udp" : "tcp"), &s;
-    }
+  int p = __ftl_find_service(name, port, proto, official, with);
+  if (p < 0) return 0;
+  s.s_name = official, s.s_aliases = none, s.s_port = htons((unsigned short)p), s.s_proto = with;
+  return &s;
+}
+struct servent* getservbyname(const char* name, const char* proto) { return __ftl_getserv(name, 0, proto); }
+struct servent* getservbyport(int port, const char* proto) {
+  static const char* names[] = {"ftp", "ssh", "telnet", "smtp", "domain", "http", "pop3", "https"};
+  for (int i = 0; i < 8; i++) {
+    struct servent* s = getservbyname(names[i], proto);
+    if (s && s->s_port == port) return s;
+  }
   return 0;
+}
+static int __ftl_servent_r(const struct servent* s, struct servent* out, char* buf, unsigned long n, struct servent** res) {
+  *res = 0;
+  if (!s) return 0;
+  unsigned long a = strlen(s->s_name) + 1, b = strlen(s->s_proto) + 1, pad = -(unsigned long)buf & 7;
+  if (n < pad + sizeof(char*) + a + b) return 34;
+  char** none = (char**)(buf + pad);
+  *none = 0;
+  char* text = (char*)(none + 1);
+  out->s_name = (char*)memcpy(text, s->s_name, a), out->s_proto = (char*)memcpy(text + a, s->s_proto, b);
+  out->s_aliases = none, out->s_port = s->s_port, *res = out;
+  return 0;
+}
+int getservbyname_r(const char* name, const char* proto, struct servent* out, char* buf, unsigned long n, struct servent** res) {
+  return __ftl_servent_r(getservbyname(name, proto), out, buf, n, res);
+}
+int getservbyport_r(int port, const char* proto, struct servent* out, char* buf, unsigned long n, struct servent** res) {
+  return __ftl_servent_r(getservbyport(port, proto), out, buf, n, res);
 }
 void endprotoent(void) {}
 void endservent(void) {}
@@ -786,6 +834,7 @@ template <int S> struct __ftl_vmask { using type = long; };
 template <> struct __ftl_vmask<1> { using type = signed char; };
 template <> struct __ftl_vmask<2> { using type = short; };
 template <> struct __ftl_vmask<4> { using type = int; };
+template <> struct __ftl_vmask<16> { using type = __int128; };
 #define __FTL_VLOOP(R, expr)                                                                               \
   R r;                                                                                                     \
   for (int i = 0; i < __n; ++i) r.__ftl_vg[i] = expr;                                                       \
@@ -800,6 +849,10 @@ template <> struct __ftl_vmask<4> { using type = int; };
   friend __m operator op(const __ftl_gvec& a, const __ftl_gvec& b) { return __builtin_ftl_gvop(n, a, b); } \
   friend __m operator op(const __ftl_gvec& a, T b) { return __builtin_ftl_gvop(n, a, b); }                 \
   friend __m operator op(T a, const __ftl_gvec& b) { return __builtin_ftl_gvop(n, a, b); }
+template <class T> constexpr bool __ftl_vfp = (T)0.5 != 0;
+template <> constexpr bool __ftl_vfp<__int128> = false;
+template <> constexpr bool __ftl_vfp<unsigned __int128> = false;
+template <> constexpr bool __ftl_vfp<long double> = true;
 template <class T, int B> struct __ftl_gvec {
   static constexpr int __n = B / (int)sizeof(T);
   using __m = __ftl_gvec<typename __ftl_vmask<sizeof(T)>::type, B>;
@@ -807,7 +860,7 @@ template <class T, int B> struct __ftl_gvec {
   T& operator[](long i) { return __ftl_vg[i]; }
   const T& operator[](long i) const { return __ftl_vg[i]; }
   template <class U> operator __ftl_gvec<U, B>() const { return __builtin_bit_cast(__ftl_gvec<U, B>, *this); }
-  static constexpr bool __fp = (T)0.5 != 0;
+  static constexpr bool __fp = __ftl_vfp<T>;
   static __ftl_gvec __splat(T x) {
     __ftl_gvec r;
     for (int i = 0; i < __n; ++i) r.__ftl_vg[i] = x;

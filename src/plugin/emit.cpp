@@ -137,6 +137,7 @@ bool read_manifest(const String& file, Vec<Entry>& entries) {
 void run_emitters(const Vec<const Plugin*>& emitters, const Program& p, Vec<Emitted>& out) {
     for (const Plugin* pl : emitters) {
         Files f;
+        f.plugin = pl;
         pl->emit(p, f);
         for (Message& m : f.messages)
             if (m.severity != Severity::Note)

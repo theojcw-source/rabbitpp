@@ -203,6 +203,8 @@ class Asm {
             last_abs_rip = rip_rel && x == NoReg;
             if (last_abs_rip) {
                 out[n++] = u8(0x05 | r3);
+            } else if (m.scale == 1 && x >= 0 && x < 8 && x != RSP) {
+                out[n++] = u8(0x80 | r3 | x);
             } else {
                 out[n++] = u8(0x04 | r3);
                 out[n++] = x == NoReg ? u8{0x25} : u8(sc(m.scale) << 6 | (x & 7) << 3 | 5);
@@ -295,7 +297,10 @@ class Asm {
     void movzx8(Reg d, Reg s) { rr({0x0F, 0xB6}, d, s, false, true); }
     void movsx16(Reg d, Reg s, bool w = false) { rr({0x0F, 0xBF}, d, s, w); }
     void movzx16(Reg d, Reg s) { rr({0x0F, 0xB7}, d, s, false); }
-    void movsxd(Reg d, Reg s) { rr({0x63}, d, s, true); }
+    void movsxd(Reg d, Reg s) {
+        if (d == RAX && s == RAX) byte(0x48), byte(0x98);
+        else rr({0x63}, d, s, true);
+    }
     void load_ext(Reg d, const Mem& m, int size, bool sign, bool w) {
         switch (size) {
             case 1: rm({0x0F, u8(sign ? 0xBE : 0xB6)}, d, m, w && sign); break;

@@ -5,10 +5,14 @@
 template <long A, long B> struct __ftl_rgcd { static constexpr long value = __ftl_rgcd<B, A % B>::value; };
 template <long A> struct __ftl_rgcd<A, 0> { static constexpr long value = A < 0 ? -A : A; };
 template <long N, long D = 1> struct ratio {
+  static_assert(D != 0 && N >= -__LONG_MAX__ && D >= -__LONG_MAX__, "ratio: zero denominator or value out of range");
   static constexpr long num = (D < 0 ? -N : N) / __ftl_rgcd<N, D>::value;
   static constexpr long den = (D < 0 ? -D : D) / __ftl_rgcd<N, D>::value;
   using type = ratio<(D < 0 ? -N : N) / __ftl_rgcd<N, D>::value, (D < 0 ? -D : D) / __ftl_rgcd<N, D>::value>;
 };
+template <class T> constexpr bool __ftl_is_ratio = false;
+template <long N, long D> constexpr bool __ftl_is_ratio<ratio<N, D>> = true;
+template <class T> concept __ftl_ratio = __ftl_is_ratio<T>;
 typedef ratio<1, 1000000000> nano;
 typedef ratio<1, 1000000> micro;
 typedef ratio<1, 1000> milli;
@@ -25,14 +29,14 @@ typedef ratio<1, 1000000000000> pico;
 typedef ratio<1000000000000, 1> tera;
 typedef ratio<1000000000000000, 1> peta;
 typedef ratio<1000000000000000000, 1> exa;
-template <class A, class B, long G = __ftl_rgcd<A::den, B::den>::value>
+template <__ftl_ratio A, __ftl_ratio B, long G = __ftl_rgcd<A::den, B::den>::value>
 using ratio_add = typename ratio<A::num * (B::den / G) + B::num * (A::den / G), A::den / G * B::den>::type;
-template <class A, class B> using ratio_subtract = ratio_add<A, ratio<-B::num, B::den>>;
-template <class A, class B, long G = __ftl_rgcd<A::num, B::den>::value, long H = __ftl_rgcd<B::num, A::den>::value>
+template <__ftl_ratio A, __ftl_ratio B> using ratio_subtract = ratio_add<A, ratio<-B::num, B::den>>;
+template <__ftl_ratio A, __ftl_ratio B, long G = __ftl_rgcd<A::num, B::den>::value, long H = __ftl_rgcd<B::num, A::den>::value>
 using ratio_multiply = typename ratio<A::num / G * (B::num / H), A::den / H * (B::den / G)>::type;
-template <class A, class B> using ratio_divide = ratio_multiply<A, ratio<B::den, B::num>>;
-template <class A, class B> constexpr bool ratio_equal_v = (A::num == B::num) && (A::den == B::den);
-template <class A, class B> constexpr bool ratio_less_v = (__int128)A::num * B::den < (__int128)B::num * A::den;
+template <__ftl_ratio A, __ftl_ratio B> using ratio_divide = ratio_multiply<A, ratio<B::den, B::num>>;
+template <__ftl_ratio A, __ftl_ratio B> constexpr bool ratio_equal_v = (A::num == B::num) && (A::den == B::den);
+template <__ftl_ratio A, __ftl_ratio B> constexpr bool ratio_less_v = (__int128)A::num * B::den < (__int128)B::num * A::den;
 template <class A, class B> constexpr bool ratio_not_equal_v = !ratio_equal_v<A, B>;
 template <class A, class B> constexpr bool ratio_less_equal_v = !ratio_less_v<B, A>;
 template <class A, class B> constexpr bool ratio_greater_v = ratio_less_v<B, A>;
@@ -78,8 +82,10 @@ template <class T> struct __ftl_is_duration : false_type {};
 template <class R, class P> struct __ftl_is_duration<duration<R, P>> : true_type {};
 template <class Rep, class P = ratio<1>> struct duration {
   using __ftl_lazy_members = void;
+  static_assert(!__ftl_is_duration<Rep>::value, "duration: Rep cannot be a duration");
+  static_assert(__ftl_is_ratio<P> && P::num > 0, "duration: Period must be a positive std::ratio");
   typedef Rep rep;
-  typedef P period;
+  typedef typename P::type period;
   template <class D2> using __ftl_dur_common = duration<common_type_t<Rep, typename D2::rep>,
       typename ratio<__ftl_gcd_c(P::num, D2::period::num), P::den / __ftl_gcd_c(P::den, D2::period::den) * D2::period::den>::type>;
   Rep __r;
@@ -221,7 +227,7 @@ auto operator<=>(const duration<R1, P1>& a, const duration<R2, P2>& b) {
 template <class R2, class R, class P> requires(is_convertible_v<const R2&, common_type_t<R, R2>>) auto operator*(const R2& k, const duration<R, P>& d) {
   return d * k;
 }
-template <class R, class P> duration<R, P> abs(const duration<R, P>& d) { return d.__r < 0 ? duration<R, P>(-d.__r) : d; }
+template <class R, class P> requires(numeric_limits<R>::is_signed) duration<R, P> abs(const duration<R, P>& d) { return d.__r < 0 ? duration<R, P>(-d.__r) : d; }
 template <class R> struct treat_as_floating_point : is_floating_point<R> {};
 template <class R> constexpr bool treat_as_floating_point_v = treat_as_floating_point<R>::value;
 typedef duration<long, nano> nanoseconds;
@@ -234,20 +240,20 @@ typedef duration<long, ratio<86400>> days;
 typedef duration<long, ratio<604800>> weeks;
 typedef duration<long, ratio<2629746>> months;
 typedef duration<long, ratio<31556952>> years;
-template <class D, class R, class P> D duration_cast(const duration<R, P>& d) {
+template <class D, class R, class P> requires __ftl_is_duration<D>::value D duration_cast(const duration<R, P>& d) {
   return D(__ftl_dconv<typename D::rep, typename D::period, R, P>(d.__r));
 }
-template <class D, class R, class P> D floor(const duration<R, P>& d) {
+template <class D, class R, class P> requires __ftl_is_duration<D>::value D floor(const duration<R, P>& d) {
   D t = duration_cast<D>(d);
   if (d < t) t.__r -= 1;
   return t;
 }
-template <class D, class R, class P> D ceil(const duration<R, P>& d) {
+template <class D, class R, class P> requires __ftl_is_duration<D>::value D ceil(const duration<R, P>& d) {
   D t = duration_cast<D>(d);
   if (t < d) t.__r += 1;
   return t;
 }
-template <class D, class R, class P> D round(const duration<R, P>& d) {
+template <class D, class R, class P> requires __ftl_is_duration<D>::value D round(const duration<R, P>& d) {
   D lo = floor<D>(d);
   D hi = lo;
   hi.__r += 1;
@@ -316,11 +322,23 @@ template <class R, class P> string __ftl_dur_text(const chrono::duration<R, P>& 
   t.resize(n);
   return t + chrono::duration<R, P>::__ftl_unit();
 }
+template <class R> constexpr bool __ftl_dur_num = is_arithmetic_v<R> && sizeof(R) > 1 && !is_same_v<R, wchar_t>;
+template <class C, class Tr, class R, class P>
+basic_string<C, Tr> __ftl_dur_str(basic_ostream<C, Tr>& os, const chrono::duration<R, P>& d) {
+  basic_ostringstream<C, Tr> s;
+  s.flags(os.flags()), s.imbue(os.getloc()), s.precision(os.precision());
+  if constexpr (is_integral_v<R>) s << +d.__r;
+  else s << d.__r;
+  s << chrono::duration<R, P>::__ftl_unit().c_str();
+  return s.str();
+}
 template <class Tr, class R, class P>
 basic_ostream<char, Tr>& operator<<(basic_ostream<char, Tr>& os, const chrono::duration<R, P>& d) {
-  if (os.width() != 0) return os << __ftl_dur_text(d, os.flags(), os.precision());
-  if constexpr (is_integral_v<R>)
-    return os << +d.__r << chrono::duration<R, P>::__ftl_unit();
+  if (os.width() != 0) {
+    if constexpr (__ftl_dur_num<R>) return os << __ftl_dur_text(d, os.flags(), os.precision());
+    else return os << __ftl_dur_str(os, d);
+  }
+  if constexpr (is_integral_v<R>) return os << +d.__r << chrono::duration<R, P>::__ftl_unit();
   else return os << d.__r << chrono::duration<R, P>::__ftl_unit();
 }
 }
@@ -347,8 +365,8 @@ template <class Clock, class Dur> struct time_point {
   time_point() : __d(Dur::zero()) {}
   explicit time_point(const Dur& d) : __d(d) {}
   template <class D2> requires is_convertible_v<D2, Dur> time_point(const time_point<Clock, D2>& o) : __d(o.__d) {}
-  static time_point min() noexcept { return time_point(Dur(numeric_limits<rep>::lowest())); }
-  static time_point max() noexcept { return time_point(Dur(numeric_limits<rep>::max())); }
+  static time_point min() noexcept { return time_point(Dur::min()); }
+  static time_point max() noexcept { return time_point(Dur::max()); }
   Dur time_since_epoch() const { return __d; }
   time_point& operator+=(const Dur& d) { __d += d; return *this; }
   time_point& operator-=(const Dur& d) { __d -= d; return *this; }
@@ -399,13 +417,13 @@ template <class C, class D1, class D2> bool operator>(const time_point<C, D1>& a
 template <class C, class D1, class D2> bool operator<=(const time_point<C, D1>& a, const time_point<C, D2>& b) { return a.__d <= b.__d; }
 template <class C, class D1, class D2> bool operator>=(const time_point<C, D1>& a, const time_point<C, D2>& b) { return a.__d >= b.__d; }
 template <class D> using file_time = time_point<file_clock, D>;
-template <class D, class C, class D1> auto floor(const time_point<C, D1>& t) {
+template <class D, class C, class D1> requires __ftl_is_duration<D>::value auto floor(const time_point<C, D1>& t) {
   return time_point<C, D>(floor<D>(t.__d));
 }
-template <class D, class C, class D1> auto ceil(const time_point<C, D1>& t) {
+template <class D, class C, class D1> requires __ftl_is_duration<D>::value auto ceil(const time_point<C, D1>& t) {
   return time_point<C, D>(ceil<D>(t.__d));
 }
-template <class D, class C, class D1> auto round(const time_point<C, D1>& t) {
+template <class D, class C, class D1> requires __ftl_is_duration<D>::value auto round(const time_point<C, D1>& t) {
   return time_point<C, D>(round<D>(t.__d));
 }
 template <class D, class C, class D1> time_point<C, D> time_point_cast(const time_point<C, D1>& t) {
@@ -1200,7 +1218,10 @@ template <class Tr, class D, class TZ> basic_ostream<char, Tr>& operator<<(basic
 }
 }
 struct __ftl_chrono_t {
-  long y = -1, m = -1, d = -1, wd = -1, yday = -1, h = -1, mi = -1, sec = -1, sub = 0;
+  bool yset = false, centset = false;
+  long sunw = -1, monw = -1;
+  const char* zone = "UTC";
+  long y = -32768, m = -1, d = -1, wd = -1, yday = -1, h = -1, mi = -1, sec = -1, sub = 0;
   long cent = -1, yy = -1;
   long isoy = -1, isow = -1;
   int subw = 0;
@@ -1240,7 +1261,10 @@ template <class D> __ftl_chrono_t __ftl_chrono_parts(const chrono::time_point<ch
   return c;
 }
 template <class C, class D> __ftl_chrono_t __ftl_chrono_parts(const chrono::time_point<C, D>& t) requires requires { __ftl_as_sys(t); } {
-  return __ftl_chrono_parts(__ftl_as_sys(t));
+  __ftl_chrono_t c = __ftl_chrono_parts(__ftl_as_sys(t));
+  if constexpr (is_same_v<C, chrono::tai_clock>) c.zone = "TAI";
+  else if constexpr (is_same_v<C, chrono::gps_clock>) c.zone = "GPS";
+  return c;
 }
 template <class D> __ftl_chrono_t __ftl_chrono_parts(const chrono::utc_time<D>& t) {
   bool leap = chrono::get_leap_second_info(t).is_leap_second;
@@ -1376,7 +1400,7 @@ inline void __ftl_chrono_format(const __ftl_chrono_t& c, const char* p, const ch
     out += b;
   };
   auto name = [&](const char* const* t, long i, long n, bool abbr) {
-    if (i < 0 || i >= n) out += '?';
+    if (i < 0 || i >= n) throw format_error("format error: format argument does not contain the information required by the chrono-specs");
     else if (abbr) out.append(t[i], 3);
     else out += t[i];
   };
@@ -1431,7 +1455,7 @@ inline void __ftl_chrono_format(const __ftl_chrono_t& c, const char* p, const ch
       case 'X': sub("%H:%M:"), num(c.sec, 2); break;
       case 'r': sub("%I:%M:"), num(c.sec, 2), sub(" %p"); break;
       case 'c': sub("%a %b %e %H:%M:"), num(c.sec, 2), sub(" %Y"); break;
-      case 'Z': out += "UTC"; break;
+      case 'Z': out += c.zone; break;
       case 'z': out += mod ? "+00:00" : "+0000"; break;
       case 'n': out += '\n'; break;
       case 't': out += '\t'; break;
@@ -1440,22 +1464,41 @@ inline void __ftl_chrono_format(const __ftl_chrono_t& c, const char* p, const ch
   }
 }
 //@section chrono
+struct locale;
+template <class C> struct numpunct;
+template <class F> const F& use_facet(const locale& l);
+template <class S, class C = typename S::char_type> int __ftl_chrono_point(S& is) {
+  if constexpr (requires { sizeof(numpunct<C>); }) {
+    const auto l = is.getloc();
+    if (l.__r) return use_facet<numpunct<C>>(l).decimal_point() & (sizeof(C) == 1 ? 255 : -1);
+  }
+  return '.';
+}
 template <class S>
 bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, int frac, long& off, string* abbrev) {
   const char* const *days = __ftl_wday_name, *const *months = __ftl_mon_name;
+  int w = 0, got = 0;
   auto num = [&](int maxd, long& out) {
     long v = 0;
     int n = 0;
     while (n < maxd && is.peek() >= '0' && is.peek() <= '9') v = v * 10 + (is.get() - '0'), ++n;
-    out = v;
+    out = v, got = n;
     return n > 0;
+  };
+  auto unsigned_num = [&](int d, long& out) {
+    if (is.peek() == '-' || is.peek() == '+') is.get();
+    return num(w ? w : d, out);
   };
   auto name = [&](const char* const* t, int cnt, long& out) {
     string w;
-    while (isalpha(is.peek())) w += (char)tolower(is.get());
-    for (int i = 0; i < cnt; ++i)
-      if (!strcasecmp(w.c_str(), t[i]) || (w.size() == 3 && !strncasecmp(w.c_str(), t[i], 3))) return out = i, true;
-    return false;
+    auto find = [&](bool part) {
+      for (out = 0; out < cnt; ++out)
+        if (!strncasecmp(w.c_str(), t[out], w.size()) && (part || w.size() == 3 || !t[out][w.size()])) return true;
+      return false;
+    };
+    for (; isalpha(is.peek()); is.get())
+      if (w += (char)is.peek(); !find(true)) { w.pop_back(); break; }
+    return find(false);
   };
   auto sub = [&](const char* f) { return __ftl_chrono_parse(is, f, f + strlen(f), c, frac, off, abbrev); };
   for (; p != e; ++p) {
@@ -1468,7 +1511,7 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
       is.get();
       continue;
     }
-    int w = 0;
+    w = 0;
     while (p + 2 != e && p[1] >= '0' && p[1] <= '9') w = w * 10 + (*++p - '0');
     char k = *++p, mod = 0;
     if ((k == 'E' || k == 'O') && p + 1 != e) mod = k, k = *++p;
@@ -1476,9 +1519,9 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
     long v = 0;
     bool ok = true;
     switch (k) {
-      case 'Y': ok = num(W(4), v), c.y = v; break;
-      case 'y': ok = num(W(2), v), c.yy = v, c.y = v + (v < 69 ? 2000 : 1900); break;
-      case 'C': ok = num(W(2), v), c.cent = v; break;
+      case 'Y': ok = c.yset = num(W(4), c.y); break;
+      case 'y': ok = num(W(2), v), c.yy = v, c.y = v + (v < 69 ? 2000 : 1900), c.yset = true; break;
+      case 'C': ok = c.centset = unsigned_num(2, c.cent); break;
       case 'm': ok = num(W(2), v) && v >= 1 && v <= 12, c.m = v; break;
       case 'd': case 'e': ok = num(W(2), v) && v >= 1 && v <= 31, c.d = v; break;
       case 'j': ok = num(W(3), v), c.yday = v; break;
@@ -1486,13 +1529,16 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
       case 'w': ok = num(W(1), v) && v <= 6, c.wd = v; break;
       case 'G': ok = num(W(4), v), c.isoy = v; break;
       case 'g': ok = num(W(2), v), c.isoy = v + (v < 69 ? 2000 : 1900); break;
+      case 'U': ok = num(W(2), v) && v <= 53, c.sunw = v; break;
+      case 'W': ok = num(W(2), v) && v <= 53, c.monw = v; break;
       case 'V': ok = num(W(2), v) && v >= 1 && v <= 53, c.isow = v; break;
       case 'H': ok = num(W(2), v) && v <= 23, c.h = v; break;
       case 'I': ok = num(W(2), v) && v >= 1 && v <= 12, c.h = (c.h >= 12 ? 12 : 0) + v % 12; break;
       case 'M': ok = num(W(2), v) && v <= 59, c.mi = v; break;
       case 'S':
         ok = num(W(2), v) && v <= 60, c.sec = v;
-        if (ok && frac && is.peek() == '.') {
+        if (w && frac) frac = got < w ? w - got - 1 : 0;
+        if (ok && frac && is.peek() == __ftl_chrono_point(is)) {
           is.get();
           long scale = 100000000;
           for (c.sub = 0; frac-- && is.peek() >= '0' && is.peek() <= '9'; scale /= 10) c.sub += (is.get() - '0') * scale;
@@ -1508,7 +1554,8 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
       }
       case 'b': case 'B': case 'h': ok = name(months, 12, v), c.m = v + 1; break;
       case 'a': case 'A': ok = name(days, 7, v), c.wd = v; break;
-      case 'F': if (is.peek() == '-' || is.peek() == '+') is.get(); ok = sub("%Y-%m-%d"); break;
+      case 'F': ok = c.yset = unsigned_num(4, c.y); ok = ok && sub("-%m-%d"); break;
+      case 'c': ok = sub("%a %b %e %H:%M:%S %Y"); break;
       case 'D': case 'x': ok = sub("%m/%d/%y"); break;
       case 'T': case 'X': ok = sub("%H:%M:%S"); break;
       case 'r': ok = sub("%I:%M:%S %p"); break;
@@ -1516,11 +1563,10 @@ bool __ftl_chrono_parse(S& is, const char* p, const char* e, __ftl_chrono_t& c, 
       case 'z': {
         bool neg = is.peek() == '-';
         long hh = 0, mm = 0;
-        if (!neg && is.peek() != '+') return false;
-        is.get();
+        if (neg || is.peek() == '+') is.get();
         ok = num(2, hh);
         if (!mod) num(2, mm);
-        else if (is.peek() == ':') is.get(), ok = ok && num(2, mm);
+        else if (!is.eof() && is.peek() == ':') is.get(), ok = ok && num(2, mm);
         off = (neg ? -1 : 1) * (hh * 60 + mm);
         break;
       }
@@ -1546,14 +1592,20 @@ inline long __ftl_iso_week1(long y) {
   return j4 - ((j4 + 3) % 7 + 7) % 7;
 }
 inline bool __ftl_parsed_days(const __ftl_chrono_t& c, long& out) {
-  if (c.y != -1 && c.m >= 0 && c.d >= 0) {
+  if (c.y != -32768 && c.m >= 0 && c.d >= 0) {
     year_month_day d(year((int)c.y), month((unsigned)c.m), day((unsigned)c.d));
     if (!d.ok()) return false;
     out = sys_days(d).__d.count();
-  } else if (c.y != -1 && c.yday >= 1 && c.yday <= 366) {
+  } else if (c.y != -32768 && c.yday >= 1 && c.yday <= 366) {
     year_month_day j(year((int)c.y), month(1), day(1));
     out = sys_days(j).__d.count() + c.yday - 1;
     if (c.yday > (j.year().is_leap() ? 366 : 365)) return false;
+  } else if (c.yset && c.wd >= 0 && (c.sunw >= 0 || c.monw >= 0)) {
+    const sys_days j = year_month_day(year((int)c.y), month(1), day(1));
+    const long mon = c.sunw < 0, first = (7 + mon - (long)weekday(j).c_encoding()) % 7;
+    const long n = first + ((mon ? c.monw : c.sunw) - 1) * 7 + (c.wd + 7 - mon) % 7;
+    if (n < 0 || n > 364 + year((int)c.y).is_leap()) return false;
+    out = j.__d.count() + n;
   } else if (c.isoy != -1 && c.isow >= 1 && c.wd >= 0) {
     out = __ftl_iso_week1(c.isoy) + (c.isow - 1) * 7 + (c.wd + 6) % 7;
     if (c.isow == 53 && __ftl_iso_week1(c.isoy + 1) <= out) return false;
@@ -1587,11 +1639,11 @@ template <class R, class P> bool __ftl_parse_store(const __ftl_chrono_t& c, long
   x = duration_cast<duration<R, P>>(seconds(__ftl_parsed_secs(c) + (c.yday < 0 ? 0 : c.yday * 86400))) + duration_cast<duration<R, P>>(nanoseconds(c.sub));
   return true;
 }
-inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, year& x) { return c.y != -1 && (x = year((int)c.y), true); }
+inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, year& x) { return c.y != -32768 && (x = year((int)c.y), true); }
 inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, month& x) { return c.m >= 0 && (x = month((unsigned)c.m), true); }
 inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, day& x) { return c.d >= 0 && (x = day((unsigned)c.d), true); }
 inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, weekday& x) { return c.wd >= 0 && (x = weekday((unsigned)c.wd), true); }
-inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, year_month& x) { return c.y != -1 && c.m >= 0 && (x = year_month(year((int)c.y), month((unsigned)c.m)), true); }
+inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, year_month& x) { return c.y != -32768 && c.m >= 0 && (x = year_month(year((int)c.y), month((unsigned)c.m)), true); }
 inline bool __ftl_parse_store(const __ftl_chrono_t& c, long, month_day& x) {
   return c.m >= 0 && c.d >= 0 && month_day(month((unsigned)c.m), day((unsigned)c.d)).ok()
       && (x = month_day(month((unsigned)c.m), day((unsigned)c.d)), true);
@@ -1605,10 +1657,9 @@ template <class S, class T> bool __ftl_chrono_read(S& is, const char* f, T& x, s
     frac = (int)hh_mm_ss<duration<typename T::rep, typename T::period>>::fractional_width;
     if (!frac && treat_as_floating_point_v<typename T::rep>) frac = -1;
   }
-  if (!__ftl_chrono_parse(is, f, f + strlen(f), c, frac, off, &ab)
-      || (c.cent >= 0 && (c.y = c.cent * 100 + (c.yy < 0 ? 0 : c.yy), false))
-      || !__ftl_parse_store(c, off, x))
-    return false;
+  if (!__ftl_chrono_parse(is, f, f + strlen(f), c, frac, off, &ab)) return false;
+  if (c.centset && c.yy >= 0) c.y = c.cent * 100 + c.yy, c.yset = true;
+  if (!__ftl_parse_store(c, off, x)) return false;
   if (abbrev) *abbrev = ab;
   if (offset) *offset = minutes(off);
   return true;

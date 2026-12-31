@@ -1,7 +1,7 @@
 # Defects of FTLC 0.4.28 found on the way
 
 Each has a small program in [tests/upstream-bugs](../tests/upstream-bugs). All were seen on arm64 macOS with the 0.4.28
-sources, and clang takes all of them. FTLC 0.5.4 still has all seven.
+sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5, and still has 2, 3, 6 and 7.
 
 | Program | What FTLC 0.4.28 does | Expected |
 |---|---|---|

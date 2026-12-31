@@ -214,7 +214,7 @@ class SmallVec {
         n_ = 0;
         resize(k, v);
     }
-    template <typename It>
+    template <std::forward_iterator It>
     [[gnu::always_inline]] void assign(It first, It last) {
         usize k = usize(std::distance(first, last));
         n_ = 0;
@@ -387,6 +387,11 @@ class ThinVec {
     }
     template <std::input_iterator It>
     T* insert(const T* pos, It first, It last) {
+        if constexpr (!std::forward_iterator<It>) {
+            ThinVec t;
+            for (; first != last; ++first) t.push_back(*first);
+            return insert(pos, t.begin(), t.end());
+        }
         usize k = usize(std::distance(first, last));
         if (!k) return data() + (pos - data());
         T *p = open(pos, k), *d = p;

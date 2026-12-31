@@ -90,6 +90,7 @@ int __darwin_pthread_create(long*, const long*, long, void*); _Noreturn void __d
 long __darwin_pthread_from_mach_thread_np(unsigned); unsigned long __darwin_pthread_get_stacksize_np(long);
 void* __darwin_pthread_get_stackaddr_np(long); int __darwin_pthread_getname_np(long, char*, unsigned long);
 int __darwin_pthread_key_create(unsigned long*, void*); int __darwin_pthread_kill(long, int);
+int __darwin_backtrace(void**, int); char** __darwin_backtrace_symbols(void* const*, int); void __darwin_free(void*);
 unsigned __darwin_pthread_mach_thread_np(long); int __darwin_pthread_main_np(void);
 int __darwin_pthread_threadid_np(long, unsigned long*); int __darwin_kqueue(void);
 int __darwin_pthread_set_qos_class_self_np(unsigned, int); int __darwin_sysctl(int*, unsigned, void*, unsigned long*, void*, unsigned long);
@@ -167,6 +168,8 @@ static const signed char __ftl_mac_limits[10] = {0, 1, 2, 3, 4, 5, 7, 8, 6, 5};
 static const short __ftl_mac_so[][2] = {{1, 1}, {2, 4}, {3, 0x1008}, {4, 0x1007}, {5, 0x10}, {6, 0x20}, {7, 0x1001},
   {8, 0x1002}, {9, 8}, {10, 0x100}, {13, 0x1080}, {15, 0x200}, {18, 0x1004}, {19, 0x1003}, {20, 0x1006}, {21, 0x1005},
   {30, 2}, {0x1022, 0x1022}, {-1, -1}};
-static const short __ftl_mac_ip[][2] = {{1, 3}, {2, 4}, {8, 26}, {13, 27}, {32, 9}, {33, 10}, {34, 11}, {35, 12}, {36, 13}, {-1, -1}};
-static const short __ftl_mac_ip6[][2] = {{16, 4}, {17, 9}, {18, 10}, {19, 11}, {20, 12}, {21, 13}, {26, 27}, {67, 36}, {-1, -1}};
+static const short __ftl_mac_ip[][2] = {{1, 3}, {2, 4}, {8, 26}, {13, 27}, {32, 9}, {33, 10}, {34, 11}, {35, 12}, {36, 13},
+  {37, 73}, {38, 72}, {39, 70}, {40, 71}, {42, 80}, {43, 84}, {44, 85}, {45, 81}, {46, 82}, {47, 83}, {-1, -1}};
+static const short __ftl_mac_ip6[][2] = {{16, 4}, {17, 9}, {18, 10}, {19, 11}, {20, 12}, {21, 13}, {26, 27},
+  {42, 80}, {43, 84}, {44, 85}, {45, 81}, {46, 82}, {47, 83}, {67, 36}, {-1, -1}};
 static const short __ftl_mac_tcp[][2] = {{1, 1}, {2, 2}, {3, 4}, {4, 0x10}, {5, 0x101}, {6, 0x102}, {23, 0x105}, {25, 0x201}, {-1, -1}};

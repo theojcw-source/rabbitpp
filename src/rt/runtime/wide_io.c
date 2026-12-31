@@ -43,7 +43,7 @@ static void __ftl_wide_osb(int op) {
 }
 int fwide(FILE* fp, int mode) {
   unsigned long fd = (unsigned long)fp - 1;
-  if (fd > 255) return mode;
+  if (fd >= __FTL_STREAMS) return mode;
   struct __ftl_stream* r = &__ftl_files[fd];
   struct __ftl_flock* l = 0;
   if (__FTL_THREADS_ON) l = __ftl_flock_take(fp);
@@ -69,7 +69,7 @@ long __ftl_fputwn(const int* s, long n, FILE* fp) {
   unsigned long fd = (unsigned long)fp - 1;
   struct __ftl_flock* l = 0;
   if (__FTL_THREADS_ON) l = __ftl_flock_take(fp);
-  struct __ftl_stream* r = fd > 2 && fd < 256 ? &__ftl_files[fd] : 0;
+  struct __ftl_stream* r = fd > 2 && fd < __FTL_STREAMS ? &__ftl_files[fd] : 0;
   char b[1024], *p = b;
   long k = 0, done = -1;
   if (fwide(fp, 1) <= 0) goto out;
@@ -118,7 +118,7 @@ void __ftl_wide_stdin(void) {
 }
 wint_t fputwc(int c, FILE* fp) {
   unsigned long fd = (unsigned long)fp - 1;
-  if (fd < 256 && (unsigned)c < 0x80 && !__ftl_threaded) {
+  if (fd < __FTL_STREAMS && (unsigned)c < 0x80 && !__ftl_threaded) {
     struct __ftl_stream* r = &__ftl_files[fd];
     if (r->wmode == (1 | 4) && r->wbuf && r->wn < __FTL_WBUF_SIZE) {
       r->wbuf[r->wn++] = (char)c;
@@ -254,12 +254,8 @@ int __ftl_inwc(unsigned* u, int from) {
   long r;
   do r = __ftl_mbdec(u, (__ftl_isrc ? __ftl_isrc : __ftl_ibuf) + __ftl_ipos, (unsigned long)(__ftl_ilen - __ftl_ipos));
   while (r == -2 && __ftl_in_extend());
-  if (r == -2 && from) {
-    __ftl_ipos = __ftl_ilen;
-    __ftl_eof_hits++;
-    return 0;
-  }
   if (r > 0) return (int)r;
+  if (r == -2 && from) __ftl_ipos = __ftl_ilen;
   errno = 84;
   if (from && __ftl_ifile) __ftl_ifile->err = 1;
   else if (from) __ftl_std_err |= 1;
@@ -274,7 +270,7 @@ static int __ftl_win(FILE* fp, struct __ftl_stream** r, struct __ftl_fsave* s) {
 }
 wint_t fgetwc(FILE* fp) {
   unsigned long fd = (unsigned long)fp - 1;
-  if (fd < 256 && !__ftl_threaded) {
+  if (fd < __FTL_STREAMS && !__ftl_threaded) {
     struct __ftl_stream* b = &__ftl_files[fd];
     unsigned long i = (unsigned long)(b->pos - b->boff);
     if (i < (unsigned long)b->len && b->orient == 1 && !b->wn && (signed char)b->data[i] >= 0) {

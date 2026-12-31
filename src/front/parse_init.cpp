@@ -91,112 +91,6 @@ Expr* Parser::owning_ctor(Var* v, Vec<Expr*>& args, SrcLoc loc) {
     return assign(var_ref(v, loc), args[0]);
 }
 
-Expr* Parser::string_ctor_n(Expr* target, Vec<Expr*>& args, SrcLoc loc, bool checked) {
-    if (!checked && args.size() >= 2 && args[0]->ty->is_string() && args[1]->ty->is_integer()
-        && !args[1]->ty->is_ptr()) {
-        Expr* pre;
-        Vec<Expr*> a = args;
-        a[0] = str_bind(args[0], &pre);
-        a[1] = cast(rvalue(a[1]), ulong_type);
-        for (usize i = 1; i < a.size(); ++i) a[i] = evaluate_first(a[i], &pre, loc);
-        Expr* chk = lib_call(
-            HookId::lib_str_range, {a[1], cast(str_size(a[0]), ulong_type), str_literal("basic_string", loc)}, loc
-        );
-        return comma(comma(pre, cast(chk, void_type)), string_ctor_n(target, a, loc, true));
-    }
-    if (args.size() >= 3 && args[0]->ty->is_string() && args[1]->ty->is_arith()
-        && args[2]->ty->is_arith())
-        return rt_call(
-            HookId::rt_str_substr,
-            {addr_of(target), addr_of(materialize(args[0])), cast(rvalue(args[1]), long_type),
-             cast(rvalue(args[2]), long_type)},
-            loc
-        );
-    if (args.size() >= 3 && args[0]->ty->is_struct() && !is_str_view(args[0]->ty) && !string_like_base(args[0]->ty)
-        && args[1]->ty->is_arith() && args[2]->ty->is_arith()) {
-        Func* m = sv_like_conversion(args[0], false);
-        Expr* c = m ? conversion_call(m, args[0], loc) : string_conversion(args[0], true, loc);
-        if (!c) return soft_error(loc, "no matching constructor: the argument converts to neither a string nor a string view");
-        Vec<Expr*> a = args;
-        a[0] = c;
-        return string_ctor_n(target, a, loc, checked);
-    }
-    Type* a0 = args[0]->ty->kind == TypeKind::Array ? ptr(args[0]->ty->base) : args[0]->ty;
-    if (args.size() >= 3 && (args[0]->ty->is_class() || (a0->is_ptr() && a0->base->kind == TypeKind::Char))
-        && args[1]->ty->is_arith() && args[2]->ty->is_arith())
-        return lib_call(HookId::lib_range_assign, {target, args[0], args[1], args[2]}, loc);
-    if (args.size() > 3 || (args.size() == 3 && args[2]->kind != ExprKind::InitList && !args[2]->ty->is_class()))
-        return soft_error(loc, "no matching constructor of 'std::string' for these arguments");
-    return string_ctor2(target, args[0], args[1], loc);
-}
-
-Expr* Parser::string_ctor2(Expr* target, Expr* a, Expr* b, SrcLoc loc, const char* what) {
-    Type* at = a->ty->kind == TypeKind::Array ? ptr(a->ty->base) : a->ty->nullp ? char_ptr_type : a->ty;
-    if (at->is_ptr() && at->base->kind == TypeKind::Char && b->ty->is_arith())
-        return rt_call(
-            HookId::rt_str_set,
-            {addr_of(target), cast(a->ty->kind == TypeKind::Array ? decay(a) : rvalue(a), at),
-             str_len_checked(cast(b, long_type), nullptr, what, loc)},
-            loc
-        );
-    if (a->ty->is_struct() && same_type(a->ty, b->ty) && a->ty->sd->tmpl
-        && interner().name(a->ty->sd->tmpl->name) == "__ftl_rev" && a->ty->sd->fields.size() == 1
-        && a->ty->sd->fields[0].ty->is_ptr() && a->ty->sd->fields[0].ty->base->kind == TypeKind::Char) {
-        Var* f = new_temp(a->ty, loc);
-        Var* l = new_temp(a->ty, loc);
-        Expr* pre = comma(
-            bin(ExprKind::Assign, a->ty, var_ref(f, loc), materialize(a)),
-            bin(ExprKind::Assign, b->ty, var_ref(l, loc), materialize(b))
-        );
-        Expr *fp = member(var_ref(f, loc), 0, char_ptr_type), *lp = member(var_ref(l, loc), 0, char_ptr_type);
-        Var* n = new_temp(long_type, loc);
-        Expr* cnt = assign(var_ref(n, loc), binary(ExprKind::Sub, fp, lp, loc));
-        Expr* set = rt_call(
-            HookId::rt_str_set, {addr_of(target), member(var_ref(l, loc), 0, char_ptr_type), var_ref(n, loc)}, loc
-        );
-        Expr* tpre;
-        Expr* tb = str_bind(target, &tpre);
-        Expr* rev = rt_call(HookId::rt_reverse, {str_data(tb), var_ref(n, loc), int_lit(1, long_type)}, loc);
-        if (tpre) rev = comma(tpre, rev);
-        return comma(comma(comma(pre, cnt), set), rev);
-    }
-    if (a->ty->is_string() && b->ty->is_arith())
-        return rt_call(
-            HookId::rt_str_substr,
-            {addr_of(target), addr_of(materialize(a)), cast(rvalue(b), long_type), int_lit(-1, long_type)}, loc
-        );
-    if (a->ty->is_class() && !is_str_view(a->ty) && !string_like_base(a->ty) && b->ty->is_arith() && cxx()) {
-        Type* tys[3] = {string_type, ptr(Types::qual(char_type, Type::cv_const)), ulong_type};
-        Func* to[3] = {};
-        int rank[3], best = 3;
-        Type* bt = Types::unqual(b->ty);
-        for (int i = 0; i < 3; ++i) {
-            if (bool amb; (to[i] = best_conversion(a, tys[i], false, &amb)) && amb) to[i] = nullptr;
-            rank[i] = !to[i] ? 2 : !same_type(bt, i < 2 ? ulong_type : char_type);
-            best = min(best, rank[i]);
-        }
-        int n0 = (rank[0] == best) + (rank[1] == best);
-        if (best < 2 && n0 > 1)
-            return soft_error(loc, "ambiguous constructor: the argument converts to a string and to a const char*");
-        if (best < 2 && n0 && rank[0] == best) return string_ctor2(target, conversion_call(to[0], a, loc), b, loc, what);
-        if (best < 2 && n0) return string_ctor2(target, cast(conversion_call(to[1], a, loc), tys[1]), b, loc, what);
-    }
-    if (a->ty->is_class() && (b->ty->is_arith() || b->ty->is_class()) && !same_type(a->ty, b->ty))
-        if (Expr* c = user_conversion(a, ulong_type, false)) a = c;
-    if (b->ty->is_class() && a->ty->is_arith())
-        if (Expr* c = user_conversion(b, char_type, false)) b = c;
-    if (!a->ty->is_arith()) {
-        Type *pa = rvalue(a)->ty, *pb = rvalue(b)->ty;
-        if (pa->is_ptr() && pb->is_ptr() && !same_type(pa, pb) && same_type(Types::unqual(pa->base), Types::unqual(pb->base))) {
-            Type* cp = ptr(Types::qual(Types::unqual(pa->base), Type::cv_const));
-            a = cast(rvalue(a), cp), b = cast(rvalue(b), cp);
-        }
-        return lib_call(HookId::lib_range_assign, {target, a, b}, loc);
-    }
-    Expr* n = str_len_checked(cast(a, long_type), nullptr, "basic_string::_M_create", loc);
-    return rt_call(HookId::rt_str_fill, {addr_of(target), guarded_count(n, 1, loc), cast(b, int_type)}, loc);
-}
-
 Expr* Parser::initializer() {
     if (!is(Tok::LBrace)) {
         Tok k = peek().kind, after = peek(1).kind;
@@ -204,6 +98,7 @@ Expr* Parser::initializer() {
         if (literal && (after == Tok::Comma || after == Tok::RBrace)) return number_literal();
         return assignment();
     }
+    Override gt(no_gt_, false);
     next();
     Expr* list = mk(ExprKind::InitList, void_type, peek().loc());
     while (!accept(Tok::RBrace)) {
@@ -302,6 +197,12 @@ static Type* anon_at(const StructDef* sd, usize i) {
     return s == i ? g : anon_at(g->sd, i - s);
 }
 
+void Parser::drop_overlapped(Type* ty, Expr* r, usize i) {
+    if (cxx() || !ty->is_class() || !(ty->sd->is_union || ty->sd->fields[i].in_union)) return;
+    for (usize j = 0; j < r->args().size(); ++j)
+        if (j != i && shares_storage(ty->sd, i, j)) r->args()[j] = nullptr;
+}
+
 void Parser::fill_aggregate(Type* ty, Expr* r, Vec<Expr*>& L, usize& li, bool braced, usize start, bool paren) {
     usize cur = start;
     bool order_warned = false;
@@ -343,12 +244,14 @@ void Parser::fill_aggregate(Type* ty, Expr* r, Vec<Expr*>& L, usize& li, bool br
             return;
         }
         if (ty->is_class() && !ty->sd->pos_init.line) ty->sd->pos_init = e->loc;
+        drop_overlapped(ty, r, cur);
         if (Type* gt = ty->is_class() && e->kind == ExprKind::InitList && !wide_constant(e) ? anon_at(ty->sd, cur) : nullptr) {
             Expr* sub = mk(ExprKind::InitList, gt, e->loc);
             usize si = 0;
             fill_aggregate(gt, sub, e->args(), si, true);
+            sub->args().resize(gt->sd->fields.size(), nullptr);
             for (usize j = 0; j < sub->args().size(); ++j)
-                if (sub->args()[j]) set_slot(r, cur + j, sub->args()[j]);
+                if (sub->args()[j] || cur + j < r->args().size()) set_slot(r, cur + j, sub->args()[j]);
             cur += gt->sd->fields.size();
             ++li;
             continue;
@@ -468,10 +371,7 @@ void Parser::apply_desig(Type* ty, Expr* r, Expr* d, Vec<Expr*>* L, usize* li) {
         if (ty->count >= 0 && d->ival >= ty->count)
             fatal(d->loc, "array index in initializer exceeds array bounds");
     }
-    if (!cxx() && ty->is_class() && (ty->sd->is_union || ty->sd->fields[i].in_union)) {
-        for (usize j = 0; j < r->args().size(); ++j)
-            if (j != i && shares_storage(ty->sd, i, j)) r->args()[j] = nullptr;
-    }
+    drop_overlapped(ty, r, i);
     Type* st = slot_type(ty, i);
     if (d->a->kind == ExprKind::Desig) {
         Expr* old = i < r->args().size() ? r->args()[i] : nullptr;
@@ -560,7 +460,8 @@ bool Parser::converts_to_number_only(Type* cls) {
     } else {
         ok = f->is_vector() ? same_type(Types::unqual(f), Types::unqual(ty)) : f->is_class();
     }
-    if (ok || in_template_code()) return;
+    bool number = how == OwnInit::Copy && ty->is_string() && f->is_arith() && !in_pattern_ && !in_runtime();
+    if (ok || (in_template_code() && !number)) return;
     diag_kind(DiagKind::FailedConversion, {{DiagEntity::Type, f}, {DiagEntity::Type, ty}});
     if (how == OwnInit::Ref)
         fatal(e->loc, "invalid initialization of reference of type '{}' from expression of type '{}'",

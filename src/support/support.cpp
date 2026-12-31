@@ -64,7 +64,8 @@ struct ChunkPrefetch {
     bool started = false;
 };
 ChunkPrefetch& chunk_prefetch() {
-    static ChunkPrefetch* c = new ChunkPrefetch;
+    alignas(ChunkPrefetch) static unsigned char room[sizeof(ChunkPrefetch)];
+    static ChunkPrefetch* c = ::new (static_cast<void*>(room)) ChunkPrefetch;
     return *c;
 }
 int job_request = 0, job_count = 0;

@@ -1,0 +1,3 @@
+# Data that the build reads as it is: collapsed in diffs and left out of the language statistics
+ts/src/lib/libs.txt linguist-generated
+ts/src/lib/locales.txt linguist-generated

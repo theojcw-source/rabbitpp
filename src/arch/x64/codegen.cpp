@@ -616,7 +616,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
                         g_rebase |= i->ty == Ty::I64 && i->ops[1]->op == Op::Const && i->ops[0]->op == Op::Phi
                                     && i->ops[0]->block->loop_depth > 0;
                         break;
-                    case Op::Sub: g_count |= b->loop_depth > 0 && i->ty == Ty::I64 && !i->ops[1]->is_const(); break;
+                    case Op::Sub:
+                        g_count |= b->loop_depth > 0 && i->ty == Ty::I64 && !i->ops[1]->is_const();
+                        g_xor |= i->ops[1]->op == Op::And;
+                        break;
                     case Op::Or: g_or |= i->ops[0]->op == Op::Shl || i->ops[1]->op == Op::Shl; break;
                     case Op::Xor: g_xor |= i->ops[0]->op == Op::And || i->ops[1]->op == Op::And; break;
                     case Op::SExt: case Op::Shl: case Op::Mul:
@@ -967,6 +970,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 if (i->op == Op::Select && prev->op == Op::Select && i->ops[0] == prev->ops[0]
                     && skip_[i->ops[0]->id] == Fold::Fused)
                     flags_from_prev_[i->id] = 1;
+                if (i->op != Op::Select || k < 2 || prev != i->ops[0] || skip_[prev->id] != Fold::Fused) continue;
+                Inst* sum = b->insts[k - 2];
+                if (sum->op != Op::Add || skip_[sum->id] || !carry_of(sum, prev)) continue;
+                if (ovf_src_.empty()) ovf_src_.assign(n, 0);
+                ovf_src_[sum->id] = 1;
             }
         }
         if (seen(Op::Eq) || seen(Op::Ne) || seen(Op::And)) {
@@ -1038,7 +1046,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                        }))
                     skip_[v->id] = Fold::LowBits;
         if (seen(Op::Ovf)) {
-            ovf_src_.assign(n, 0);
+            if (ovf_src_.empty()) ovf_src_.assign(n, 0);
             for (Block* b : f_.blocks)
                 for (usize k = 1; k < b->insts.size(); ++k) {
                     Inst* c = b->insts[k];
@@ -1124,9 +1132,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     && !skip_[n->ops[0]->id])
                     skip_[n->id] = Fold::BsrXor;
             }
-        if (opt_ && bmi_ && seen(Op::And))
+        if (opt_ && bmi_ && (seen(Op::And) || seen(Op::Xor)))
             for (Block* b : f_.blocks)
                 for (Inst* i : b->insts) {
+                    if (i->op == Op::Xor && !skip_[i->id] && (i->ty == Ty::I32 || i->ty == Ty::I64))
+                        for (int k = 0; k < 2; ++k)
+                            if (Inst *n = i->ops[k], *o = i->ops[1 - k];
+                                n->op == Op::Add && n->ops[0] == o && n->ops[1]->op == Op::Const && n->ops[1]->imm == -1
+                                && n->ty == i->ty && uses_[n->id].size() == 1 && !skip_[n->id] && !skip_[o->id]) {
+                                skip_[n->id] = Fold::BlsOperand;
+                                break;
+                            }
                     if (i->op != Op::And || skip_[i->id] || (i->ty != Ty::I32 && i->ty != Ty::I64)) continue;
                     for (int k = 0; k < 2; ++k) {
                         Inst* n = i->ops[k];
@@ -1600,7 +1616,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
         return i->op == Op::Store || i->op == Op::Call || (i->op == Op::Syscall && !plain_load(i)) || i->op == Op::MemCopy
             || (i->op == Op::VMem && !is_prefetch(i));
     }
-    [[gnu::always_inline]] static bool calls(const Inst* i) { return i->op == Op::Call || (i->op == Op::Syscall && !is_inline_atomic_op(i)); }
+    [[gnu::always_inline]] static bool calls(const Inst* i) {
+        return i->op == Op::Call || (i->op == Op::Syscall && !is_inline_atomic_op(i) && asm_kind(i) != AsmOp::Rdtsc);
+    }
     bool pmovx_of(const Inst* w, const Inst* x) const {
         i64 enc = w->imm;
         auto o = u8(enc);
@@ -2232,12 +2250,19 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void fold_scaled_adds() {
 #define FTL_SCALED(b)                                                                                              \
     (b(Op::Add) | b(Op::And) | b(Op::SExt) | b(Op::ZExt) | b(Op::Trunc) | b(Op::Bswap) | b(Op::ZExt8) | b(Op::SExt8) \
-     | b(Op::ZExt16) | b(Op::SExt16) | b(Op::Shl) | b(Op::Mul))
+     | b(Op::ZExt16) | b(Op::SExt16) | b(Op::Shl) | b(Op::Mul) | b(Op::Neg))
         for (Block* b : f_.blocks)
             for (Inst* y : b->insts) {
                 if (!op_in(y->op, FTL_SCALED(op_bit_lo), FTL_SCALED(op_bit_hi))) continue;
                 if (y->op == Op::Add) {
                     scaled_disp_add(y, b);
+                    continue;
+                }
+                if (y->op == Op::Neg) {
+                    auto rotates = [&](const Inst* u) { return u->op == Op::Rotl && u->ops[1] == y && u->ops[0] != y && !skip_[u->id]; };
+                    if (!skip_[y->id] && !skip_[y->ops[0]->id] && !uses_[y->id].empty()
+                        && std::all_of(uses_[y->id].begin(), uses_[y->id].end(), rotates))
+                        skip_[y->id] = Fold::ShiftCount;
                     continue;
                 }
                 if (y->op == Op::And && (y->ty == Ty::I32 || y->ty == Ty::I64) && y->ops[1]->is_const() && !skip_[y->id]
@@ -2428,7 +2453,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     void store_def_slot(Inst* v) {
         i32 s = def_slot_[v->id], l = loc_[v->id];
-        if (s == no_loc || l < 0 || l == no_loc) return;
+        if (s == no_loc || l < 0) return;
         emit_loc_move({s, l, v});
     }
 
@@ -2750,6 +2775,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     const Vec<CallSave>* saves_at(Inst* i) const {
         if (call_saves_.empty()) return nullptr;
         auto it = std::lower_bound(call_positions_.begin(), call_positions_.end(), pos_[i->id]);
+        if (it == call_positions_.end() || *it != pos_[i->id]) return nullptr;
         const Vec<CallSave>& s = call_saves_[it - call_positions_.begin()];
         return s.empty() ? nullptr : &s;
     }
@@ -4841,12 +4867,15 @@ class FuncGen : public FuncAlloc<FuncGen> {
     void note_sub(const Inst* x, const Inst* y) {
         sub_x_ = x, sub_y_ = y, sub_end_ = a_.here(), sub_stamp_ = block_stamp_;
     }
-    Cond add_carry(const Inst* c) const {
-        const Inst* s = of_val_;
-        if (!s || of_end_ != a_.here() || s->op != Op::Add || c->ops.size() != 2) return CO;
+    static bool carry_of(const Inst* s, const Inst* c) {
+        if (c->ops.size() != 2) return false;
         bool lt = c->op == Op::Ult || c->op == Op::Uge, gt = c->op == Op::Ugt || c->op == Op::Ule;
         const Inst* o = c->ops[lt ? 1 : 0];
-        if (!(lt || gt) || c->ops[lt ? 0 : 1] != s || o->ty != s->ty || (o != s->ops[0] && o != s->ops[1])) return CO;
+        return (lt || gt) && c->ops[lt ? 0 : 1] == s && o->ty == s->ty && (o == s->ops[0] || o == s->ops[1]);
+    }
+    Cond add_carry(const Inst* c) const {
+        const Inst* s = of_val_;
+        if (!s || of_end_ != a_.here() || s->op != Op::Add || !carry_of(s, c)) return CO;
         return c->op == Op::Ult || c->op == Op::Ugt ? CB : CAE;
     }
     Inst* flags_cmp_ = nullptr;
@@ -5270,7 +5299,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     bool tail_frame_ok(const Inst* c) const {
         const String& name = c->callee->name;
-        if (f_.calls_setjmp || name.find("setjmp") != String::npos || name == "vfork") return false;
+        if (f_.calls_setjmp || IR::returns_twice(name)) return false;
         return !allocas_escape();
     }
     [[gnu::noinline]] static bool o0_tail(const Inst* c) { return c->musttail && !o0_dispatch(c); }
@@ -5284,7 +5313,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 const String* name = c->callee ? &c->callee->name : nullptr;
                 missed_tail(list, c, !name ? TailMiss::Other : !opt_ && o0_dispatch(c) ? TailMiss::PointerAtO0
                     : has_stack_args(c) ? TailMiss::StackArgs
-                    : f_.calls_setjmp || name->find("setjmp") != String::npos || *name == "vfork" ? TailMiss::Setjmp
+                    : f_.calls_setjmp || IR::returns_twice(*name) ? TailMiss::Setjmp
                     : !tail_frame_ok(c) ? TailMiss::LocalAddress : TailMiss::WorkAfter);
             }
     }
@@ -5780,11 +5809,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
             a_.vex_rr(2, 0, 0xF2, d, rn, ro, false, w);
             return finish(i, d);
         }
-        if (i->op == Op::And && (skip_[x->id] == Fold::BlsOperand || skip_[y->id] == Fold::BlsOperand)) {
+        if ((i->op == Op::And || i->op == Op::Xor) && (skip_[x->id] == Fold::BlsOperand || skip_[y->id] == Fold::BlsOperand)) {
             Inst* n = skip_[x->id] == Fold::BlsOperand ? x : y;
-            a_.vex_rr(2, 0, 0xF3, n->op == Op::Neg ? 3 : 1, d, get_gpr(n->ops[0], STmp), false, w);
+            a_.vex_rr(2, 0, 0xF3, i->op == Op::Xor ? 2 : n->op == Op::Neg ? 3 : 1, d, get_gpr(n->ops[0], STmp), false, w);
             finish(i, d);
-            zf_from(i);
+            if (i->op == Op::And) zf_from(i);
             return;
         }
         if (i->op == Op::And && (skip_[x->id] == Fold::BzhiMask || skip_[y->id] == Fold::BzhiMask)) {
@@ -6993,7 +7022,10 @@ class FuncGen : public FuncAlloc<FuncGen> {
     }
     static bool plain_load(const Inst* i) { return i->op == Op::Syscall && asm_kind(i) == AsmOp::AtomicLoad; }
     void plain_atomic_access(Inst* i) {
-        if (fence_bytes(asm_kind(i))) {
+        bool lock_or = asm_kind(i) == AsmOp::Mfence && asm_arg(i);
+        if (lock_or)
+            for (int x : {0xF0, 0x48, 0x83, 0x0C, 0x24, 0x00}) a_.byte(u8(x));
+        if (lock_or || fence_bytes(asm_kind(i))) {
             if (loc_[i->id] != no_loc) {
                 Reg d = dest(i, STmp);
                 a_.alu_rr(Alu::Xor, d, d, false);
@@ -7248,6 +7280,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     Reg x = get_gpr(i->ops[0], STmp), c = get_gpr(i->ops[1], GTmp);
                     a_.vex_rr(2, i->op == Op::Shl ? 1 : i->op == Op::Shr ? 3 : 2, 0xF7, d, c, x, false, w);
                 } else {
+                    if (i->ops[1]->op == Op::Neg && skip_[i->ops[1]->id] == Fold::ShiftCount) ext = Shift::Ror;
                     move_to(RCX, i->ops[1]);
                     move_to(d, i->ops[0]);
                     a_.shift_cl(ext, d, w);
@@ -7506,11 +7539,13 @@ class FuncGen : public FuncAlloc<FuncGen> {
                     if (r == ZMM16) a_.evex_rr(1, 1, 0xEF, ZMM16, ZMM16, ZMM16, 0);
                     return;
                 }
-                load_k1(i->ops[1]);
+                bool nomask = !load && !cx && (enc & vop_kzero);
+                if (!nomask) load_k1(i->ops[1]);
                 Reg r = load ? dest(i, XS) : get_xmm(i->ops[2], XS);
                 at_addr(i->ops[0], GTmp, [&](const Mem& m) {
                     a_.evex_rm(
-                        map, pp, u8(enc + (load || cx ? 0 : 0x10)), r, 0, m, ll, enc & vop_w, n, kmask_, load
+                        map, pp, u8(enc + (load || cx || nomask ? 0 : 0x10)), r, 0, m, ll, enc & vop_w, n,
+                        nomask ? 0 : kmask_, load
                     );
                 });
                 if (load) finish(i, r);
@@ -7988,7 +8023,9 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 Reg d = dest(i, STmp);
                 bool reuse = flags_from_prev_[i->id];
                 if (!reuse && const_select(i, c, tv, fv, d)) return;
-                keep_flags_ = reuse;
+                auto no_flags = [&](Inst* v) { return in_reg(v) || v->op == Op::Const; };
+                bool carry = !reuse && skip_[c->id] == Fold::Fused && no_flags(tv) && no_flags(fv) && add_carry(c) != CO;
+                keep_flags_ = reuse || carry;
                 auto remat_from_pool = [&](Inst* v) {
                     return usize(v->id) < remat_.size() && remat_[v->id] && skip_[v->id] == Fold::Remat;
                 };
@@ -7998,6 +8035,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 bool fv_imm = remat_from_pool(fv) || (skip_[fv->id] == Fold::Remat && fv->op == Op::Const && tr != d);
                 Reg fr = in_reg(fv) ? reg_of(fv) : in_mem(fv) || fv_imm ? NoReg : (move_to(RDX, fv), RDX);
                 keep_flags_ = false;
+                if (carry) of_end_ = a_.here();
                 Cond cc;
                 if (reuse) {
                     cc = last_select_cond_;
@@ -8111,7 +8149,7 @@ void emit_block_kernel(Asm& a, bool avx, bool is_set) {
     a.alu_ri(Alu::Cmp, RDX, 16, true);
     usize to_small = avx ? a.jcc(CB) : jcc8(0x2);
     a.alu_ri(Alu::Cmp, RDX, !avx ? 2048 : is_set ? 262144 : 4096, true);
-    usize to_rep = a.jcc(CAE);
+    usize to_rep = a.jcc(CAE), by_vectors = 0;
     if (is_set) {
         a.movq_xr(XMM0, R8);
         a.sse_rr(0x66, 0x6C, XMM0, XMM0);
@@ -8177,6 +8215,7 @@ void emit_block_kernel(Asm& a, bool avx, bool is_set) {
             a.vzeroupper();
             a.ret();
         } else {
+            by_vectors = a.pos();
             for (int k = 0; k < 4; ++k) a.vmovdqu_rm(static_cast<Reg>(XMM4 + k), Mem{RSI, RDX, 1, -128 + 32 * k}, true);
             a.lea(RCX, Mem{RDX, NoReg, 1, -128});
             a.alu_rr(Alu::Add, RSI, RCX, true);
@@ -8193,6 +8232,7 @@ void emit_block_kernel(Asm& a, bool avx, bool is_set) {
             a.ret();
         }
     } else {
+        by_vectors = a.pos();
         if (!is_set) a.movups_rm(XMM1, Mem{RSI, RDX, 1, -16});
         a.lea(RCX, Mem{RDX, NoReg, 1, -16});
         if (!is_set) a.alu_rr(Alu::Add, RSI, RCX, true);
@@ -8230,6 +8270,13 @@ void emit_block_kernel(Asm& a, bool avx, bool is_set) {
     bind(to_ret);
     a.ret();
     bind32(to_rep);
+    if (!is_set) {
+        a.mov_rr(RCX, RSI, true);
+        a.alu_rr(Alu::Sub, RCX, RDI, true);
+        a.alu_ri(Alu::Cmp, RCX, 64, true);
+        usize near = a.jcc(CB);
+        a.patch32(near, u32(by_vectors - (near + 4)));
+    }
     a.mov_rr(RCX, RDX, true);
     if (is_set) {
         a.mov_rr(R11, RAX, true);
@@ -8376,9 +8423,41 @@ void generate(Function* f, const Module& m, const CodegenOptions& opts, FuncCode
                 return;
             }
     if (f->is_runtime && f->name == "__ftl_fnptr_raw") {
-        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x15, 0x49, 0x89, 0xFB, 0x48,
+        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x17, 0x49, 0x89, 0xFB, 0x48,
                      0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89,
-                     0xC8, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+                     0xC8, 0xB0, 0x08, 0x41, 0xFF, 0xE3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+            out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_fnptr_raw_wide") {
+        for (u8 b : {0x48, 0x81, 0xFF, 0x00, 0x00, 0x01, 0x00, 0x72, 0x3F, 0x55, 0x48, 0x89, 0xE5, 0x49, 0x89, 0xFB})
+            out.a.byte(b);
+        for (int k = 10; k >= 1; --k)
+            for (int b : {0xFF, 0x75, 16 + 8 * k}) out.a.byte(u8(b));
+        for (u8 b : {0x48, 0x89, 0xF7, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCA, 0x4C, 0x89, 0xC1, 0x4D, 0x89, 0xC8, 0x4C,
+                     0x8B, 0x4D, 0x10, 0xB0, 0x08, 0x41, 0xFF, 0xD3, 0xC9, 0xC3, 0x31, 0xC0, 0x31, 0xD2, 0x66, 0x0F, 0xEF, 0xC0, 0xC3})
+            out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_call") {
+        for (u8 b : {0x41, 0xFF, 0xE0}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_entry") {
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x48, 0x83, 0xEC, 0x08}) out.a.byte(b);
+        if (Function* g = find_function(m, "__ftl_glibc_bridge_thread_main")) out.calls.push_back({out.a.call(), g});
+        for (u8 b : {0x48, 0x83, 0xC4, 0x08, 0xC3}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_main_entry") {
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3, 0x48, 0x83, 0xEC, 0x08}) out.a.byte(b);
+        if (m.main) out.calls.push_back({out.a.call(), m.main});
+        for (u8 b : {0x48, 0x83, 0xC4, 0x08, 0xC3}) out.a.byte(b);
+        return;
+    }
+    if (f->is_runtime && f->name == "__ftl_glibc_bridge_start_main") {
+        for (u8 b : {0x48, 0x89, 0xC8, 0x31, 0xC9, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0x48, 0x83, 0xEC, 0x18, 0x48,
+                     0x89, 0x24, 0x24, 0xFF, 0xD0, 0x0F, 0x0B})
             out.a.byte(b);
         return;
     }
@@ -8574,7 +8653,7 @@ static usize emit_cpu_check(Asm& a, u64 isa, StringView& msg) {
 
 static void emit_relocate(Image& img) {
     const StartFixups need = start_fixups(img.link, *img.mod);
-    const u32 align = image_align(*img.mod);
+    const u32 align = need.image_align();
     if (!need.relocates() && align <= os_info.max_page) return;
     img.link.entry = u32(img.a.pos());
     static_assert(pie_align_message.size() < 90);
@@ -8651,8 +8730,9 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.a.rip_rel = false;
         img.add_abs({u32(img.a.last_abs_disp), g, 0, false, false, false, false, false, true});
     };
-    img.a.mov_r_i32(RDI, 0x1002);
-    if (img.link.pie) {
+    if (glibc_bridge) {
+        img.a.mov_rr(R12, RDX, true);
+    } else if (img.a.mov_r_i32(RDI, 0x1002); img.link.pie) {
         address(RSI, img.link.tcb);
         img.a.mov_mr(Mem{RSI, NoReg, 1, 0}, RSI, 8);
     } else {
@@ -8660,8 +8740,7 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
         img.add_abs({u32(img.a.pos()), img.link.tcb, 0, false});
         img.a.u32le(0);
     }
-    img.a.mov_r_i32(RAX, 158);
-    img.a.syscall();
+    if (!glibc_bridge) img.a.mov_r_i32(RAX, 158), img.a.syscall();
     constexpr StringView gate = "__ftl_cpu_gate";
     bool own_gate = false;
     for (Function* f : m.funcs)
@@ -8688,12 +8767,16 @@ static void emit_start(Image& img, const Module& m, bool stack_protector) {
             img.add_abs({u32(img.a.last_abs_disp), i32(g), 0, false});
         }
     if (stack_protector) {
-        if (Function* f = find_function(m, "__ftl_ssp_init")) img.add_call(img.a.call(), f);
+        if (Function* f = find_function(m, "__ftl_ssp_init"); f && !glibc_bridge) img.add_call(img.a.call(), f);
         img.a.mov_rm(RDI, Mem{RSP, NoReg, 1, 0}, false);
         img.a.lea(RSI, Mem{RSP, NoReg, 1, 8});
     }
     img.a.lea(RDX, Mem{RSP, RDI, 8, 16});
-    if (m.main) img.add_call(img.a.call(), m.main);
+    if (glibc_bridge) img.a.alu_ri(Alu::And, RSP, -16, true);
+    if (Function* f = find_function(m, "__ftl_glibc_bridge_start"); f && glibc_bridge) {
+        img.a.mov_rr(RDX, R12, true);
+        img.add_call(img.a.call(), f);
+    } else if (m.main) img.add_call(img.a.call(), m.main);
     img.a.mov_rr(RDI, RAX, false);
     img.add_call(img.a.call(), exit_fn);
     img.a.ud2();
@@ -8775,8 +8858,20 @@ u64 key_flags(const Function& f) {
          | u64(f.ret_align) << 48 | u64(u8(f.ret_ty)) << 56;
 }
 
+void key_name(KeyWords& h, StringView n) {
+    constexpr StringView mark = "__lambda";
+    usize at = n.find(mark);
+    if (at == StringView::npos) [[likely]] return void(h.field(n));
+    String r;
+    for (; at != StringView::npos; at = n.find(mark)) {
+        r.append(n.substr(0, at + mark.size()));
+        n.remove_prefix(min(n.find_first_not_of("0123456789", at + mark.size()), n.size()));
+    }
+    h.field(r.append(n));
+}
+
 void key_signature(KeyWords& h, const Function& f) {
-    h.field(f.name);
+    key_name(h, f.name);
     key_bytes(h, f.no_capture);
     key_u64(h, f.written_params);
     key_u64(h, key_flags(f) | u64(f.reachable) << 12);
@@ -8797,7 +8892,7 @@ void key_global(KeyWords& h, const Module& m, i64 g, bool bytes, const CodeRefs*
     if (g < 0 || u64(g) >= m.globals.size()) return key_u64(h, ~u64{0});
     const Global& x = m.globals[g];
     usize dot = refs ? x.name.find_last_not_of("0123456789") : 0;
-    h.field(dot + 1 < x.name.size() && dot && dot != StringView::npos && x.name[dot] == '.' ? StringView(x.name).substr(0, dot) : StringView(x.name));
+    key_name(h, dot + 1 < x.name.size() && dot && dot != StringView::npos && x.name[dot] == '.' ? StringView(x.name).substr(0, dot) : StringView(x.name));
     if (bytes) key_bytes(h, x.data);
     key_u64(h, u64(x.size) | u64(x.align) << 32);
     key_u64(h, u64(x.zero) | u64(x.tls) << 1);
@@ -8821,7 +8916,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                    bool portable) {
     static thread_local KeyWords h;
     h.w.clear();
-    h.field("ftlc function code 5").field(salt);
+    h.field("ftlc function code 7").field(salt);
     key_u64(h, (o.isa & (Avx | Bmi | Bmi2 | Lzcnt)) | prefetchw_bit(m, f));
     key_u64(h, u64(o.optimize) | u64(o.stack_protector) << 5 | u64(o.frame_pointer) << 9 | u64(o.pie) << 10);
     key_u64(h, u64(m.avx2) | u64(m.zmm) << 1 | u64(m.popcnt) << 2 | u64(m.fma) << 3 | u64(m.avx512) << 4
@@ -8840,7 +8935,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
     for (const Block* b : f.blocks) {
         key_u64(h, u64(b->id) | u64(b->cold) << 32 | u64(b->in_handler) << 33);
         if constexpr (exact)
-            key_u64(h, u64(b->dispatch) | u64(b->hint_cold) << 1 | u64(b->vector_loop) << 2), key_u64(h, b->count);
+            key_u64(h, u64(b->dispatch) | u64(b->hint_cold) << 1 | u64(b->vector_loop) << 2 | u64(b->likely_case) << 3),
+                key_u64(h, b->count);
         key_u64(h, u64(b->rpo) | u64(u32(b->loop_depth)) << 32);
         key_u64(h, b->idom ? u64(b->idom->id) : ~u64{0});
         h.add_u64(b->preds.size());
@@ -8855,7 +8951,8 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                            | u64(i->align_log) << 40 | std::min<u64>(i->ops.size(), 0xffff) << 48);
             if (i->ops.size() >= 0xffff) key_u64(h, i->ops.size());
             if constexpr (exact)
-                key_u64(h, u64(i->inbounds) | u64(i->unpredictable) << 1 | u64(i->extent) << 2 | u64(i->int_addr) << 3);
+                key_u64(h, u64(i->inbounds) | u64(i->unpredictable) << 1 | u64(i->extent) << 2 | u64(i->int_addr) << 3
+                               | u64(i->call_copy) << 4);
             key_u64(h, u64(u32(i->id)) | u64(i->block ? i->block->id : -1) << 32);
             if (i->op == Op::Call) {
                 if (!i->callee) key_u64(h, ~u64{0});
@@ -8865,7 +8962,7 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
                     key_u64(h, u64(k) | u64(i->callee == &f) << 40);
                     if (refs.callees.size() > n) {
                         const Function& c = *i->callee;
-                        h.field(c.name);
+                        key_name(h, c.name);
                         key_u64(h, u64(c.attrs) | u64(c.reg_ret) << 16 | u64(c.is_runtime) << 17
                                        | u64(c.fnptr_table.size()) << 18
                                        | u64(c.fnptr_unchecked) << 63);
@@ -8893,6 +8990,9 @@ Hash128 code_key_t(const Function& f, const Module& m, const CodegenOptions& o, 
             if (k < n) key_u64(h, op_id(i->ops[k]));
         }
     }
+    for (usize i = 0, n = refs.callees.size(); i < n; ++i)
+        if (const auto& t = refs.callees.list[i]->fnptr_table; !t.empty() && t[0]) key_u64(h, u64(refs.callees.ordinal(t[0])));
+    if (o.stack_protector && o.stack_chk_fail) key_u64(h, u64(refs.callees.ordinal(o.stack_chk_fail)));
     h.add_u64(f.switches.size());
     for (const SwitchTable& t : f.switches)
         key_u64(h, u64(t.begin) | u64(t.end) << 32), key_u64(h, u64(t.weights) | u64(t.in_range) << 32);
@@ -9051,7 +9151,7 @@ static String read_memo_file(const String& path) {
 }
 
 static void key_callee_facts(KeyWords& h, const Function& c) {
-    h.field(c.name);
+    key_name(h, c.name);
     key_u64(h, c.target_isa);
     key_bytes(h, c.no_capture);
     key_u64(h, c.written_params);
@@ -9066,7 +9166,7 @@ static void key_callee_facts(KeyWords& h, const Function& c) {
     key_bytes(h, c.params);
     key_pieces(h, c);
     h.add_u64(c.fnptr_table.size());
-    for (const Function* t : c.fnptr_table) h.field(t ? StringView(t->name) : StringView());
+    for (const Function* t : c.fnptr_table) key_name(h, t ? StringView(t->name) : StringView());
 }
 
 static void key_reached_globals(KeyWords& h, const Module& m, const CodeRefs& refs) {
@@ -9368,6 +9468,17 @@ void Executable::write(const char* path) {
         if (func_code_cache) func_code_cache->fresh.push_back(std::move(code_of(f).cached));
         delete &code_of(f);
         f->code = nullptr;
+    }
+    for (const auto& [address, f] : m.callbacks) {
+        while (img.a.pos() % 16) img.a.byte(0xCC);
+        address->text_pos = i64(img.a.pos());
+        for (u8 b : {0x48, 0x8D, 0x05, 0x01, 0x00, 0x00, 0x00, 0xC3}) img.a.byte(b);
+#if defined(FTL_OS_WINDOWS)
+        host_callback(img.a, f->params, f, nullptr, find_function(m, "__ftl_host_attach"), false,
+                      [&](Function* g) { img.add_call(img.a.call(), g); });
+#else
+        img.add_call(img.a.jmp(), f);
+#endif
     }
 #if defined(FTL_OS_WINDOWS)
     append_host_thunks(img, m);

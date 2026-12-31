@@ -112,7 +112,7 @@ static long __ftl_win_path(long d, long path, __ftl_u16* w) {
   int n = __ftl_win_wide(p, w + at, (int)(__FTL_WPATH - at));
   if (n <= 0) return __k32_GetLastError() == 122 ? -36 : __ftl_win_fail();
   int verbatim = w[0] == '\\' && w[1] == '\\' && w[2] == '?', dots = 0;
-  unsigned len = at + (unsigned)n - 1, slash = n > 2 && (p[n - 2] == '/' || (n > 3 && p[n - 2] == '.' && p[n - 3] == '/'));
+  unsigned len = at + (unsigned)n - 1, slash = n > 2 && (w[len - 1] == '/' || (n > 3 && w[len - 1] == '.' && w[len - 2] == '/'));
   for (unsigned i = 0; i < len; i++) {
     if (w[i] == '/') w[i] = '\\';
     dots |= w[i] == '.' && (!i || w[i - 1] == '\\');
@@ -796,7 +796,7 @@ long __FTL_NR_ioctl(long fd, long req, long arg, long, long, long) {
 int ttyname_r(int fd, char* buf, unsigned long n) { return !isatty(fd) ? errno : n < 9 ? 34 : (memcpy(buf, "/dev/tty", 9), 0); }
 
 static unsigned __ftl_win_prot(long p) { return p & 4 ? (p & 2 ? 0x40u : p & 1 ? 0x20u : 0x10u) : p & 2 ? 4u : p & 1 ? 2u : 1u; }
-#define __FTL_LAZY 64
+#define __FTL_LAZY 4096
 static struct { unsigned long lo, hi, next, step; } __ftl_win_lazies[__FTL_LAZY];
 static int __ftl_win_lazy_lock;
 static int __ftl_win_shares;
@@ -809,6 +809,7 @@ static int __ftl_win_commit(unsigned long a) {
     unsigned long from = a & ~65535UL, end = (unsigned long)r.base + r.size, step = 65536;
     if (from == __ftl_win_lazies[i].next) step = __ftl_win_lazies[i].step < 1UL << 22 ? 2 * __ftl_win_lazies[i].step : 1UL << 22;
     if (from < (unsigned long)r.base) from = (unsigned long)r.base;
+    if (from < __ftl_win_lazies[i].lo) from = __ftl_win_lazies[i].lo;
     if (end > __ftl_win_lazies[i].hi) end = __ftl_win_lazies[i].hi;
     if (end > from + step) end = from + step;
     __ftl_win_lazies[i].next = end, __ftl_win_lazies[i].step = step;
@@ -829,15 +830,35 @@ static long __ftl_win_each(unsigned long a, unsigned long n, long (*f)(struct __
   }
   return 0;
 }
+static long __ftl_win_unlazy(unsigned long a, unsigned long end) {
+  long r = 0;
+  __ftl_spin_lock(&__ftl_win_lazy_lock);
+  for (int i = 0; i < __ftl_win_lazy && i < __FTL_LAZY; i++) {
+    unsigned long lo = __ftl_win_lazies[i].lo, hi = __ftl_win_lazies[i].hi;
+    if (hi <= lo || hi <= a || lo >= end) continue;
+    if (lo >= a) {
+      __ftl_win_lazies[i].lo = end;
+      continue;
+    }
+    if (hi > end) {
+      int j = 0;
+      while (j < __FTL_LAZY && __ftl_win_lazies[j].hi > __ftl_win_lazies[j].lo) j++;
+      if (j == __FTL_LAZY) {
+        r = -12;
+        break;
+      }
+      __ftl_win_lazies[j].hi = 0, __ftl_win_lazies[j].lo = end, __ftl_win_lazies[j].next = 0, __ftl_win_lazies[j].hi = hi;
+      if (__ftl_win_lazy <= j) __ftl_win_lazy = j + 1;
+    }
+    __ftl_win_lazies[i].hi = a;
+  }
+  __ftl_spin_unlock(&__ftl_win_lazy_lock);
+  return r;
+}
 long __FTL_NR_munmap(long a, long n, long, long, long, long) {
   if ((a & 4095) || n <= 0) return -22;
   unsigned long end = (unsigned long)a + (((unsigned long)n + 4095) & ~4095UL);
-  __ftl_spin_lock(&__ftl_win_lazy_lock);
-  for (int i = 0; i < __ftl_win_lazy && i < __FTL_LAZY; i++) {
-    if (__ftl_win_lazies[i].lo >= (unsigned long)a && __ftl_win_lazies[i].lo < end) __ftl_win_lazies[i].lo = end;
-    else if (__ftl_win_lazies[i].hi > (unsigned long)a && __ftl_win_lazies[i].hi <= end) __ftl_win_lazies[i].hi = (unsigned long)a;
-  }
-  __ftl_spin_unlock(&__ftl_win_lazy_lock);
+  __ftl_win_unlazy((unsigned long)a, end);
   for (unsigned long at = (unsigned long)a; at < end;) {
     struct __ftl_win_region r, s;
     if (!__k32_VirtualQuery((void*)at, &r, sizeof r)) return -22;
@@ -861,6 +882,10 @@ static long __ftl_win_protect(struct __ftl_win_region* r, unsigned long a, unsig
   return __ftl_win_ok(__k32_VirtualProtect((void*)a, to - a, p, &old));
 }
 long __FTL_NR_mprotect(long a, long n, long prot, long, long, long) {
+  if (!(a & 4095) && !prot && n > 0 && __ftl_win_lazy) {
+    long e = __ftl_win_unlazy((unsigned long)a, (unsigned long)a + (((unsigned long)n + 4095) & ~4095UL));
+    if (e) return e;
+  }
   return a & 4095 ? -22 : __ftl_win_each((unsigned long)a, (unsigned long)n, __ftl_win_protect, prot);
 }
 static long __ftl_win_map_file(long a, long n, long prot, long flags, long fd, long off) {

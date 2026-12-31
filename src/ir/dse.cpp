@@ -501,8 +501,9 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
         if ((stores = i->op == Op::Store || i->op == Op::MemCopy || lowered_fill(i))) break;
     if (!stores && !verify_memos()) return false;
     AliasInfo ai(m, f, true);
-    Vec<u8> read(usize(ai.num_classes()), 0);
+    Vec<u8> read(usize(ai.num_classes()), 0), stored(usize(f.next_id), 0);
     for (Inst* i : insts_of(f)) {
+        if (i->op == Op::Store) stored[i->ops[0]->id] = stored[i->ops[0]->id] ? 2 : 1;
         if (i->op == Op::Load) read[ai.class_of(i->ops[0])] = 1;
         if (i->op == Op::MemCopy) read[ai.class_of(i->ops[1])] = 1;
         if (i->op == Op::Call && !lowered_fill(i)) ai.for_each_passed_class(i, [&](i32 c) { read[c] = 1; });
@@ -533,6 +534,7 @@ bool eliminate_dead_stores(const Module& m, Function& f) {
                 }
                 if (i->op == Op::Store) {
                     usize a = usize(i->ops[0]->id);
+                    if (stored[a] < 2 && !ai.is_local_class(c)) continue;
                     if (head[a] < 0) touched.push_back(i32(a));
                     survivors.clear();
                     for (i32 k = head[a]; k >= 0; k = next_same[k]) {

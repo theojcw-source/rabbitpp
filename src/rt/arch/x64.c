@@ -249,6 +249,54 @@ __attribute__((pure)) unsigned long strlen(const char* s) {
     if (k) return p - s + __builtin_ctz((unsigned)k);
   }
 }
+unsigned long __ftl_wscan(const int* s, int c, int d, unsigned long n) {
+  struct __ftl_v16 C, D, x, y;
+  if (!n) return 0;
+  __builtin_ftl_vsplat(4, &C, (long)c);
+  __builtin_ftl_vsplat(4, &D, (long)d);
+  const char* p = (const char*)((unsigned long)s & ~15UL);
+  for (unsigned skip = (unsigned)((unsigned long)s & 15);; skip = 0) {
+    __builtin_ftl_vmov(&x, p);
+    __builtin_ftl_vop(0x76, &y, &x, &C);
+    __builtin_ftl_vop(0x76, &x, &x, &D);
+    __builtin_ftl_vop(0xEB, &x, &x, &y);
+    unsigned m = (unsigned)__builtin_ftl_vtoint(0, &x) >> skip << skip;
+    if (m) {
+      unsigned long i = (unsigned long)(p + __builtin_ctz(m) - (const char*)s) >> 2;
+      return i < n ? i : n;
+    }
+    p += 16;
+    if ((unsigned long)(p - (const char*)s) >> 2 >= n) return n;
+  }
+}
+unsigned long __ftl_wcopy(int* d, const int* s, unsigned long n) {
+  struct __ftl_v16 x, y, z;
+  __builtin_ftl_vsplat(8, &z, 0);
+  unsigned long i = 0;
+  while (n - i >= 4) {
+    if (((unsigned long)(s + i) & 4095) > 4080) {
+      if (!s[i]) return i;
+      d[i] = s[i];
+      i++;
+      continue;
+    }
+    __builtin_ftl_vmov(&x, s + i);
+    __builtin_ftl_vop(0x76, &y, &x, &z);
+    if (__builtin_ftl_vtoint(0, &y)) return i;
+    __builtin_ftl_vmov(d + i, &x);
+    i += 4;
+  }
+  return i;
+}
+long __ftl_wcsdiff16(const int* a, const int* b) {
+  struct __ftl_v16 x, y, z;
+  __builtin_ftl_vmov(&x, a);
+  __builtin_ftl_vmov(&y, b);
+  __builtin_ftl_vsplat(8, &z, 0);
+  __builtin_ftl_vop(0x76, &y, &y, &x);
+  __builtin_ftl_vop(0x76, &z, &z, &x);
+  return (long)(((unsigned)__builtin_ftl_vtoint(0, &y) ^ 0xffffu) | (unsigned)__builtin_ftl_vtoint(0, &z));
+}
 long __ftl_mismatch16(const char* x, const char* y, long n) {
   struct __ftl_v16 u, v;
   __builtin_ftl_vmov(&u, x);
@@ -384,6 +432,15 @@ long __ftl_strdiff16(const char* a, const char* b) {
   __builtin_ftl_vop(0x74, &z, &z, &x);
   return (long)(((unsigned)__builtin_ftl_vtoint(0, &y) ^ 0xffffu) | (unsigned)__builtin_ftl_vtoint(0, &z));
 }
+long __ftl_strdiff32(const char* a, const char* b) {
+  struct __ftl_v32 x, y, z;
+  __builtin_ftl_ymov(&x, a);
+  __builtin_ftl_ymov(&y, b);
+  __builtin_ftl_vsplat(8 | 256, &z, 0);
+  __builtin_ftl_vop(0xE0008074L, &y, &y, &x);
+  __builtin_ftl_vop(0xE0008074L, &z, &z, &x);
+  return (long)(~(unsigned)__builtin_ftl_vtoint(16, &y) | (unsigned)__builtin_ftl_vtoint(16, &z));
+}
 __attribute__((noinline)) char* __ftl_strchrnul32(const char* p, int c) {
   struct __ftl_v32 v, z, x, y, t, u;
   __builtin_ftl_vsplat(4 | 256, &v, (long)((unsigned char)c * 0x1010101u));
@@ -430,6 +487,23 @@ __attribute__((noinline)) char* strchrnul(const char* s, int c) {
     if (m) return (char*)p + __builtin_ctz(m);
   }
 }
+__attribute__((noinline)) char* __ftl_strrchr32(const char* p, int c, const char* r) {
+  struct __ftl_v32 v, z, x, y, t;
+  __builtin_ftl_vsplat(4 | 256, &v, (long)((unsigned char)c * 0x1010101u));
+  __builtin_ftl_vsplat(8 | 256, &z, 0);
+  if ((unsigned long)p & 16) p -= 16;
+  for (;; p += 32) {
+    __builtin_ftl_ymov(&x, p);
+    __builtin_ftl_vop(0xE0008074L, &y, &x, &v);
+    __builtin_ftl_vop(0xE0008074L, &x, &x, &z);
+    __builtin_ftl_vop(0xE00080EBL, &t, &x, &y);
+    if (!__builtin_ftl_vtoint(16, &t)) continue;
+    unsigned m = (unsigned)__builtin_ftl_vtoint(16, &y), e = (unsigned)__builtin_ftl_vtoint(16, &x);
+    if (e) m &= e ^ (e - 1);
+    if (m) r = p + 31 - __builtin_clz(m);
+    if (e) return (char*)r;
+  }
+}
 __attribute__((noinline)) char* strrchr(const char* s, int c) {
   struct __ftl_v16 v, z, x, y;
   __builtin_ftl_vsplat(4, &v, (long)((unsigned char)c * 0x1010101u));
@@ -438,6 +512,7 @@ __attribute__((noinline)) char* strrchr(const char* s, int c) {
   const char* p = (const char*)(a & ~15UL);
   const char* r = 0;
   for (unsigned skip = (unsigned)(a & 15);; p += 16, skip = 0) {
+    if ((__builtin_ftl_isa() & 256) && p - s >= 64) return __ftl_strrchr32(p, c, r);
     __builtin_ftl_vmov(&x, p);
     __builtin_ftl_vop(0x74, &y, &x, &v);
     __builtin_ftl_vop(0x74, &x, &x, &z);
@@ -450,13 +525,25 @@ __attribute__((noinline)) char* strrchr(const char* s, int c) {
     if (m) r = p + 31 - __builtin_clz(m);
   }
 }
+__attribute__((noinline)) unsigned long __ftl_span_table(const char* s, const char* a, int in, unsigned long n) {
+  unsigned char stop[256];
+  memset(stop, in, 256);
+  for (; *a; a++) stop[(unsigned char)*a] = !in;
+  stop[0] = 1;
+  for (;; n += 4) {
+    if (stop[(unsigned char)s[n]]) return n;
+    if (stop[(unsigned char)s[n + 1]]) return n + 1;
+    if (stop[(unsigned char)s[n + 2]]) return n + 2;
+    if (stop[(unsigned char)s[n + 3]]) return n + 3;
+  }
+}
 __attribute__((noinline)) unsigned long __ftl_span(const char* s, const char* a, int in) {
   int k = 0;
-  while (k < 5 && a[k]) k++;
+  while (k < 6 && a[k]) k++;
   if (in && !k) return 0;
-  if (k + !in <= 4) {
-    struct __ftl_v16 S[4], x, t, u;
-    for (int j = 0; j < 4; j++) __builtin_ftl_vsplat(4, &S[j], (long)((unsigned char)(j < k ? a[j] : in ? a[0] : 0) * 0x1010101u));
+  if (k + !in <= 5) {
+    struct __ftl_v16 S[5], x, t, u;
+    for (int j = 0; j < 5; j++) __builtin_ftl_vsplat(4, &S[j], (long)((unsigned char)(j < k ? a[j] : in ? a[0] : 0) * 0x1010101u));
     unsigned long ad = (unsigned long)s;
     const char* p = (const char*)(ad & ~15UL);
     for (unsigned skip = (unsigned)(ad & 15);; p += 16, skip = 0) {
@@ -468,6 +555,10 @@ __attribute__((noinline)) unsigned long __ftl_span(const char* s, const char* a,
       __builtin_ftl_vop(0xEB, &t, &t, &u);
       __builtin_ftl_vop(0x74, &u, &x, &S[3]);
       __builtin_ftl_vop(0xEB, &t, &t, &u);
+      if (k + !in == 5) {
+        __builtin_ftl_vop(0x74, &u, &x, &S[4]);
+        __builtin_ftl_vop(0xEB, &t, &t, &u);
+      }
       unsigned m = (unsigned)__builtin_ftl_vtoint(0, &t);
       if (in) m ^= 0xffffu;
       m = m >> skip << skip;
@@ -483,22 +574,24 @@ __attribute__((noinline)) unsigned long __ftl_span(const char* s, const char* a,
     unsigned nul = (unsigned)__builtin_ftl_vtoint(0, &v);
     if (nul) {
       unsigned live = (nul & (0u - nul)) - 1;
-      for (unsigned long n = 0;; n++) {
+      for (unsigned long n = 0; n < 64; n++) {
         unsigned char c = (unsigned char)s[n];
         if (!c) return n;
         __builtin_ftl_vsplat(4, &v, (long)(c * 0x1010101u));
         __builtin_ftl_vop(0x74, &v, &v, &A);
         if ((((unsigned)__builtin_ftl_vtoint(0, &v) & live) != 0) != in) return n;
       }
+      return __ftl_span_table(s, a, in, 64);
     }
   }
   unsigned long set[4] = {0, 0, 0, 0};
-  for (; *a; a++) set[(unsigned char)*a >> 6] |= 1UL << ((unsigned char)*a & 63);
+  for (const char* q = a; *q; q++) set[(unsigned char)*q >> 6] |= 1UL << ((unsigned char)*q & 63);
   if (!in) set[0] |= 1;
-  for (unsigned long n = 0;; n++) {
+  for (unsigned long n = 0; n < 64; n++) {
     unsigned char c = (unsigned char)s[n];
     if ((int)(set[c >> 6] >> (c & 63) & 1) != in) return n;
   }
+  return __ftl_span_table(s, a, in, 64);
 }
 __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
   if (!n) return 0;
@@ -511,7 +604,10 @@ __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
   if (m) return (char*)s + __builtin_ctz(m);
   if (n <= 16 - off) return 0;
   n -= 16 - off;
-  for (p += 16; n >= 16; p += 16, n -= 16) {
+  p += 16;
+  if ((__builtin_ftl_isa() & 256) && n > 96)
+    return __ftl_memchr32_tail(p, c, n > (~0UL >> 1) - (unsigned long)p ? (const char*)(~0UL >> 1) : p + n);
+  for (; n >= 16; p += 16, n -= 16) {
     m = (unsigned)__ftl_eq16(p, &v);
     if (m) return (char*)p + __builtin_ctz(m);
   }
@@ -520,6 +616,17 @@ __attribute__((pure)) void* memchr(const void* s, int c, unsigned long n) {
     if (m) return (char*)p + __builtin_ctz(m);
   }
   return 0;
+}
+void* memrchr(const void* s, int c, unsigned long n);
+__attribute__((noinline)) void* __ftl_memrchr32(const char* b, int c, const char* p) {
+  struct __ftl_v32 v;
+  __builtin_ftl_vsplat(4 | 256, &v, (long)((unsigned char)c * 0x1010101u));
+  while (p - b >= 32) {
+    p -= 32;
+    unsigned m = __ftl_eq32(p, &v);
+    if (m) return (char*)p + 31 - __builtin_clz(m);
+  }
+  return memrchr(b, c, (unsigned long)(p - b));
 }
 __attribute__((pure)) void* memrchr(const void* s, int c, unsigned long n) {
   if (!n) return 0;
@@ -531,6 +638,7 @@ __attribute__((pure)) void* memrchr(const void* s, int c, unsigned long n) {
   for (;; m = (unsigned)__ftl_eq16(p, &v)) {
     if (p < b) m = m >> (b - p) << (b - p);
     if (m) return (char*)p + 31 - __builtin_clz(m);
+    if ((__builtin_ftl_isa() & 256) && p - b >= 64) return __ftl_memrchr32(b, c, p);
     if (p <= b) return 0;
     p -= 16;
   }

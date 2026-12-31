@@ -47,11 +47,461 @@ struct ucontext_t {
 #endif
 //@section cxxabi.h
 const type_info* __ftl_exc_type_info();
-namespace abi {
-inline char* __cxa_demangle(const char*, char*, size_t*, int* status) {
-  if (status) *status = -2;
-  return nullptr;
+struct __ftl_demangler {
+  struct Ty {
+    string l, r;
+    bool fn = false, pack = false;
+    bool tmpl = false, noret = false;
+    bool arr = false;
+    bool tparam = false;
+    char ref = 0;
+    long count = 0;
+    string s() const { return l + r; }
+  };
+  const char* p;
+  vector<Ty> subs, targs, last_targs;
+  bool bad = false;
+  int depth = 0;
+  bool special = false;
+  long seen_pack = -1, listed = 0;
+  Ty one;
+  long discriminator() {
+    if (eat('_')) return 1;
+    long n = number();
+    if (!eat('_')) bad = true;
+    return n + 2;
+  }
+  const char* tparam_end = nullptr;
+  static void join(string& s, long& gap, const string& e, bool first) {
+    if (first) s += e;
+    else if (e.empty()) ++gap;
+    else {
+      for (; gap; --gap) s += ", ";
+      s += ", " + e;
+    }
+  }
+  int in_local = 0;
+  int in_targs = 0;
+  int in_lambda = 0;
+  bool no_keep_fn = false;
+  bool eat(char c) { return *p == c ? ++p, true : false; }
+  Ty fail() { return bad = true, Ty(); }
+  Ty keep(Ty t) { return subs.push_back(t), t; }
+  long number() {
+    long n = 0;
+    if (*p < '0' || *p > '9') return bad = true, 0;
+    while (*p >= '0' && *p <= '9' && n < 1000000) n = n * 10 + (*p++ - '0');
+    return n;
+  }
+  string source_name() {
+    long n = number();
+    string s;
+    for (; n > 0 && *p; --n) s += *p++;
+    if (n) bad = true;
+    return s.starts_with("_GLOBAL__N") ? string("(anonymous namespace)") : s;
+  }
+  static const char* builtin(char c) {
+    switch (c) {
+      case 'v': return "void"; case 'w': return "wchar_t"; case 'b': return "bool"; case 'c': return "char";
+      case 'a': return "signed char"; case 'h': return "unsigned char"; case 's': return "short"; case 't': return "unsigned short";
+      case 'i': return "int"; case 'j': return "unsigned int"; case 'l': return "long"; case 'm': return "unsigned long";
+      case 'x': return "long long"; case 'y': return "unsigned long long"; case 'n': return "__int128";
+      case 'o': return "unsigned __int128"; case 'f': return "float"; case 'd': return "double"; case 'e': return "long double";
+      case 'g': return "__float128"; case 'z': return "...";
+    }
+    return nullptr;
+  }
+  static string digits(long n) {
+    string s;
+    do s = string(1, char('0' + n % 10)) + s;
+    while (n /= 10);
+    return s;
+  }
+  long seq() {
+    long n = 0;
+    if (eat('_')) return 0;
+    for (; *p && *p != '_'; ++p) {
+      int d = *p >= '0' && *p <= '9' ? *p - '0' : *p >= 'A' && *p <= 'Z' ? *p - 'A' + 10 : 99;
+      if (d == 99 || n > 100000) return bad = true, 0;
+      n = n * 36 + d;
+    }
+    if (!eat('_')) bad = true;
+    return n + 1;
+  }
+  Ty subst() {
+    switch (*p) {
+      case 't': return ++p, Ty{"std"};
+      case 'a': return ++p, Ty{"std::allocator"};
+      case 'b': return ++p, Ty{"std::basic_string"};
+      case 's': return ++p, Ty{"std::string"};
+      case 'i': return ++p, Ty{"std::istream"};
+      case 'o': return ++p, Ty{"std::ostream"};
+      case 'd': return ++p, Ty{"std::iostream"};
+    }
+    long n = seq();
+    if (bad || n >= (long)subs.size() || (in_lambda && subs[(unsigned long)n].tparam)) return fail();
+    if (subs[(unsigned long)n].pack) seen_pack = subs[(unsigned long)n].count;
+    return subs[(unsigned long)n];
+  }
+  string list(char end) {
+    string s;
+    long n = 0, gap = 0;
+    while (!bad && !eat(end)) {
+      one = arg();
+      join(s, gap, one.s(), !n++);
+      if (!*p && end) bad = true;
+    }
+    listed = n;
+    return s;
+  }
+  Ty arg() {
+    if (eat('L')) {
+      if (*p == '_') return fail();
+      char k = *p;
+      Ty t = type();
+      if (k == 'D') return eat('E') || (eat('0') && eat('E')) ? Ty{"nullptr"} : fail();
+      bool neg = eat('n');
+      string v;
+      while (*p && *p != 'E') v += *p++;
+      if (!eat('E')) return fail();
+      if (neg) v = "-" + v;
+      if (k == 'b') return Ty{v == "0" ? "false" : "true"};
+      if (k == 'i') return Ty{v};
+      if (k == 'j') return Ty{v + "u"};
+      if (k == 'l') return Ty{v + "l"};
+      if (k == 'm') return Ty{v + "ul"};
+      if (k == 'x') return Ty{v + "ll"};
+      if (k == 'y') return Ty{v + "ull"};
+      if (k == 'f' || k == 'd' || k == 'e') return Ty{"(" + t.s() + ")[" + v + "]"};
+      return Ty{"(" + t.s() + ")" + v};
+    }
+    if (eat('J')) {
+      Ty t{list('E')};
+      if (listed == 1) t = one;
+      t.pack = true, t.count = listed;
+      return t;
+    }
+    return *p == 'X' ? fail() : type();
+  }
+  string template_args(string& last) {
+    vector<Ty> mine;
+    string s = "<";
+    long gap = 0;
+    ++in_targs;
+    while (!bad && !eat('E')) {
+      Ty t = arg();
+      join(s, gap, t.s(), mine.empty());
+      mine.push_back(t);
+      if (!*p) bad = true;
+    }
+    --in_targs;
+    last_targs = mine;
+    last.clear();
+    return s + (s.back() == '>' && !gap ? " >" : ">");
+  }
+  string unqualified(const string& cls) {
+    string s;
+    special = false;
+    if (*p >= '0' && *p <= '9') s = source_name();
+    else if ((*p == 'C' && p[1] >= '1' && p[1] <= '5') || (*p == 'D' && p[1] >= '0' && p[1] <= '5')) {
+      if (cls.starts_with("{")) bad = true;
+      s = (*p == 'D' ? "~" : "") + cls.substr(0, cls.find("[abi:"));
+      p += 2, special = true;
+    }
+    else if (*p == 'U' && p[1] == 'l') {
+      if (!in_local) bad = true;
+      p += 2;
+      vector<Ty> sv;
+      swap(sv, targs);
+      ++in_lambda;
+      string a = list('E');
+      --in_lambda;
+      swap(sv, targs);
+      s = "{lambda(" + (a == "void" ? string() : a) + ")#" + digits(discriminator()) + "}";
+    } else if (*p == 'U' && p[1] == 't') p += 2, s = "{unnamed type#" + digits(discriminator()) + "}";
+    else if (*p == 'L') return ++p, unqualified(cls);
+    else {
+      static const char* const ops[] = {"nw new", "na new[]", "dl delete", "da delete[]", "ps+", "ng-", "ad&", "de*", "co~", "pl+", "mi-", "ml*",
+          "dv/", "rm%", "an&", "or|", "eo^", "aS=", "pL+=", "mI-=", "mL*=", "dV/=", "rM%=", "aN&=", "oR|=", "eO^=", "ls<<", "rs>>",
+          "lS<<=", "rS>>=", "eq==", "ne!=", "lt<", "gt>", "le<=", "ge>=", "ss<=>", "nt!", "aa&&", "oo||", "pp++", "mm--", "cm,", "pm->*",
+          "pt->", "cl()", "ix[]"};
+      if (*p == 'c' && p[1] == 'v') {
+        p += 2;
+        const char* q = p + 1;
+        while (*p == 'T' && *q && *q != '_') ++q;
+        if (*p == 'T' && *q == '_' && q[1] == 'I') bad = true;
+        string t = "operator " + type().s();
+        return special = true, t;
+      }
+      for (const char* o : ops)
+        if (*p == o[0] && p[1] == o[1]) {
+          p += 2;
+          s = string("operator") + (o + 2);
+          break;
+        }
+      if (s.empty()) bad = true;
+    }
+    while (*p == 'B') ++p, s += "[abi:" + source_name() + "]";
+    return s;
+  }
+  Ty nested() {
+    string q, cur, last;
+    bool tmpl = false, noret = false;
+    for (;; ++p)
+      if (*p == 'K') q = " const" + q;
+      else if (*p == 'V') q = " volatile" + q;
+      else if (*p == 'r') q = " restrict" + q;
+      else break;
+    if (eat('R')) q += " &";
+    else if (eat('O')) q += " &&";
+    while (!bad && !eat('E')) {
+      bool was = noret;
+      tmpl = noret = false;
+      if (*p == 'S') {
+        ++p;
+        static const char* const full[] = {"sbasic_string<char, std::char_traits<char>, std::allocator<char> >",
+            "ibasic_istream<char, std::char_traits<char> >", "obasic_ostream<char, std::char_traits<char> >",
+            "dbasic_iostream<char, std::char_traits<char> >"};
+        const char* f = nullptr;
+        if (cur.empty() && (p[1] == 'C' || p[1] == 'D'))
+          for (const char* x : full)
+            if (*p == x[0]) f = x + 1;
+        if (f) {
+          ++p, cur = string("std::") + f;
+          last = cur.substr(5, cur.find('<') - 5);
+          continue;
+        }
+        cur = subst().s();
+        unsigned long c = cur.rfind(':');
+        last = cur.substr(c == string::npos ? 0 : c + 1);
+        continue;
+      }
+      if (*p == 'T') {
+        cur = type().s();
+        continue;
+      }
+      if (eat('I')) {
+        string keep_last = last;
+        cur += (cur.ends_with("<") ? " " : "") + template_args(last);
+        last = keep_last;
+        tmpl = true, noret = was;
+      } else {
+        last = unqualified(last);
+        cur += (cur.empty() ? "" : "::") + last;
+        noret = special;
+      }
+      if (*p != 'E') subs.push_back(Ty{cur});
+      if (!*p) bad = true;
+    }
+    Ty t{cur};
+    t.r = q;
+    t.tmpl = tmpl, t.noret = noret;
+    return t;
+  }
+  Ty name(bool is_type) {
+    if (eat('N')) {
+      Ty t = nested();
+      return is_type ? keep(t) : t;
+    }
+    if (eat('Z')) {
+      if (in_targs) return fail();
+      string f = encoding(false);
+      if (!eat('E')) return fail();
+      if (eat('s')) return Ty{f + "::string literal"};
+      ++in_local;
+      Ty t = name(false);
+      --in_local;
+      if (*p == '_') {
+        ++p;
+        if (eat('_')) number(), eat('_');
+        else number();
+      }
+      t.l = f + "::" + t.l;
+      return is_type ? keep(t) : t;
+    }
+    string cur, last;
+    bool known = false;
+    special = false;
+    if (*p == 'S' && p[1] == 't') p += 2, last = unqualified(""), cur = "std::" + last;
+    else if (*p == 'S') {
+      ++p;
+      Ty s = subst();
+      if (*p != 'I') return s;
+      cur = s.s(), known = true;
+    }
+    else last = cur = unqualified("");
+    Ty t;
+    t.noret = special;
+    if (*p == 'I') {
+      if (!known) subs.push_back(Ty{cur});
+      ++p;
+      cur += (cur.ends_with("<") ? " " : "") + template_args(last);
+      known = false;
+      t.tmpl = true;
+    }
+    t.l = cur;
+    return !known && is_type ? keep(t) : t;
+  }
+  static Ty wrap(Ty t, const char* mark) {
+    if (t.fn) return Ty{t.l + "(" + mark, (t.arr ? ") " : ")") + t.r};
+    t.l += mark;
+    return t;
+  }
+  Ty type() {
+    if (bad || !*p || ++depth > 200) return fail();
+    Ty t = type_at();
+    --depth;
+    return t;
+  }
+  Ty type_at() {
+    if (const char* b = builtin(*p)) return ++p, Ty{b};
+    switch (*p) {
+      case 'P': return ++p, keep(wrap(type(), "*"));
+      case 'R': case 'O': {
+        char k = *p++ == 'R' ? 1 : 2;
+        Ty t = type();
+        if (t.ref) {
+          if (k == 1 && t.ref == 2) t.l.pop_back(), t.ref = 1;
+          return keep(t);
+        }
+        t = wrap(t, k == 1 ? "&" : "&&");
+        t.ref = k;
+        return keep(t);
+      }
+      case 'K': case 'V': case 'r': {
+        const char* q = *p == 'K' ? " const" : *p == 'V' ? " volatile" : " restrict";
+        ++p;
+        no_keep_fn = *p == 'F';
+        Ty t = type();
+        if (!t.fn && t.l.ends_with(q)) return keep(t);
+        t.ref = 0;
+        if (t.arr) {
+          if (t.l.ends_with(" ")) t.l.pop_back();
+          t.l += string(q) + " ";
+        } else if (t.fn) t.r += q;
+        else t.l += q;
+        return keep(t);
+      }
+      case 'F': {
+        ++p;
+        bool nk = no_keep_fn;
+        no_keep_fn = false;
+        eat('Y');
+        Ty ret = type();
+        string a = list('E');
+        Ty t{ret.l + (ret.r.empty() ? " " : ""), "(" + (a == "void" ? string() : a) + ")" + ret.r};
+        t.fn = true;
+        return nk ? t : keep(t);
+      }
+      case 'A': {
+        ++p;
+        string n;
+        while (*p && *p != '_') n += *p++;
+        if (!eat('_')) return fail();
+        Ty e = type();
+        Ty t{e.l + (e.fn || e.l.ends_with(" ") ? "" : " "), "[" + n + "]" + e.r};
+        t.fn = t.arr = true;
+        return keep(t);
+      }
+      case 'M': {
+        ++p;
+        string c = type().s();
+        Ty m = type();
+        string mark = c + "::*";
+        return keep(m.fn ? wrap(m, mark.c_str()) : Ty{m.l + " " + mark, m.r});
+      }
+      case 'T': {
+        ++p;
+        long n = seq();
+        Ty t = !bad && n < (long)targs.size() ? targs[(unsigned long)n] : fail();
+        tparam_end = p;
+        t.tparam = true;
+        if (t.pack) seen_pack = t.count;
+        subs.push_back(t);
+        if (*p == 'I') {
+          string last;
+          ++p;
+          t.l += template_args(last);
+          subs.push_back(t);
+        }
+        return t;
+      }
+      case 'D':
+        switch (p[1]) {
+          case 'n': return p += 2, Ty{"decltype(nullptr)"};
+          case 'i': return p += 2, Ty{"char32_t"};
+          case 's': return p += 2, Ty{"char16_t"};
+          case 'u': return p += 2, Ty{"char8_t"};
+          case 'a': return p += 2, Ty{"auto"};
+          case 'c': return p += 2, Ty{"decltype(auto)"};
+          case 'p': {
+            p += 2;
+            const char* at = p;
+            long sv = seen_pack;
+            seen_pack = -1;
+            Ty t = type();
+            if (!(*at == 'T' && tparam_end == p) && seen_pack >= 0) {
+              if (seen_pack > 1) return fail();
+              if (!seen_pack) t = Ty{};
+              t.pack = true, t.count = seen_pack;
+            }
+            seen_pack = sv;
+            return keep(t);
+          }
+          case 'o': {
+            p += 2;
+            no_keep_fn = *p == 'F';
+            Ty t = type();
+            t.r += " noexcept";
+            return keep(t);
+          }
+        }
+        return fail();
+    }
+    return name(true);
+  }
+  string encoding(bool with_ret = true) {
+    vector<Ty> outer = targs;
+    struct Restore {
+      vector<Ty>& to;
+      vector<Ty>& from;
+      ~Restore() { swap(to, from); }
+    } restore{targs, outer};
+    Ty n = name(false);
+    if (n.tmpl) targs = last_targs;
+    if (!*p || *p == 'E' || *p == '.') return n.s();
+    Ty ret;
+    if (n.tmpl && !n.noret) ret = type();
+    if (!with_ret) ret = Ty{};
+    string a;
+    long gap = 0;
+    for (bool first = true; !bad && *p && *p != 'E' && *p != '.'; first = false) join(a, gap, type().s(), first);
+    string l = ret.l.empty() || !ret.r.empty() ? ret.l : ret.l + " ";
+    return l + n.l + "(" + (a == "void" ? string() : a) + ")" + n.r + ret.r;
+  }
+};
+inline char* __ftl_demangle(const char* m, char* buf, size_t* n, int* status) {
+  int none;
+  if (!status) status = &none;
+  if (!m || (buf && !n)) return *status = -3, nullptr;
+  __ftl_demangler d{m};
+  string s;
+  if (m[0] == '_' && m[1] == 'Z') d.p += 2, s = d.encoding();
+  else s = d.type().s();
+  if (*d.p == '.' && m[0] == '_') s += " [clone " + string(d.p) + "]", d.p += strlen(d.p);
+  if (d.bad || *d.p) return *status = -2, nullptr;
+  if (!buf || *n < s.size() + 1) {
+    char* b = (char*)realloc(buf, s.size() + 1);
+    if (!b) return *status = -1, nullptr;
+    buf = b;
+    if (n) *n = s.size() + 1;
+  }
+  memcpy(buf, s.c_str(), s.size() + 1);
+  *status = 0;
+  return buf;
 }
+namespace abi {
+inline char* __cxa_demangle(const char* m, char* buf, size_t* n, int* status) { return std::__ftl_demangle(m, buf, n, status); }
 inline std::type_info* __cxa_current_exception_type() { return const_cast<std::type_info*>(std::__ftl_exc_type_info()); }
 }
 //@section elf.h link.h
@@ -155,6 +605,12 @@ constexpr long DT_NULL = 0, DT_NEEDED = 1, DT_PLTRELSZ = 2, DT_PLTGOT = 3, DT_HA
                DT_VERNEEDNUM = 0x6fffffff;
 constexpr int SHN_LORESERVE = 0xff00, VER_FLG_BASE = 1, VER_FLG_WEAK = 2, VER_NDX_LOCAL = 0, VER_NDX_GLOBAL = 1;
 #if defined(__linux__)
+struct link_map {
+  Elf64_Addr l_addr;
+  char* l_name;
+  Elf64_Dyn* l_ld;
+  link_map *l_next, *l_prev;
+};
 struct dl_phdr_info {
   Elf64_Addr dlpi_addr;
   const char* dlpi_name;
@@ -178,12 +634,17 @@ inline int dl_iterate_phdr(int (*callback)(dl_phdr_info*, size_t, void*), void* 
 }
 #endif
 //@section utility
+template <class T> constexpr bool __ftl_std_int = is_integral_v<T> && !is_const_v<T> && !is_volatile_v<T>
+    && !is_same_v<T, bool> && !is_same_v<T, char> && !is_same_v<T, wchar_t> && !is_same_v<T, char8_t>
+    && !is_same_v<T, char16_t> && !is_same_v<T, char32_t>;
 template <class T, class U> constexpr bool cmp_equal(T t, U u) {
+  static_assert(__ftl_std_int<T> && __ftl_std_int<U>, "an integer type is needed: not bool, a character type or a floating-point type");
   if constexpr (is_signed_v<T> == is_signed_v<U>) return t == u;
   else if constexpr (is_signed_v<T>) return t < 0 ? false : (make_unsigned_t<T>)t == u;
   else return u < 0 ? false : t == (make_unsigned_t<U>)u;
 }
 template <class T, class U> constexpr bool cmp_less(T t, U u) {
+  static_assert(__ftl_std_int<T> && __ftl_std_int<U>, "an integer type is needed: not bool, a character type or a floating-point type");
   if constexpr (is_signed_v<T> == is_signed_v<U>) return t < u;
   else if constexpr (is_signed_v<T>) return t < 0 ? true : (make_unsigned_t<T>)t < u;
   else return u < 0 ? false : t < (make_unsigned_t<U>)u;
@@ -193,6 +654,7 @@ template <class T, class U> constexpr bool cmp_greater(T t, U u) { return cmp_le
 template <class T, class U> constexpr bool cmp_less_equal(T t, U u) { return !cmp_less(u, t); }
 template <class T, class U> constexpr bool cmp_greater_equal(T t, U u) { return !cmp_less(t, u); }
 template <class R, class T> constexpr bool in_range(T t) {
+  static_assert(__ftl_std_int<R> && __ftl_std_int<T>, "an integer type is needed: not bool, a character type or a floating-point type");
   R lo = numeric_limits<R>::min(), hi = numeric_limits<R>::max();
   return cmp_greater_equal(t, lo) && cmp_less_equal(t, hi);
 }

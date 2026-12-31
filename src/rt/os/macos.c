@@ -116,7 +116,7 @@ static long __ftl_mac_stat_out(int r, const struct __ftl_mac_stat* m, struct sta
   st->st_dev = (unsigned)m->dev, st->st_ino = m->ino, st->st_mode = m->mode, st->st_nlink = m->nlink;
   st->st_uid = m->uid, st->st_gid = m->gid, st->st_rdev = (unsigned)m->rdev, st->st_size = m->size;
   st->st_blksize = m->blksize, st->st_blocks = m->blocks;
-  memcpy(&st->st_atim, m->atim, 16), memcpy(&st->st_mtim, m->mtim, 16), memcpy(&st->st_ctim, m->ctim, 16);
+  memcpy(&st->st_atim, m->atim, 16), memcpy(&st->st_mtim, m->mtim, 16), memcpy(&st->st_ctim, m->ctim, 16), memcpy(&st->st_birthtimespec, m->birth, 16);
   return 0;
 }
 static int __ftl_mac_at(long flags) {
@@ -192,14 +192,10 @@ long __FTL_NR_getdents64(long fd, long p, long n, long, long, long) {
   if (got < 0) return __ftl_mac_ret(-1);
   for (long at = 0; at < got;) {
     char* e = b + at;
-    unsigned short len = *(unsigned short*)(e + 16), name = *(unsigned short*)(e + 18);
-    unsigned char type = (unsigned char)e[20];
+    unsigned short len = *(unsigned short*)(e + 16);
     at += len;
     if (!*(unsigned long*)e) continue;
-    __builtin_memmove(b + out, e, 18);
-    b[out + 18] = (char)type;
-    __builtin_memmove(b + out + 19, e + 21, name);
-    b[out + 19 + name] = 0;
+    __builtin_memmove(b + out, e, len);
     out += len;
   }
   return got && !out ? __FTL_NR_getdents64(fd, p, n, 0, 0, 0) : out;
@@ -631,7 +627,7 @@ static unsigned __ftl_mac_addr(long a, long n, unsigned char* b) {
   if (!a) return 0;
   n = n < 0 ? 0 : n > 128 ? 128 : n;
   memcpy(b, (void*)a, (unsigned long)n);
-  int f = *(unsigned short*)a;
+  int f = ((unsigned char*)a)[1];
   if (f == 1 && n > 106) {
     const unsigned char* end = (const unsigned char*)memchr(b + 2, 0, (unsigned long)n - 2);
     if ((end ? end - b : n) > 106) return ~0u;
@@ -642,10 +638,9 @@ static unsigned __ftl_mac_addr(long a, long n, unsigned char* b) {
 }
 static void __ftl_mac_addr_out(const unsigned char* b, unsigned got, long a, long n) {
   if (!a || !n) return;
-  unsigned short f = b[1] == 30 ? 10 : b[1];
   unsigned room = *(unsigned*)n, k = got < room ? got : room;
   memcpy((void*)a, b, k);
-  memcpy((void*)a, &f, k < 2 ? k : 2);
+  if (k > 1 && b[1] == 30) ((unsigned char*)a)[1] = 10;
   *(unsigned*)n = got;
 }
 static int __ftl_mac_opt(long level, long name) {
@@ -709,8 +704,21 @@ long __FTL_NR_recvfrom(long fd, long p, long n, long flags, long a, long an) {
   if (r >= 0) __ftl_mac_addr_out(b, k, a, an);
   return r;
 }
+__attribute__((noinline, cold)) static long __ftl_mac_group(const unsigned* v, long* n, long size, unsigned* b) {
+  if (*n < size) return *n = 0;
+  *n = size -= 4;
+  if (!v) return 0;
+  b[0] = v[0];
+  for (long i = 1; i < size / 4; i++) {
+    b[i] = v[i + 1];
+    if (i % 32 == 1) b[i] = (b[i] & 0xffff0000) | ((b[i] >> 8 & 255) == 2 ? 0x0210 : (b[i] >> 8 & 255) == 10 ? 0x1e1c : 0xff1c);
+  }
+  return (long)b;
+}
 long __FTL_NR_setsockopt(long fd, long level, long name, long v, long n, long) {
   int o = __ftl_mac_opt(level, name);
+  unsigned b[65];
+  if (name >= 42 && name <= 47 && (level == 0 || level == 41)) v = __ftl_mac_group((const unsigned*)v, &n, o <= 81 ? 136 : 264, b);
   return o < 0 ? -92 : __ftl_mac_ret(__darwin_setsockopt((int)fd, level == 1 ? 0xffff : (int)level, o, (void*)v, (unsigned)n));
 }
 long __FTL_NR_getsockopt(long fd, long level, long name, long v, long n, long) {
@@ -887,6 +895,17 @@ long __FTL_NR_exit(long code, long, long, long, long, long) {
   __FTL_NR_futex((long)tid, 1, 0x7fffffff, 0, 0, 0);
   __darwin_pthread_exit(0);
 }
+static long __ftl_mac_thread_handle(pthread_t t) {
+  return t == pthread_self() ? __darwin_pthread_self() : __ftl_mac_pthread(__ftl_thread_tid(t));
+}
+void* pthread_get_stackaddr_np(pthread_t t) {
+  long h = __ftl_mac_thread_handle(t);
+  return h ? __darwin_pthread_get_stackaddr_np(h) : 0;
+}
+unsigned long pthread_get_stacksize_np(pthread_t t) {
+  long h = __ftl_mac_thread_handle(t);
+  return h ? __darwin_pthread_get_stacksize_np(h) : 0;
+}
 int pthread_getattr_np(pthread_t t, pthread_attr_t* a) {
   long h = __ftl_mac_pthread(__ftl_thread_tid(t));
   pthread_attr_init(a);
@@ -894,6 +913,22 @@ int pthread_getattr_np(pthread_t t, pthread_attr_t* a) {
   a->__stack = (long)__darwin_pthread_get_stacksize_np(h);
   a->__r[1] = (long)__darwin_pthread_get_stackaddr_np(h);
   return 0;
+}
+unsigned pthread_mach_thread_np(pthread_t t) {
+  long h = __ftl_mac_pthread(__ftl_thread_tid(t));
+  return h ? __darwin_pthread_mach_thread_np(h) : 0;
+}
+int backtrace(void** buf, int n) { return __darwin_backtrace(buf, n); }
+char** backtrace_symbols(void* const* buf, int n) {
+  char** sys = n > 0 ? __darwin_backtrace_symbols(buf, n) : 0;
+  if (!sys) return 0;
+  unsigned long size = (unsigned long)n * sizeof *sys;
+  for (int i = 0; i < n; i++) size += strlen(sys[i]) + 1;
+  char** r = (char**)malloc(size);
+  char* p = (char*)(r + n);
+  for (int i = 0; r && i < n; i++) p = stpcpy(r[i] = p, sys[i]) + 1;
+  __darwin_free(sys);
+  return r;
 }
 int pthread_setname_np(const char* name) { return (int)__ftl_mac_errno(__darwin_pthread_setname_np(name)); }
 int pthread_getname_np(pthread_t t, char* buf, unsigned long n) { return (int)__ftl_mac_errno(__darwin_pthread_getname_np(__ftl_mac_pthread(__ftl_thread_tid(t)), buf, n)); }
@@ -905,10 +940,21 @@ int pthread_threadid_np(pthread_t t, unsigned long* id) {
 }
 int kqueue(void) { return (int)__ftl_sysret(__ftl_mac_ret(__darwin_kqueue())); }
 int __ftl_mac_kevent(int kq, const void* in, int n, void* out, int room, const void* wait) {
+  unsigned long *c = 0, *e = (unsigned long*)out;
+  for (int i = 0; i < n; i++) {
+    if ((short)((const unsigned long*)in)[4 * i + 1] != -6) continue;
+    if (!c) {
+      if (!(c = (unsigned long*)malloc(32UL * (unsigned long)n))) return -1;
+      in = memcpy(c, in, 32UL * (unsigned long)n);
+    }
+    c[4 * i] = (unsigned long)__ftl_mac_sig((long)c[4 * i]);
+  }
   int r = (int)__ftl_sysret(__ftl_mac_ret(__darwin_kevent(kq, in, n, out, room, wait)));
-  unsigned long* e = (unsigned long*)out;
-  for (int i = 0; i < r; i++, e += 4)
+  free(c);
+  for (int i = 0; i < r; i++, e += 4) {
     if (e[1] >> 16 & 0x4000) e[2] = (unsigned long)__ftl_mac_errno((int)e[2]);
+    if ((short)e[1] == -6) e[0] = (unsigned long)__ftl_mac_sig_out((int)e[0]);
+  }
   return r;
 }
 int pthread_set_qos_class_self_np(unsigned c, int priority) { return (int)__ftl_mac_errno(__darwin_pthread_set_qos_class_self_np(c, priority)); }
@@ -931,11 +977,6 @@ void setprogname(const char* name) {
 }
 int* _NSGetArgc(void) { return &__ftl_argc; }
 char*** _NSGetArgv(void) { return &__ftl_argv; }
-int futimes(int fd, const struct timeval* t) {
-  struct timespec to[2];
-  for (int i = 0; t && i < 2; i++) to[i].tv_sec = t[i].tv_sec, to[i].tv_nsec = t[i].tv_usec * 1000L;
-  return futimens(fd, t ? to : 0);
-}
 typedef unsigned char uuid_t[16];
 int gethostuuid(uuid_t id, const struct timespec* wait) { return (int)__ftl_sysret(__ftl_mac_ret(__darwin_gethostuuid(id, wait))); }
 int fsctl(const char* path, unsigned long what, void* arg, unsigned flags) {

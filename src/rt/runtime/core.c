@@ -20,19 +20,17 @@
              rt_statics_register = __ftl_statics_register,
              rt_stdc = __ftl_stdc, rt_str_append_raw = __ftl_str_append_raw, rt_str_capacity = __ftl_str_capacity,
              rt_str_cmp = __ftl_str_cmp, rt_str_lt = __ftl_str_lt, rt_str_cmp_cstr = __ftl_str_cmp_cstr,
-             rt_str_cmp_raw = __ftl_str_cmp_raw, rt_str_cmp_lit = __ftl_str_cmp_lit, rt_str_cstr = __ftl_str_cstr,
+             rt_str_cmp_lit = __ftl_str_cmp_lit, rt_str_cstr = __ftl_str_cstr,
              rt_str_eq = __ftl_str_eq, rt_str_eq_raw = __ftl_str_eq_raw, rt_str_fill = __ftl_str_fill,
-             rt_str_find_char = __ftl_str_find_char, rt_str_find_cstr = __ftl_str_find_cstr,
-             rt_str_find_raw = __ftl_str_find_raw, rt_str_free = __ftl_str_free,
+             rt_str_free = __ftl_str_free,
              rt_str_from_f64 = __ftl_str_from_f64, rt_str_from_i64 = __ftl_str_from_i64,
              rt_str_from_u64 = __ftl_str_from_u64, rt_str_push = __ftl_str_push, rt_str_set = __ftl_str_set,
              rt_str_copy = __ftl_str_copy, rt_str_set_char = __ftl_str_set_char,
              rt_str_set_cstr = __ftl_str_set_cstr, rt_str_append = __ftl_str_append,
              rt_str_append_cstr = __ftl_str_append_cstr, rt_str_cat = __ftl_str_cat,
-             rt_str_append_sub = __ftl_str_append_sub, rt_str_cmp_sub = __ftl_str_cmp_sub,
-             rt_str_from_ld = __ftl_str_from_ld, rt_str_reserve = __ftl_str_reserve,
-             rt_str_setlen = __ftl_str_resize_zeroed, rt_str_shrink = __ftl_str_shrink,
-             rt_str_splice = __ftl_str_splice, rt_str_substr = __ftl_str_substr, rt_tls_fini = __ftl_tls_fini,
+             rt_str_from_ld = __ftl_str_from_ld,
+             rt_str_setlen = __ftl_str_resize_zeroed,
+             rt_str_substr = __ftl_str_substr, rt_tls_fini = __ftl_tls_fini,
              rt_tls_init = __ftl_tls_init, rt_vec_copy = __ftl_vec_copy, rt_vec_fill_copy = __ftl_vec_fill_copy,
              rt_vec_free = __ftl_vec_free, rt_vec_grow = __ftl_vec_push_slot,
              rt_vec_regrow = __ftl_vec_set_capacity, rt_vec_reserve = __ftl_vec_reserve,
@@ -189,6 +187,10 @@ typedef int memory_order;
 #endif
 
 __thread int errno;
+__attribute__((noinline, cold, noreturn)) void __ftl_null_call(void) {
+  *(volatile int*)0 = 0;
+  __builtin_trap();
+}
 __attribute__((noinline, noreturn)) void __ftl_out_of_memory(void) {
   __builtin_syscall(__FTL_NR_write, 2, (long)"ftlc runtime: out of memory\n", 28);
   __builtin_syscall(__FTL_NR_exit_group, 134);

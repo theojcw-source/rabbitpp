@@ -68,7 +68,10 @@ template <class O> O __ftl_fmt_put(O o, const wstring& s) {
   return o;
 }
 template <class O> format_to_n_result<O> __ftl_fmt_put_n(O o, long n, const wstring& s) {
-  long size = (long)s.size(), k = size < n || n < 0 ? size : n;
+#ifdef __FTL_STRICT_STD
+  if (n < 0) n = 0x7fffffffffffffffL;
+#endif
+  long size = (long)s.size(), k = size < n ? size : n < 0 ? 0 : n;
   for (long i = 0; i < k; ++i) *o = s[i], ++o;
   return format_to_n_result<O>{static_cast<O&&>(o), size};
 }
@@ -167,7 +170,7 @@ template <class E> string __ftl_fmt_welem(const E& x, const char* ub, const char
   __ftl_fmt_wrun(f, x, fc);
   return __ftl_fmt_narrow(o.data(), o.size());
 }
-template <class T> struct __ftl_fmt_tupf<T, wchar_t> {
+template <class T> struct __ftl_fmt_tupf<T, wchar_t> : __ftl_fmt_gate<T, wchar_t> {
   using __ftl_primary_of = T;
   __ftl_fmt_spec __s;
   wstring_view __d[3] = {L", ", L"(", L")"};
@@ -177,7 +180,7 @@ template <class T> struct __ftl_fmt_tupf<T, wchar_t> {
     __ftl_fmt_wspec s(pc);
     bool n = false;
     int t = 0;
-    const char *ub = nullptr, *ue = nullptr, *r = __ftl_fmt_rparse(s.__n.begin(), s.__n.end(), __s, n, t, ub, ue);
+    const char* r = __ftl_fmt_tparse(s.__n.begin(), s.__n.end(), __s, n, t);
     if (t == 'm') __d[0] = L": ";
     if (n || t == 'm') __d[1] = __d[2] = L"";
     return s.end(r);
@@ -389,6 +392,7 @@ unsigned long formatted_size(const locale&, const F& f, const A&... a) {
 //@section &wfmt chrono
 template <class T> concept __ftl_cal_text = requires(char* b, const T& v) { __ftl_cal_put(b, v); };
 template <class S> struct __ftl_wbytes {
+  using char_type = wchar_t;
   S& __is;
   char __b[4];
   int __i = 0, __n = 0;
@@ -408,13 +412,17 @@ template <class S> struct __ftl_wbytes {
     if (c < 0 || ++__i == __n) __is.get();
     return c;
   }
+  bool eof() const { return __is.eof(); }
+  auto getloc() const { return __is.getloc(); }
 };
 namespace chrono {
 template <class Tr, class R, class P>
 basic_ostream<wchar_t, Tr>& operator<<(basic_ostream<wchar_t, Tr>& os, const duration<R, P>& d) {
   string t = duration<R, P>::__ftl_unit();
-  if (os.width() != 0) t = __ftl_dur_text(d, os.flags(), os.precision());
-  else if constexpr (is_integral_v<R>) os << +d.__r;
+  if (os.width() != 0) {
+    if constexpr (__ftl_dur_num<R>) t = __ftl_dur_text(d, os.flags(), os.precision());
+    else return os << __ftl_dur_str(os, d);
+  } else if constexpr (is_integral_v<R>) os << +d.__r;
   else os << d.__r;
   wstring w = __ftl_widen<wchar_t>(t.data(), t.size());
   return os << basic_string_view<wchar_t, Tr>(w.data(), w.size());
