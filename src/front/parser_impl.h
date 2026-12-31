@@ -3746,6 +3746,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     [[gnu::noinline]] Stmt* contract_body_end(ContractBody* cb, Stmt* b);
     [[gnu::noinline]] ContractBody* post_exit_begin(Func* f);
     u8 contracts() const;
+    bool fuses(usize op_at) const;
+    bool fuse_ = false;  // the + or - being built may take a product unrounded
     [[gnu::always_inline]] bool contract_token(usize k) const {
         return toks_[k].kind == Tok::Ident && (toks_[k].sym == S_pre || toks_[k].sym == S_post) && toks_[k + 1].kind == Tok::LParen;
     }
@@ -4470,6 +4472,12 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool string_ref_from_value(Type* t, Expr* v);
     UnorderedSet<StructDef*> gnu_vectors_;
     UnorderedSet<const Expr*> vec_masks_;
+    struct VecProduct {
+        Var *a, *b;
+        bool minus;
+    };
+    UnorderedMap<const Expr*, VecProduct> vec_products_;  // the vector products an addition may take unrounded
+    Expr* vec_fused(ExprKind op, Type* vt, const VecProduct& p, bool first, Var* other, Expr* seq, SrcLoc loc);
     bool vec_mask_to(Type* to, const Expr* e) const;
     UnorderedMap<String, Type*> gnu_vector_types_;
     bool is_gnu_vector(Type* t) const { return t->is_struct() && gnu_vectors_.contains(t->sd); }
@@ -4503,6 +4511,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     bool vec_differs_in_sign(Type* a, Type* b) const;
     bool is_vector_like(Type* t) const;
     Expr* vec_neon(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& seq, SrcLoc loc);
+    Expr* neon_fused(Type* vt, const VecProduct& p, bool minus_product, bool minus_other, Var* other, Expr* seq, SrcLoc loc);
     Expr* neon_shuffle(Var* x, Var* y, const Vec<i64>& idx, i64 lane_bytes, SrcLoc loc);
     Expr* neon_convert(Var* x, Var* out, Type* from, Type* to, SrcLoc loc);
     Expr* neon_part(Var* v, i64 at, SrcLoc loc);

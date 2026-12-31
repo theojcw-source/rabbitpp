@@ -4,6 +4,8 @@
 void __builtin_ftl_vop(long enc, void* d, const void* a, const void* b);
 void __builtin_ftl_vsplat(long lanes, void* d, long x);
 void __builtin_ftl_vsplatf(long lanes, void* d, double x);
+void __builtin_ftl_n1(long e, void* d, const void* a);
+void __builtin_ftl_n3(long e, void* d, const void* a, const void* b, const void* c);
 #define __FTL_FENV(op, p) __builtin_ftl_asm(22 | (op) << 8, 0, (p))
 int fegetround(void) {
   unsigned c;

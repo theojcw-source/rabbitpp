@@ -546,6 +546,7 @@ struct Expr {
     union {
         bool in_union = false;
         bool op_by_name;
+        bool fused;  // on a sum of floating-point numbers: a product in it is not rounded on its own
     };
     bool moved = false;
     bool vec_elem = false;

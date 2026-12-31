@@ -112,6 +112,34 @@ Expr* Parser::neon_convert(Var* x, Var* out, Type* from, Type* to, SrcLoc loc) {
     return seq;
 }
 
+// other + a * b, with the signs asked for, as fmla or fmls; a scalar operand stands for a vector of it.
+Expr* Parser::neon_fused(Type* vt, const VecProduct& p, bool minus_product, bool minus_other, Var* other, Expr* seq, SrcLoc loc) {
+    Type* e = nullptr;
+    i64 vn = 0;
+    vec_shape(vt, e, vn);
+    if (vt->size % 16 || vt->size > 64 || (e->size != 4 && e->size != 8) || !runtime_func("__builtin_ftl_n3")) return nullptr;
+    auto call = [&](const char* fn, InitList<Expr*> args) { seq = comma(seq, rt_call(fn, args, loc)); };
+    auto spread = [&](Var* v) {
+        if (is_vec(v->ty)) return v;
+        Var* d = new_temp(vt, loc);
+        for (i64 k = 0; k < vt->size; k += 16)
+            call("__builtin_ftl_vsplatf", {int_lit(e->size, long_type, loc), neon_part(d, k, loc), cast(var_ref(v, loc), double_type)});
+        return d;
+    };
+    Var *a = spread(p.a), *b = spread(p.b), *c = spread(other), *out = new_temp(vt, loc);
+    const i64 wide = e->size == 8 ? 0x400000 : 0, fmla = (p.minus != minus_product ? 0x4EA0CC00 : 0x4E20CC00) | wide;
+    for (i64 k = 0; k < vt->size; k += 16) {
+        Var* acc = c;
+        if (minus_other) {
+            acc = out;
+            call("__builtin_ftl_n1", {int_lit(0x6EA0F800 | wide, long_type, loc), neon_part(out, k, loc), neon_part(c, k, loc)});
+        }
+        call("__builtin_ftl_n3", {int_lit(IR::nv_acc | fmla, long_type, loc), neon_part(out, k, loc), neon_part(acc, k, loc),
+                                  neon_part(a, k, loc), neon_part(b, k, loc)});
+    }
+    return comma(seq, var_ref(out, loc));
+}
+
 Expr* Parser::vec_neon(ExprKind op, Type* vt, Type* rt, Var* a, Var* b, Expr*& seq, SrcLoc loc) {
     using namespace IR;
     Type* e = nullptr;

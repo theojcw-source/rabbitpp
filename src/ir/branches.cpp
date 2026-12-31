@@ -949,7 +949,8 @@ static void fold_trunc_phis_and_unit_compares(Function& f) {
 
 bool sink_into_arms(Function& f) {
     auto costly = [](Op op) {
-        return op == Op::Load || is_div(op) || op == Op::Mul || op == Op::FMul || op == Op::FDiv || op == Op::FSqrt;
+        return op == Op::Load || is_div(op) || op == Op::Mul || op == Op::FMul || op == Op::FDiv || op == Op::FSqrt
+            || (target_has_neon && op == Op::FFma);
     };
     auto movable = [](const Inst* i) {
         switch (i->op) {

@@ -1501,6 +1501,14 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     };
     Var* a = operand(l);
     Var* b = operand(r);
+    if (fuse_ && et->is_float() && (op == ExprKind::Add || op == ExprKind::Sub))
+        for (Expr* x : {l, r})
+            if (auto p = vec_products_.find(x); p != vec_products_.end())
+                return vec_fused(op, vt, p->second, x == l, x == l ? b : a, seq, loc);
+    auto product = [&](Expr* e) {
+        if (target_has_neon && op == ExprKind::Mul && et->is_float() && !in_runtime()) vec_products_[e] = {a, b, false};
+        return e;
+    };
     bool checked = (sanitize.checks & SanSignedOverflow) && !in_runtime() && et->is_integer()
         && !et->is_unsigned() && (op == ExprKind::Add || op == ExprKind::Sub || op == ExprKind::Mul);
     bool cmp = op >= ExprKind::Eq && op <= ExprKind::Ge;
@@ -1512,7 +1520,7 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     if (!checked)
         if (Expr* v = vec_sse(op, vt, rt, a, b, seq, loc)) {
             if (cmp) vec_masks_.insert(v);
-            return v;
+            return product(v);
         }
     Var* out = new_temp(rt, loc);
     for (i64 i = 0; i < vn; ++i) {
@@ -1530,7 +1538,32 @@ Expr* Parser::vec_binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
     }
     Expr* res = comma(seq, var_ref(out, loc));
     if (cmp) vec_masks_.insert(res);
-    return res;
+    return product(res);
+}
+
+bool Parser::fuses(usize op_at) const {
+    if constexpr (!target_has_neon) return false;
+    if (in_runtime()) return false;
+    if (u8 s = toks_[op_at].suffix & (SufFuseOff | SufFuseOn)) return s == SufFuseOn;
+    return unit_fuse && tu_count_ < unit_fuse->size() ? (*unit_fuse)[tu_count_] : fuse_products;
+}
+
+// The product of two vectors plus or minus a third, rounded once.
+Expr* Parser::vec_fused(ExprKind op, Type* vt, const VecProduct& p, bool first, Var* other, Expr* seq, SrcLoc loc) {
+    if constexpr (target_has_neon)
+        if (Expr* e = neon_fused(vt, p, op == ExprKind::Sub && !first, op == ExprKind::Sub && first, other, seq, loc)) return e;
+    Type* et = nullptr;
+    i64 n = 0;
+    vec_shape(vt, et, n);
+    Var* out = new_temp(vt, loc);
+    for (i64 i = 0; i < n; ++i) {
+        auto lane = [&](Var* v) { return is_vec(v->ty) ? vec_lane(v, i, loc) : var_ref(v, loc); };
+        Expr* x = binary(ExprKind::Mul, lane(p.a), lane(p.b), loc);
+        if (p.minus) x = un(ExprKind::Neg, x->ty, x);
+        Expr* y = lane(other);
+        seq = comma(seq, assign(vec_lane(out, i, loc), cast(first ? binary(op, x, y, loc) : binary(op, y, x, loc), et)));
+    }
+    return comma(seq, var_ref(out, loc));
 }
 
 #if defined(FTL_ARCH_A64)
@@ -2172,7 +2205,11 @@ Expr* Parser::binary(ExprKind op, Expr* l, Expr* r, SrcLoc loc) {
         && (op == ExprKind::Rem || op == ExprKind::BitAnd || op == ExprKind::BitOr || op == ExprKind::BitXor))
         fatal(loc, "invalid operands '{}' and '{}' to binary '{}'", Types::display(lt),
               Types::display(rt), op_name(op));
-    return at_operator(fold(bin(op, t, cast(l, t), cast(r, t))), op, loc);
+    Expr* e = at_operator(fold(bin(op, t, cast(l, t), cast(r, t))), op, loc);
+    if (fuse_ && e->kind == op && (op == ExprKind::Add || op == ExprKind::Sub)
+        && (t->kind == TypeKind::Float || t->kind == TypeKind::Double))
+        e->fused = true;
+    return e;
 }
 
 Expr* Parser::call_member_template(const Vec<TemplateDef*>& tds, const Vec<TArg>& bound, Expr* obj, SrcLoc loc) {

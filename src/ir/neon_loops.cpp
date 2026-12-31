@@ -75,6 +75,7 @@ class NeonLoops {
         Inst* phi;
         Vec<Inst*> links, inputs;
         Vec<u8> rounds, left;  // the link is rounded to a float; the sum is its left operand
+        Vec<Inst*> by;         // what the input is multiplied by, or null
     };
     struct Lin {
         i64 coef = 0, off = 0;
@@ -367,19 +368,39 @@ class NeonLoops {
         reds_.push_back({p, std::move(links), std::move(inputs)});
         return true;
     }
+    // The product and sum rounded once that x holds as a double.
+    const Inst* fused(const Inst* x) const {
+        if (x->op == Op::FFma && x->ty == Ty::F64) return x;
+        bool single = x->op == Op::FExt && x->ops[0]->op == Op::FFma && in_loop(x->ops[0]) && uses_[x->ops[0]->id] == 1
+            && x->ops[0]->ops[2]->op == Op::FTrunc && in_loop(x->ops[0]->ops[2]) && uses_[x->ops[0]->ops[2]->id] == 1;
+        return single ? x->ops[0] : nullptr;
+    }
     bool leads(const Inst* x, const Inst* p) const {
         if (x == p) return true;
         if (!in_loop(x) || uses_[x->id] != 1 || x->ty != Ty::F64) return false;
         if (x->op == Op::FRound32 || x->op == Op::FSub) return leads(x->ops[0], p);
+        if (const Inst* m = fused(x)) return leads(m->ops[2]->op == Op::FTrunc ? m->ops[2]->ops[0] : m->ops[2], p);
         return x->op == Op::FAdd && (leads(x->ops[0], p) || leads(x->ops[1], p));
     }
     bool ordered(Inst* p) {
         if (p->ty != Ty::F64 || uses_[p->id] != 1) return false;
-        Ordered r{p, {}, {}, {}, {}};
+        Ordered r{p, {}, {}, {}, {}, {}};
         Vec<Inst*> marks;
         Inst* cur = p->ops[c_.back_idx];
         while (cur != p) {
             if (!in_loop(cur) || uses_[cur->id] != 1 || r.links.size() >= 16) return false;
+            if (Inst* m = inner_ ? nullptr : const_cast<Inst*>(fused(cur))) {
+                // The products are computed together and rounded, then added in order, as clang does; the turns left
+                // over keep their one rounding.
+                Inst* sum = m->ops[2]->op == Op::FTrunc ? m->ops[2]->ops[0] : m->ops[2];
+                if (!leads(sum, p)) return false;
+                marks.push_back(cur), marks.push_back(m);
+                if (sum != m->ops[2]) marks.push_back(m->ops[2]);
+                r.links.push_back(m), r.inputs.push_back(m->ops[0]), r.by.push_back(m->ops[1]);
+                r.rounds.push_back(m->ty == Ty::F32), r.left.push_back(1);
+                cur = sum;
+                continue;
+            }
             bool round = cur->op == Op::FRound32;
             if (round) {
                 marks.push_back(cur), cur = cur->ops[0];
@@ -388,13 +409,15 @@ class NeonLoops {
             if ((cur->op != Op::FAdd && cur->op != Op::FSub) || cur->ty != Ty::F64) return false;
             bool left = leads(cur->ops[0], p);
             if (!left && !(cur->op == Op::FAdd && leads(cur->ops[1], p))) return false;
-            r.links.push_back(cur), r.inputs.push_back(cur->ops[left ? 1 : 0]), r.rounds.push_back(round), r.left.push_back(left);
+            r.links.push_back(cur), r.inputs.push_back(cur->ops[left ? 1 : 0]), r.rounds.push_back(round), r.left.push_back(left), r.by.push_back(nullptr);
             marks.push_back(cur);
             cur = cur->ops[left ? 0 : 1];
         }
         if (r.links.empty()) return false;
+        if (r.links.size() > 1 && std::ranges::any_of(r.by, [](const Inst* x) { return x != nullptr; })) return false;
         std::reverse(r.links.begin(), r.links.end()), std::reverse(r.inputs.begin(), r.inputs.end());
         std::reverse(r.rounds.begin(), r.rounds.end()), std::reverse(r.left.begin(), r.left.end());
+        std::reverse(r.by.begin(), r.by.end());
         for (Inst* l : marks) link_[l->id] = 1;
         ords_.push_back(std::move(r));
         return true;
@@ -450,11 +473,16 @@ class NeonLoops {
             for (Inst* x : r.inputs)
                 if (!need(x, work)) return why_ = "sum of a sum", false;
         bool computed = false;  // a sum of what memory holds gains nothing
-        for (const Ordered& r : ords_)
+        for (const Ordered& r : ords_) {
             for (Inst* x : r.inputs) {
                 if (!need(x, work)) return why_ = "sum of a sum", false;
                 computed |= in_loop(x) && x->op != Op::Load && x != c_.iv;
             }
+            for (Inst* x : r.by) {
+                if (x && !need(x, work)) return why_ = "sum of a sum", false;
+                computed |= x != nullptr;
+            }
+        }
         while (!work.empty()) {
             Inst* x = work.back();
             work.pop_back();
@@ -656,6 +684,8 @@ class NeonLoops {
             if (needed_[i->id]) max_bits = max<u32>(max_bits, vals_[i->id].bits);
         for (const Reduction& r : reds_) max_bits = max<u32>(max_bits, type_bits(r.phi->ty));
         vf_ = std::min(128 / min_mem, 512 / max_bits);
+        for (const Ordered& r : ords_)  // as many turns at once as clang, so the same ones round their products
+            if (std::ranges::any_of(r.by, [](const Inst* x) { return x != nullptr; })) vf_ = 512 / max_bits;
         return vf_ >= 2;
     }
 
@@ -849,6 +879,13 @@ class NeonLoops {
             }
             case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FSqrt:
                 return floats(a, b) && float_op(a, b);
+            case Op::FFma: {
+                Val c = val_of(i->ops[2]);
+                if (!floats(a, b) || c.kind != Kind::Flt) return false;
+                if (i->ty == Ty::F32 && (a.bits != 32 || b.bits != 32 || c.bits != 32)) return false;
+                r = flt(i->ty == Ty::F32 ? 32 : 64);
+                return true;
+            }
             case Op::FMin: case Op::FMax: case Op::FNeg: case Op::FAbs:
                 if (!floats(a, b)) return false;
                 r = flt(max(a.bits, b.bits));
@@ -1369,6 +1406,13 @@ class NeonLoops {
             case Op::FAdd: out = each(w, 0x0E20D400 | dbl, get(x, w), get(y, w)); return;
             case Op::FSub: out = each(w, 0x0EA0D400 | dbl, get(x, w), get(y, w)); return;
             case Op::FMul: out = each(w, 0x2E20DC00 | dbl, get(x, w), get(y, w)); return;
+            case Op::FFma: {
+                bool minus = x->op == Op::FNeg && in_loop(x);
+                Vec<Inst*> a = get(minus ? x->ops[0] : x, w), b = get(y, w), c = get(i->ops[2], w);
+                for (usize k = 0; k < c.size(); ++k)
+                    out.push_back(op(vb(), w, (minus ? 0x0EA0CC00 : 0x0E20CC00) | dbl, {c[k], a[k], b[k]}, true));
+                return;
+            }
             case Op::FDiv: out = each(w, 0x2E20FC00 | dbl, get(x, w), get(y, w)); return;
             case Op::FMin:
             case Op::FMax: {  // as the scalar code does: x < y ? x : y, and x > y ? x : y
@@ -1464,22 +1508,25 @@ class NeonLoops {
     void fold_ordered(const Ordered& r, Inst*& acc) {
         Vec<Vec<Inst*>> in;
         Vec<u8> bits;
-        for (Inst* x : r.inputs) {
-            u8 w = val_of(x).bits;
+        for (usize l = 0; l < r.links.size(); ++l) {
+            Inst* x = r.inputs[l];
+            u8 w = r.by[l] ? (r.links[l]->ty == Ty::F32 ? 32 : 64) : val_of(x).bits;
             bits.push_back(w);
-            in.push_back(in_loop(x) ? get(x, w) : Vec<Inst*>{});
+            if (r.by[l]) in.push_back(each(w, 0x2E20DC00 | (w == 64 ? 0x400000 : 0), get(x, w), get(r.by[l], w)));
+            else in.push_back(in_loop(x) ? get(x, w) : Vec<Inst*>{});
         }
         for (u32 lane = 0; lane < vf_; ++lane)
             for (usize l = 0; l < r.links.size(); ++l) {
                 Inst* e = r.inputs[l];
-                if (in_loop(e)) {
+                if (r.by[l] || in_loop(e)) {
                     u8 w = bits[l];
                     u32 per = 128 / w, idx = lane % per;
                     e = vb().make(Op::VOp, w == 32 ? Ty::F32 : Ty::F64, {in[l][lane / per]});
                     e->imm = nv_raw | (w == 32 ? 0x5E040400 | idx << 19 : 0x5E080400 | idx << 20);
                 }
                 if (e->ty == Ty::F32) e = vb().make(Op::FExt, Ty::F64, {e});
-                acc = r.left[l] ? vb().make(r.links[l]->op, Ty::F64, {acc, e}) : vb().make(r.links[l]->op, Ty::F64, {e, acc});
+                if (r.by[l]) acc = vb().make(Op::FAdd, Ty::F64, {acc, e});
+                else acc = r.left[l] ? vb().make(r.links[l]->op, Ty::F64, {acc, e}) : vb().make(r.links[l]->op, Ty::F64, {e, acc});
                 if (r.rounds[l]) acc = vb().make(Op::FRound32, Ty::F64, {acc});
             }
     }

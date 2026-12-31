@@ -27,7 +27,7 @@ static bool addr_less(const Addr& x, const Addr& y) {
 
 struct Node {
     Inst* lane[4];
-    int kid[2] = {-1, -1};
+    int kid[3] = {-1, -1, -1};  // three for a * b + c rounded once; imm then holds the signs: 1 -(a * b), 2 -c
     int more = -1;  // the kids of a phi of more than two
     i64 imm = 0;
     Inst* anchor = nullptr;
@@ -296,7 +296,7 @@ class Pass {
         }
         if (pairs_ && target_has_neon_ops && same_value(l[0], l[1])) same = true;
         if (same) {
-            if (floats_ ? !is_float_exact(l[0]) : l[0]->ty != lane_) return -1;
+            if (!exact_lane(l[0])) return -1;
             n.kind = Node::Splat;
             if (!end && (pairs_ || at(l[0]) >= 0) && l[0]->block) {
                 n.blk = l[0]->block;
@@ -304,11 +304,15 @@ class Pass {
             }
             return add(n);
         }
+        if (floats_ && fma_lane(l[0]))
+            if (int r = fused_node(l, depth, true); r != no_node) return r;
         Op op = l[0]->op;
         bool iso = true;
         for (int k = 0; k < lanes_; ++k) iso &= at(l[k]) >= 0 && l[k]->op == op && l[k]->ty == st_ && l[k]->block == l[0]->block;
         if (int r = pairs_ && target_has_neon ? complex_node(l, depth, iso) : no_node; r != no_node) return r;
         if (!iso || (op == Op::Phi && (!pairs_ || l[0]->block->preds.size() < 2 || l[0]->block->preds.size() > (target_has_neon_ops ? 8u : 2u)))) return gather(n, l, use);
+        if (pairs_ && op == Op::FFma)
+            if (int r = fused_node(l, depth, true); r != no_node) return r;
         Block* blk = l[0]->block;
         if (op == Op::Load) {
             Addr a[4];
@@ -469,6 +473,46 @@ class Pass {
     }
     Vec<Vec<int>> more_kids_;
     static constexpr int no_node = -2;
+    // The operation rounded once to a float, read as a double or not.
+    static Inst* fma_lane(Inst* x) {
+        if (x->op == Op::FExt) x = x->ops[0];
+        return x->op == Op::FFma && x->ty == Ty::F32 ? x : nullptr;
+    }
+    bool exact_lane(const Inst* x) const { return floats_ ? x->ty == Ty::F32 || (x->ty == Ty::F64 && is_float_exact(x)) : x->ty == lane_; }
+    int fused_node(Inst* const* l, int depth, bool iso) {
+        if (!iso) return no_node;
+        Inst* v[3][4] = {};
+        for (int k = 0; k < lanes_; ++k) {
+            Inst* m = floats_ ? fma_lane(l[k]) : l[k]->op == Op::FFma && l[k]->ty == Ty::F64 ? l[k] : nullptr;
+            if (!m || at(m) < 0 || at(l[k]) < 0 || l[k]->block != l[0]->block) return no_node;
+            if (floats_ && (uses(l[k]) != 1 || uses(m) != 1)) return no_node;
+            for (int j = 0; j < 3; ++j) {
+                Inst* o = m->ops[j];
+                v[j][k] = floats_ && o->op == Op::FTrunc && is_float_exact(o->ops[0]) ? o->ops[0] : o;
+            }
+            if (k && score(v[0][0], v[1][k]) + score(v[1][0], v[0][k]) > score(v[0][0], v[0][k]) + score(v[1][0], v[1][k]))
+                swap(v[0][k], v[1][k]);
+        }
+        Node n{};
+        n.kind = Node::Bin;
+        for (int k = 0; k < lanes_; ++k) n.lane[k] = l[k];
+        for (int j : {0, 1, 2}) {
+            bool minus = true;
+            for (int k = 0; k < lanes_; ++k) minus &= v[j][k]->op == Op::FNeg && at(v[j][k]) >= 0;
+            if (!minus) continue;
+            for (int k = 0; k < lanes_; ++k) v[j][k] = v[j][k]->ops[0];
+            n.imm ^= j < 2 ? 1 : 2;
+        }
+        int id = add_lanes(n);
+        Block* blk = nodes_[id].blk;
+        for (int j = 0; j < 3; ++j) {
+            use_ = blk, end_ = nullptr;
+            int kid = build(v[j], depth + 1);
+            if (kid < 0) return -1;
+            nodes_[id].kid[j] = kid;
+        }
+        return id;
+    }
     static int alike(const Inst* a, const Inst* b) {
         if (a == b) return 4;
         if (a->op != b->op) return 0;
@@ -565,7 +609,7 @@ class Pass {
     }
     int gather(Node n, Inst* const* l, Block* use) {
         for (int k = 0; k < lanes_; ++k)
-            if ((floats_ ? !is_float_exact(l[k]) : l[k]->ty != lane_) || member(l[k]) != 0) return -1;
+            if (!exact_lane(l[k]) || member(l[k]) != 0) return -1;
         for (usize k = 0; k < nodes_.size() && floats_; ++k)
             if (nodes_[k].kind == Node::Gather && std::equal(l, l + 4, nodes_[k].lane)) return int(k);
         n.kind = Node::Gather;
@@ -644,7 +688,7 @@ class Pass {
         if (!target_has_neon_ops || s->mem != Ty::F32 || s->ops[1]->ty != Ty::F64) return false;
         const Inst* v = stored(s);
         if (v->op == Op::Phi) return true;
-        return (v->op == Op::FAdd || v->op == Op::FSub || v->op == Op::FMul || v->op == Op::FDiv)
+        return (v->op == Op::FAdd || v->op == Op::FSub || v->op == Op::FMul || v->op == Op::FDiv || v->op == Op::FFma)
             && !(is_float_exact(v->ops[0]) && is_float_exact(v->ops[1]));
     }
     static Inst* stored(const Inst* s) {
@@ -678,6 +722,7 @@ class Pass {
         return v;
     }
     Inst* to_f32(Inst* s, Inst* anchor, Block* blk = nullptr, u8 where = 0) {
+        if (s->ty == Ty::F32) return s;
         if (s->op != Op::FConst) return make(Op::FTrunc, Ty::F32, {s}, anchor, blk, where);
         Inst* k = make(Op::FConst, Ty::F32, {}, anchor, blk, where);
         k->fimm = f64(f32(s->fimm));
@@ -802,6 +847,13 @@ class Pass {
                 }
                 break;
             case Node::Bin:
+                if (n.kid[2] >= 0) {
+                    Inst* z = emit(n.kid[2]);
+                    if (n.imm & 1) a = make(Op::FNeg, vt_, {a}, n.anchor, n.blk);
+                    if (n.imm & 2) z = make(Op::FNeg, vt_, {z}, n.anchor, n.blk);
+                    v = make(Op::FFma, vt_, {a, c, z}, n.anchor, n.blk);
+                    break;
+                }
                 v = make(n.lane[0]->op == Op::Mul ? Op::VOp : n.lane[0]->op == Op::FRound32 ? n.lane[0]->ops[0]->op : n.lane[0]->op,
                          vt_, {a, c}, n.anchor, n.blk);
                 if (n.lane[0]->op == Op::Mul) v->imm = x86_vop_pmull(false, false);
@@ -1134,7 +1186,8 @@ class Pass {
         Vec<S> ss;
         for (Inst* i : b->insts)
             if (i->op == Op::Store && (i->mem == lane || (pairs_ && narrows(i))) && i->ops[1]->ty == st_
-                && (floats_ || pairs_ || computed(i->ops[1])))
+                && (floats_ || pairs_ || computed(i->ops[1]))) ss.push_back({i, addr_of(i->ops[0])});
+            else if (floats_ && i->op == Op::Store && i->mem == lane && fma_lane(i->ops[1]))
                 ss.push_back({i, addr_of(i->ops[0])});
         stable_sort(ss, [](const S& x, const S& y) { return addr_less(x.a, y.a); });
         if (pairs_) {

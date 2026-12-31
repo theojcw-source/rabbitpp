@@ -87,8 +87,10 @@ the application's own tests have not been run again with it.
   unsigned ones, so overloads cannot tell them apart.
 - No `goto` out of a statement expression, no `pthread_cancel`, no `<unwind.h>`, no `scalar_storage_order`.
 - The headers of `mac/include` stand in for some of Apple's (`sys/sysctl.h`, `sys/mount.h`, `simd`) and hold only what was needed.
-- A multiplication followed by an addition is rounded twice. Clang joins them on arm64 (`-ffp-contract=on`), so the last
-  bit of a result can differ from clang's; with `-ffp-contract=off` the two agree.
+- A product and the sum it goes into are rounded once, as clang does on arm64 (`-ffp-contract=on`, the default;
+  `-ffp-contract=off` and the pragmas `STDC FP_CONTRACT` and `clang fp contract` turn it off). `fast` means `on`. In a
+  sum of products over a loop, clang and Rabbit++ round the products of the turns they do together on their own, and may
+  choose different turns. The C++ library's own functions, such as `std::inner_product`, still round twice.
 - `abort()` does not write out what `stdout` still holds, as Apple's does.
 - Objective-C is for arm64 macOS only. The Linux, Windows and WebAssembly compilers still build, and compile two small
   programs; the full suites were not run on them.

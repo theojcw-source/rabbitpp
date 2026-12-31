@@ -2939,6 +2939,7 @@ struct Preprocessor {
                        && (in[i].sym == sym_gcc || interner().name(in[i].sym) == "clang")
                        && in[i + 1].kind == Tok::Ident && !in[i + 1].line_start
                        && (interner().name(in[i + 1].sym) == "diagnostic"
+                           || (in[i].sym != sym_gcc && interner().name(in[i + 1].sym) == "fp")
                            || (in[i].sym == sym_gcc && is_target_pragma(interner().name(in[i + 1].sym))))) {
                 Token at = in[i];
                 String text;
@@ -2950,6 +2951,11 @@ struct Preprocessor {
                        && (interner().name(in[i].sym) == "push_macro" || interner().name(in[i].sym) == "pop_macro")
                        && in[i + 1].kind == Tok::LParen && in[i + 2].kind == Tok::StrLit) {
                 push_pop_macro(interner().name(in[i].sym) == "push_macro", lx.strings[in[i + 2].str]);
+            } else if (!at_line_end() && in[i].kind == Tok::Ident && interner().name(in[i].sym) == "STDC"
+                       && in[i + 1].kind == Tok::Ident && !in[i + 1].line_start
+                       && interner().name(in[i + 1].sym) == "FP_CONTRACT") {
+                Token at = in[i];
+                pragma_operator(at, directive_text());
             } else if (!at_line_end() && in[i].kind == Tok::Ident && in[i].sym == sym_gcc
                        && in[i + 1].kind == Tok::Ident && !in[i + 1].line_start
                        && interner().name(in[i + 1].sym) == "poison") {

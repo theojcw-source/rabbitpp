@@ -233,6 +233,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         if (i->ty == Ty::V128 && i->op == Op::Add)
             for (usize k = 0; k < 2; ++k)
                 if (skip_[i->ops[k]->id] == Fold::Operand) iv.add_hint(i->ops[1 - k]->id);
+        if (i->op == Op::FFma && !is_fp(i->ty)) iv.add_hint(i->ops[2]->id);  // fmla adds in place
         if (i->op == Op::CallHi) iv.fixed_hint = i8(result_reg(i->ops[0], i));
     }
     void operand_hints(Inst* i) {
@@ -1626,8 +1627,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
         for (Block* b : f_.blocks)
             for (Inst* i : b->insts) {
                 if (!floats) break;
-                if (i->dead || !is_fp(i->ty) || !sole_use(i, b) || !std::ranges::all_of(i->ops, plain)) continue;
+                if (i->dead || (!is_fp(i->ty) && i->op != Op::FNeg) || !sole_use(i, b) || !std::ranges::all_of(i->ops, plain)) continue;
                 const Inst* u = uses_[i->id][0];
+                if (!is_fp(i->ty)) {  // fmls
+                    if (u->op == Op::FFma && u->ty == i->ty && u->mem == i->mem && skip_[u->id] == Fold::None && u->ops[2] != i) fold_reader(i, Fold::Operand);
+                    continue;
+                }
                 if (skip_[u->id] != Fold::None || u->ty != i->ty) continue;
                 if ((i->op == Op::FMul && u->op == Op::FNeg) || (i->op == Op::FSub && u->op == Op::FAbs) || (i->op == Op::FNeg && u->op == Op::FFma))
                     fold_reader(i, Fold::Operand);
@@ -3823,8 +3828,12 @@ class FuncGen : public FuncAlloc<FuncGen> {
             else if (d == a) a_.ins(vbif(d, b, FS2));
             else a_.ins(vbsl(FS2, a, b)), a_.ins(vmov(d, FS2));
         } else if (lanes && i->op == Op::FFma) {
-            u32 a = F(x, FS1), b = F(i->ops[1], FS2), acc = F(i->ops[2], FS0);
-            vec_accumulate(d, acc, a, b, [&](u32 r) { a_.ins(vf3(vfmla, dbl, r, a, b)); });
+            Inst* y = i->ops[1];
+            u32 minus = 0;
+            for (Inst** o : {&x, &y})
+                if (skip_[(*o)->id] == Fold::Operand) *o = (*o)->ops[0], minus ^= 0x800000;
+            u32 a = F(x, FS1), b = F(y, FS2), acc = F(i->ops[2], FS0);
+            vec_accumulate(d, acc, a, b, [&](u32 r) { a_.ins(vf3(vfmla, dbl, r, a, b) | minus); });
         } else if (i->ty == Ty::V128 && i->ops.size() == 2 && i->mem >= Ty::I8 && i->mem <= Ty::I64) {
             vec_int(i, d);
         } else {

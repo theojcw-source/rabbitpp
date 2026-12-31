@@ -79,7 +79,7 @@ struct Unswitcher {
             if (a->preds.size() != 1 || a->succs.size() != 1 || a->succs[0] != join || a->insts.size() > 5) return false;
             for (const Inst* i : a->insts)
                 if (i->op != Op::Br && !pure_op(i->op) && i->op != Op::Select && i->op != Op::FAdd && i->op != Op::FSub
-                    && i->op != Op::FMul && i->op != Op::Mul)
+                    && i->op != Op::FMul && i->op != Op::Mul && !(target_has_neon && i->op == Op::FFma))
                     return false;
             return true;
         };

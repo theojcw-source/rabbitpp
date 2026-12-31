@@ -2993,6 +2993,35 @@ class Lowerer {
         }
     }
 
+    // The product under signs, commas and parentheses; not one that a variable or a call has rounded.
+    static Inst* product_of(const Expr* e, Inst* v, bool& minus) {
+        for (;; e = e->kind == ExprKind::Comma ? e->b : e->a) {
+            if (e->kind == ExprKind::Neg && v->op == Op::FNeg) minus = !minus, v = v->ops[0];
+            else if (e->kind != ExprKind::Comma && !(e->kind == ExprKind::Cast && e->a->ty->kind == e->ty->kind)) break;
+        }
+        if (e->kind != ExprKind::Mul) return nullptr;
+        if (e->ty->kind == TypeKind::Float && v->op == Op::FRound32) v = v->ops[0];
+        return v->op == Op::FMul ? v : nullptr;
+    }
+    // a * b + c rounded once, as clang does under -ffp-contract=on: the left product if there are two.
+    Inst* fused_sum(const Expr* e, Inst* x, Inst* y) {
+        bool minus = false, less = e->kind == ExprKind::Sub;
+        Inst *m = product_of(e->a, x, minus), *c = y;
+        if (m) {
+            if (less) c = emit(Op::FNeg, Ty::F64, {y});
+        } else {
+            minus = less;
+            m = product_of(e->b, y, minus), c = x;
+            if (!m) return nullptr;
+        }
+        Inst *a = m->ops[0], *b = m->ops[1];
+        if (minus) a = emit(Op::FNeg, Ty::F64, {a});
+        if (e->ty->kind != TypeKind::Float) return emit(Op::FFma, Ty::F64, {a, b, c});
+        auto single = [&](Inst* v) { return emit(Op::FTrunc, Ty::F32, {v}); };
+        Inst *fa = single(a), *fb = single(b), *fc = single(c);
+        return emit(Op::FExt, Ty::F64, {emit(Op::FFma, Ty::F32, {fa, fb, fc})});
+    }
+
     Inst* comma_chain(Expr* e) {
         Vec<Expr*> rest;
         for (; e->kind == ExprKind::Comma; e = e->a) rest.push_back(e->b);
@@ -3044,6 +3073,8 @@ class Lowerer {
                 Inst* a = value(e->a);
                 Inst* b = value(rhs);
                 Ty ty = value_ty(e->ty);
+                if (target_has_neon && e->fused && ty == Ty::F64 && (e->kind == ExprKind::Add || e->kind == ExprKind::Sub))
+                    if (Inst* r = fused_sum(e, a, b)) return r;
                 if (ub) [[unlikely]]
                     ub_binary(e, a, b, rhs->ty);
                 if ((e->kind == ExprKind::Shl || e->kind == ExprKind::Shr) && b->ty != ty)

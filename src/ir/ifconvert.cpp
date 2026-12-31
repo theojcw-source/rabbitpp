@@ -22,7 +22,7 @@ bool hoistable(const Inst* i, bool floats = false, bool wide = true) {
     if (rounding_math && raises_fp_flag(i)) return false;
     if (!wide && (i->ty == Ty::V256 || i->ty == Ty::V512)) return false;
     if (is_int_alu(i->op)) return true;
-#define FTL_FLOAT_OPS(b) (b(Op::FAdd) | b(Op::FSub) | b(Op::FMul) | b(Op::FNeg) | b(Op::FAbs) | b(Op::FConst))
+#define FTL_FLOAT_OPS(b) ((target_has_neon ? b(Op::FFma) : 0) | b(Op::FAdd) | b(Op::FSub) | b(Op::FMul) | b(Op::FNeg) | b(Op::FAbs) | b(Op::FConst))
     if (floats && (i->ty == Ty::F32 || i->ty == Ty::F64)
         && op_in(i->op, FTL_FLOAT_OPS(op_bit_lo), FTL_FLOAT_OPS(op_bit_hi)))
         return true;

@@ -299,6 +299,7 @@ Expr* Parser::assignment() {
         if (Expr* u = user_operator(String(op_name(op)) + "=", {l, list}, loc)) return u;
         fatal(loc, "no match for '{}=' with a braced-init-list operand", op_name(op));
     }
+    const usize op_at = pos_ - 1;
     usize t1 = temps_.size(), e1 = exc_calls_.size();
     Expr* r = assignment();
     rhs_first(t1, e1);
@@ -320,6 +321,7 @@ Expr* Parser::assignment() {
         r = s;
     }
     usize t2 = temps_.size(), e2 = exc_calls_.size();
+    Override fuse(fuse_, fuses(op_at));
     Expr* e = compound_assign(op, l, r, loc);
     rhs_late(t1 - lt, t2, e2);
     return e;
@@ -1443,6 +1445,7 @@ Expr* Parser::finish_binary(ExprKind op, Expr* l, Expr* r, const BinarySyntax& s
         l = c;
     }
     redundant_warning(op, l, r, l_start, op_at);
+    Override fuse(fuse_, fuses(op_at));
     return binary(op, l, r, loc);
 }
 
@@ -1853,8 +1856,11 @@ Expr* Parser::finish_unary(Tok op, Expr* a, const UnarySyntax& syntax) {
                 i64 w = a->ty->base->size;
                 Type* it = w == 2 ? short_type : w == 4 ? int_type : long_type;
                 Expr* sign = int_lit(w == 8 ? INT64_MIN : -(i64{1} << (w * 8 - 1)), it, loc);
-                return cast(vec_binary(ExprKind::BitXor, cast(a, gnu_vector(it, a->ty->size, loc)), sign, loc),
-                            back ? back : a->ty);
+                Expr* minus = cast(vec_binary(ExprKind::BitXor, cast(a, gnu_vector(it, a->ty->size, loc)), sign, loc),
+                                   back ? back : a->ty);
+                if (auto p = vec_products_.find(a); p != vec_products_.end())
+                    vec_products_[minus] = {p->second.a, p->second.b, !p->second.minus};
+                return minus;
             }
             if (cxx() && (a->ty->is_struct() || a->ty->is_enum))
                 if (Expr* u = user_operator("operator-", {a}, loc)) return u;

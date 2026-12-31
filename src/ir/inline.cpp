@@ -1906,6 +1906,7 @@ bool inline_calls(Module& m, bool vector_only, CallScan* scan) {
                      || (i->op == Op::Syscall && !is_asm(i, AsmOp::AtomicLoad) && !is_asm(i, AsmOp::AtomicStore));
             fops += fl ? 4 : 0;
             fops += i->op == Op::FAdd || i->op == Op::FSub || i->op == Op::FMul || i->op == Op::FDiv;
+            fops += target_has_neon && i->op == Op::FFma ? 2 : 0;
         }
         float_leaf[k] = !calls && fops >= 4 && !has_cycle(*f);
     };

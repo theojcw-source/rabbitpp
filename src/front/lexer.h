@@ -133,6 +133,7 @@ enum : u8 { SufStr8 = 0x04 };
 enum : u8 { SufRestrictName = 0x80 };
 enum : u8 { SufGlobalStd = 0x20, SufGlobalGap = 0x10 };
 enum : u8 { SufFallthrough = 1 };
+enum : u8 { SufFuseOff = 1, SufFuseOn = 2 };  // on + - += -=, in the reach of #pragma STDC FP_CONTRACT
 enum : u8 { SufCounted = 0x10, SufBlock = 0x20 };       // on the `*` read for the `^` of a block type
 
 // On 'struct', 'class' and 'union' a token's suffix is the value of #pragma pack, with these bits for the
@@ -429,6 +430,8 @@ extern bool gnu89_inline;
 extern bool fcommon;
 extern const Vec<u8>* unit_contracts;
 extern const Vec<u8>* unit_common;
+extern bool fuse_products;  // -ffp-contract=on: one rounding for a product and the sum it goes into
+extern const Vec<u8>* unit_fuse;
 extern Vec<Pair<String, String>> macro_prefix_map;
 extern Vec<Pair<u32, String>> unit_base_files;
 void lex(StringView src, LexResult& out, bool lazy_bodies = false,

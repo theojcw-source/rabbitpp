@@ -264,6 +264,7 @@ struct Options {
     enum class Tri : i8 { Default, Off, On };
     Tri contracts_on = Tri::Default;
     u8 contracts = Ftl::ContractEnforce;
+    bool fuse = true;
     Tri x87_long_double = Tri::Default;
     u8 pic = 0, pie = 0;
     bool reactor = false;
@@ -812,7 +813,7 @@ constexpr AcceptedOption accepted_f_options[] = {
     {"-f[no-]prefetch-loop-arrays"}, {"-f[no-]peel-loops"}, {"-fvect-cost-model=*"}, {"-fsimd-cost-model=*"},
     {"-ftemplate-depth=*"}, {"-fconstexpr-depth=*"}, {"-fconstexpr-ops-limit=*"},
     {"-f[no-]fast-math"}, {"-f[no-]finite-math-only"}, {"-f[no-]signed-zeros"}, {"-f[no-]associative-math"},
-    {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"}, {"-ffp-contract=*"},
+    {"-f[no-]reciprocal-math"}, {"-f[no-]unsafe-math-optimizations"}, {"-f[no-]math-errno"}, 
     {"-f[no-]trapping-math"}, {"-fexcess-precision=*"},
     {"-f[no-]exceptions"}, {"-f[no-]rtti"}, {"-f[no-]asynchronous-unwind-tables"}, {"-f[no-]unwind-tables"},
     {"-f[no-]threadsafe-statics"}, {"-fconcepts"}, {"-fcoroutines"}, {"-fno-short-enums"}, {"-fhosted"},
@@ -1080,7 +1081,12 @@ Options parse_args(int argc, char** argv) {
             Ftl::Backend::windows_gui = a == "-mwindows";
         else if (a == "-fx87-long-double" || a == "-fno-x87-long-double")
             o.x87_long_double = a == "-fx87-long-double" ? Options::Tri::On : Options::Tri::Off;
-        else if (a == "-fcontracts" || a == "-fno-contracts")
+        else if (constexpr StringView flag = "-ffp-contract="; a.starts_with(flag)) {
+            StringView v = StringView(a).substr(flag.size());
+            if (v != "off" && v != "on" && v != "fast" && v != "fast-honor-pragmas")
+                option_error("'%s': expected off, on or fast", a.c_str());
+            o.fuse = v != "off";
+        } else if (a == "-fcontracts" || a == "-fno-contracts")
             o.contracts_on = a == "-fcontracts" ? Options::Tri::On : Options::Tri::Off;
         else if (constexpr StringView flag = "-fcontract-evaluation-semantic="; a.starts_with(flag)) {
             static constexpr StringView names[] = {"ignore", "observe", "enforce", "quick_enforce"};
@@ -1930,6 +1936,7 @@ struct Unit {
     String defs, undefs;
     bool c_before_c23 = false, gnu89_inline = false, zmm = false;
     u8 contracts = 0;
+    bool fuse = true;
     u32 quote_count = 0;
     int opt_level = 0;
     bool fresh = false;
@@ -2148,6 +2155,7 @@ Unit unit_from_source(const Options& opt, const char* path, const Vec<String>* d
     u.x87_long_double = i8(opt.x87_long_double), u.zmm = opt.zmm, u.macro_prefix_map = opt.macro_prefix_map;
     u.strict_std = opt.strict_std;
     u.cxx26 = opt.cxx26, u.contracts = u.cxx ? opt.contracts : 0;
+    u.fuse = opt.fuse;
     u.opt_level = opt.opt_level;
     u.isa = opt.isa;
     u.link = opt.link;
@@ -2171,6 +2179,7 @@ String serialize_unit(const Unit& u) {
     put_field(out, "strict", u.strict_std ? "1" : "0");
     if (u.no_warnings) put_field(out, "nowarn", "1");
     if (u.cxx26) put_field(out, "cxx26", "1");
+    if (!u.fuse) put_field(out, "fpcontract", "0");
     if (u.contracts) put_field(out, "contracts", std::to_string(u.contracts));
     for (const LinkFlagField& f : link_flag_fields)
         if (u.link.*f.flag != LinkFlags{}.*f.flag) put_field(out, f.key, u.link.*f.flag != f.inverted ? "1" : "0");
@@ -2211,6 +2220,7 @@ bool deserialize_unit(StringView in, Unit& u) {
         else if (key == "strict") u.strict_std = v == "1";
         else if (key == "nowarn") u.no_warnings = v == "1";
         else if (key == "cxx26") u.cxx26 = v == "1";
+        else if (key == "fpcontract") u.fuse = v != "0";
         else if (key == "contracts") u.contracts = u8(std::atoi(v.c_str()));
         else if (auto f = std::ranges::find(link_flag_fields, key, &LinkFlagField::key); f != std::end(link_flag_fields))
             u.link.*f->flag = (v == "1") != f->inverted;
@@ -3025,7 +3035,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     bool cxx = false;
     bool mixed = false;
     bool deferred = false;
-    Vec<u8> unit_langs, unit_common, unit_contracts;
+    Vec<u8> unit_langs, unit_common, unit_contracts, unit_fuse;
     String main_text;
     bool hygiene = false;
     bool every_header = false;
@@ -3063,6 +3073,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                 Ftl::fatal("'%s' and '%s' disagree on -fgnu89-inline: FTLC links all C units with one inline rule",
                            name(u), name(*first_c));
             unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
+            unit_fuse.push_back(u.fuse);
             cxx |= u.cxx;
             if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
             u.scan = scan_text(u.src, false);
@@ -3162,6 +3173,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Ftl::c_stdc_version = opt.c_stdc_version;
     Ftl::gnu89_inline = opt.gnu89_inline;
     Ftl::fcommon = opt.link.common, Ftl::unit_common = unit_common.empty() ? nullptr : &unit_common;
+    Ftl::fuse_products = opt.fuse, Ftl::unit_fuse = unit_fuse.empty() ? nullptr : &unit_fuse;
     Ftl::unit_contracts = unit_contracts.empty() ? nullptr : &unit_contracts;
     Ftl::macro_prefix_map = opt.macro_prefix_map;
     if (!Ftl::target_is_x64 && x87_long_double) Ftl::fatal("-fx87-long-double: the x87 80-bit type exists on x86-64 only");

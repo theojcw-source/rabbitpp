@@ -18,7 +18,7 @@ if [ -z "$COMPILERS" ]; then
   COMPILERS="before=$out/before ftlc-0.5.1=$out/ftlc-0.5.1 rabbit++=$out/$new"
   xcrun clang -O2 -ffp-contract=off -w tests/bench/loops.c -o "$out/t-clang"; names=clang
 fi
-for c in $COMPILERS; do "${c#*=}" -O2 -w tests/bench/loops.c -o "$out/t-${c%%=*}"; names="$names ${c%%=*}"; done
+for c in $COMPILERS; do "${c#*=}" -O2 -ffp-contract=off -w tests/bench/loops.c -o "$out/t-${c%%=*}"; names="$names ${c%%=*}"; done
 : > "$out/times"
 for round in 1 2 3; do echo "round $round of 3" >&2; for n in $names; do $RUN "$out/t-$n" | sed "s/^/$n /" >> "$out/times"; done; done
 awk -v names="$names" '

@@ -12,7 +12,7 @@ bool carry_loop_values(Function& f) {
     constexpr usize max_carried = 4;
     auto costly = [](const Inst* i) {
         switch (i->op) {
-            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FSqrt: case Op::Mul: return i->ty != Ty::None && !is_vec_ty(i->ty);
+            case Op::FAdd: case Op::FSub: case Op::FMul: case Op::FDiv: case Op::FSqrt: case Op::FFma: case Op::Mul: return i->ty != Ty::None && !is_vec_ty(i->ty);
             default: return false;
         }
     };

@@ -1783,6 +1783,19 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                 changed = true;
                 continue;
             }
+            if (target_has_neon && i->op == Op::FFma && !rounding_math
+                && std::ranges::all_of(i->ops, [](const Inst* o) { return o->op == Op::FConst; })) {
+                f64 a = i->ops[0]->fimm, b = i->ops[1]->fimm, c = i->ops[2]->fimm;
+                f64 r = i->ty == Ty::F32 ? f64(std::fma(f32(a), f32(b), f32(c))) : std::fma(a, b, c);
+                if (std::isfinite(r)) {
+                    truncate_operands(i, 0);
+                    i->set_op(Op::FConst);
+                    i->fimm = r;
+                    touch(i);
+                    changed = true;
+                    continue;
+                }
+            }
             if (fp_rule_op(i->op)) {
                 if (i->ops.size() == 2 && i->ops[0]->op == Op::FConst && i->ops[1]->op == Op::FConst) {
                     f64 x = i->ops[0]->fimm, y = i->ops[1]->fimm;

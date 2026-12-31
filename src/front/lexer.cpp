@@ -106,6 +106,16 @@ static bool plain_int_literal(StringView sp, Token& t) {
     return true;
 }
 
+// #pragma STDC FP_CONTRACT and #pragma clang fp contract(): 1 for on, 0 for off, -1 for another pragma.
+static int fp_contract_pragma(StringView s) {
+    String w;
+    for (char c : s)
+        if (c != ' ' && c != '\t') w += c;
+    if (w == "STDCFP_CONTRACTOFF" || w == "clangfpcontract(off)") return 0;
+    return w == "STDCFP_CONTRACTON" || w == "STDCFP_CONTRACTDEFAULT" || w == "clangfpcontract(on)"
+        || w == "clangfpcontract(fast)" ? 1 : -1;
+}
+
 static void finish_tokens(
     Vec<Token>& toks, LexResult& out, usize base, bool check_bad, const Pair<const u32*, usize>* marks = nullptr
 ) {
@@ -305,6 +315,16 @@ static void finish_tokens(
                         if (toks[k].kind == Tok::KwStruct || toks[k].kind == Tok::KwClass
                             || (toks[k].kind == Tok::Ident && toks[k].sym == S_union))
                             toks[k].suffix = u8((toks[k].suffix & ~suf_ms_struct) | (on ? suf_ms_struct : 0));
+                }
+                if (int fuse = fp_contract_pragma(out.strings[toks[r + 2].str]); fuse >= 0) {
+                    int depth = 0;
+                    for (usize k = r + 4; k < toks.size() && !(toks[k].kind == Tok::Ident && toks[k].sym == sym_tu_end); ++k) {
+                        Tok t = toks[k].kind;
+                        if (t == Tok::LBrace) ++depth;
+                        else if (t == Tok::RBrace && --depth < 0) break;
+                        else if (t == Tok::Plus || t == Tok::Minus || t == Tok::PlusEq || t == Tok::MinusEq)
+                            toks[k].suffix = fuse ? SufFuseOn : SufFuseOff;
+                    }
                 }
                 StringView p = out.strings[toks[r + 2].str];
                 if (check_bad && (p.starts_with("GCC diagnostic") || p.starts_with("clang diagnostic")))

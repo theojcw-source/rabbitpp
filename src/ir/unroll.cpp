@@ -1174,7 +1174,7 @@ class FullUnroller {
             return (op >= Op::Add && op <= Op::Uge) || op == Op::SExt || op == Op::ZExt || op == Op::Trunc
                 || op == Op::SExt8 || op == Op::ZExt8 || op == Op::SExt16 || op == Op::ZExt16 || op == Op::Select
                 || (op >= Op::FAdd && op <= Op::FNeg) || op == Op::SIToF || op == Op::UIToF || op == Op::FRound32
-                || op == Op::FExt || op == Op::FTrunc;
+                || op == Op::FExt || op == Op::FTrunc || (target_has_neon && op == Op::FFma);
         };
         bool down = c.down && c.head_test;
         for (Block* x : body)
@@ -1198,7 +1198,7 @@ class FullUnroller {
                 for (usize k = 0; fold && k < i->ops.size(); ++k)
                     fold = i->ops[k]->is_const() || i->ops[k]->op == Op::FConst || const_per_copy[i->ops[k]];
                 const_per_copy[i] = fold;
-                weights |= !fold && ((i->op >= Op::Mul && i->op <= Op::Shr) || i->op == Op::FMul)
+                weights |= !fold && ((i->op >= Op::Mul && i->op <= Op::Shr) || i->op == Op::FMul || (target_has_neon && i->op == Op::FFma))
                     && (const_per_copy[i->ops[0]] || const_per_copy[i->ops[1]]);
                 if ((i->op == Op::Load || i->op == Op::Store) && local_at(i->ops[0])) sroa += copies[x];
                 else if (!fold && i->op != Op::FRound32) ++kept[x], n += copies[x];
