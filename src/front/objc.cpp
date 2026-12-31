@@ -1819,7 +1819,7 @@ struct ObjC {
             SrcLoc loc;
         };
         Vec<Later> later;
-        StringSet placed;      // a header two programs read apart gives its classes once
+        StringSet placed;      // a header two programs read apart gives its classes once, where it is read first
         Vec<Pair<usize, usize>> marks;           // token -> place in rest
         auto section = [&](usize a, usize b, Toks& out) {
             Scope top;
@@ -1834,7 +1834,7 @@ struct ObjC {
                         Scope none;
                         ivars(out, h.cls, field_tokens(h.ivars + 1, close(h.ivars), none), field_names(h.ivars + 1, close(h.ivars)), loc, c.defined);
                     }
-                    if (!h.category && i >= first && placed.insert(h.cls).second) later.push_back({out.size(), h.cls, loc});
+                    if (!h.category && placed.insert(h.cls).second && i >= first) later.push_back({out.size(), h.cls, loc});
                     Class none;
                     Vec<Pair<usize, usize>> others;
                     i = members(h.body, none, nullptr, &others);
@@ -1847,7 +1847,7 @@ struct ObjC {
                             if (t[i].kind == Tok::Ident) text(out, "struct __P_" + String(name(t[i])) + ";", loc);
                     } else {
                         text(out, "struct __P_" + String(name(t[i + 2])) + ";", loc);
-                        if (i >= first && placed.insert("<" + String(name(t[i + 2])) + ">").second) later.push_back({out.size(), "<" + String(name(t[i + 2])) + ">", loc});
+                        if (placed.insert("<" + String(name(t[i + 2])) + ">").second && i >= first) later.push_back({out.size(), "<" + String(name(t[i + 2])) + ">", loc});
                         if (t[i + 3].kind == Tok::Lt) i = angle(i + 3) - 2;
                         Class none;
                         Vec<Pair<usize, usize>> others;

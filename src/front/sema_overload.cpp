@@ -1049,7 +1049,7 @@ bool Parser::simple_elem_mismatch(Expr* x, Type* t) {
         return !converts(x, t);
     if (t->is_ptr() && x->ty->is_arith() && !x->ty->nullp) return !null_ptr_const(x);
     if (x->ty->is_class() || x->ty->is_string())
-        return (t->is_ptr() || t->is_arith() || (t->is_class() && x->ty->is_class()))
+        return (t->is_ptr() || t->is_arith() || ((t->is_class() || t->is_string()) && x->ty->is_class()))
             && !conv_seq(nullptr, t, x, false).viable();
     if (t->is_class() && x->ty->is_scalar())
         return !conv_seq(nullptr, t, x, false).viable();

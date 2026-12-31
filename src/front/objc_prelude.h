@@ -31,7 +31,7 @@ Class objc_allocateClassPair(Class, const char*, unsigned long);
 void objc_registerClassPair(Class);
 bool class_addMethod(Class, SEL, IMP, const char*);
 bool class_addIvar(Class, const char*, unsigned long, unsigned char, const char*);
-bool class_addProtocol(Class, struct objc_object*);
+bool class_addProtocol(Class, struct Protocol*);
 Class object_getClass(id);
 SEL sel_registerName(const char*);
 void* objc_autoreleasePoolPush(void);
@@ -42,7 +42,8 @@ id objc_retain(id);
 void objc_release(id);
 id objc_autorelease(id);
 struct __CFString;
-const __CFString* CFStringCreateWithBytes(const void*, const unsigned char*, long, unsigned, unsigned char);
+struct __CFAllocator;
+const __CFString* CFStringCreateWithBytes(const __CFAllocator*, const unsigned char*, long, unsigned, unsigned char);
 }
 
 // Imported as objc_msgSend and objc_msgSendSuper2, whatever they are instantiated for.
@@ -329,7 +330,7 @@ template <auto F, int K = 0> void __ftl_method(Class c, bool on_class, const cha
 struct Protocol;
 extern "C" Protocol* objc_getProtocol(const char*);
 inline void __ftl_adopt(Class c, const char* name) {
-    if (auto* p = objc_getProtocol(name)) class_addProtocol(c, (struct objc_object*)p);
+    if (auto* p = objc_getProtocol(name)) class_addProtocol(c, p);
 }
 extern "C" struct objc_ivar* class_getInstanceVariable(Class, const char*);
 extern "C" long ivar_getOffset(struct objc_ivar*);

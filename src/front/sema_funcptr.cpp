@@ -2004,6 +2004,13 @@ bool Parser::build_fn_dispatchers() {
         info.built_cls = cls.size();
         info.built_raw = from_data;
         changed = true;
+        // A C file may end here: what a std::function holds is called as C++ all the same.
+        struct InCxx {
+            Parser& p;
+            bool was;
+            InCxx(Parser& q, bool cxx) : p(q), was(q.prog_.cxx) { if (cxx && !was) p.set_lang(true); }
+            ~InCxx() { if (p.prog_.cxx != was) p.set_lang(was); }
+        } in_cxx(*this, unit_langs_ && info.wrapper);
         Func* d = info.fn;
         SrcLoc loc{};
         Override in_d(fn_, d);
