@@ -69,6 +69,7 @@ Expr* Parser::use_var(Var* v, SrcLoc loc) {
         if (none_of(lambdas_.back()->caps, [v](const auto& c) { return c.var == v; }))
             return var_ref(v, loc);
     }
+    if (decltype_depth_ && v->name != S_this && !can_capture(v, lambdas_.size() - 1)) return var_ref(v, loc);
     if (!can_capture(v, lambdas_.size() - 1) && v->name != S_this && v != this_var_ && !v->const_init
         && !v->is_const && !(v->cv & Var::obj_const) && !has_coro_ && !in_runtime()) [[unlikely]] {
         StringView n = interner().name(v->name);
@@ -389,7 +390,7 @@ Expr* Parser::lambda_expr(SrcLoc loc) {
     last_requires_ = 0;
     usize decl_from = pos_;
     if (is(Tok::LParen)) {
-        last_ret_cv_ = 0;
+        last_ret_cv_ = decl_cv_ = spec_cv_ = 0, spec_const_ = spec_const_kw_ = false;
         fty = declarator(void_type, nullptr, &params);
         decl_cv = fty->base == auto_ref_ret_ || fty->base == auto_ret_ ? last_ret_cv_ : 0;
         lam_noexcept = fty->kind == TypeKind::Func && fty->nx;
@@ -788,11 +789,14 @@ Expr* Parser::generic_lambda(LambdaCtx* L, Vec<Pair<u32, Var*>>& init_vars, SrcL
                 if (v->global || interner().name(sym).starts_with("__")) continue;
                 if (!v->bf() && !owns_var(fn_, v) && !mentioned(sym)) see_unevaluated(v);
                 if (v->bf() ? !v->bf()->bit_width || v->bf_obj()->global : !in_lambda || owns_var(fn_, v)) continue;
-                if ((v->name != S_this && !mentioned(sym)) || constexpr_image_of_.contains(v)) continue;
-                if (in_lambda && !can_capture(v, lambdas_.size() - 1)) continue;
+                const bool self = v->name == S_this || sym == S_this;
+                if ((!self && !mentioned(sym)) || constexpr_image_of_.contains(v)) continue;
+                if (in_lambda && !self && !can_capture(v, lambdas_.size() - 1)) continue;
                 if (v->bf() && L->default_ref)
                     fatal(loc, "cannot bind bit-field '{}' to a reference", String(interner().name(sym)));
-                if (!captured(v)) caps.push_back({v, (L->default_ref || (L->block && LambdaCtx::keeps_ref(v))) && v->name != S_this});
+                if (captured(v)) continue;
+                if (self && v->name != S_this) g->renames.push_back({v, S_this});
+                caps.push_back({v, (L->default_ref || (L->block && LambdaCtx::keeps_ref(v))) && !self});
             }
     }
     for (auto& [sym, tv] : init_vars)
@@ -1041,7 +1045,7 @@ Func* Parser::instantiate_generic_lambda(Type* cls, Vec<Expr*>& args, SrcLoc loc
             declare(c.name, EntryKind::Var, v, 0, loc);
         }
     }
-    last_ret_cv_ = 0;
+    last_ret_cv_ = decl_cv_ = spec_cv_ = 0, spec_const_ = spec_const_kw_ = false;
     Type* fty = declarator(void_type, nullptr, &params);
     u8 decl_cv = fty->base == auto_ref_ret_ || fty->base == auto_ret_ ? last_ret_cv_ : 0;
     bool lam_strict = fty->kind == TypeKind::Func && fty->nx && last_noexcept_strict_;

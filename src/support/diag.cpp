@@ -388,6 +388,8 @@ void diag_set_system_dirs(Vec<String> dirs) {
 }
 static Vec<String> quiet_files;
 void diag_set_quiet_files(Vec<String> files) { quiet_files = std::move(files); }
+static bool late_warnings = false;
+void diag_set_late(bool on) { late_warnings = on; }
 static bool line_in_quiet_file(u32 line) {
     if (quiet_files.empty()) return false;
     const char* f;
@@ -676,7 +678,7 @@ static void warning_text(Warn w, SrcLoc loc, const Message& m) {
     if (warn_on(w)) end_trial();
     u8 level = warn_on(w) && soft_depth == 0 ? pragma_level(w, loc) : PragmaIgnored;
     if (level == PragmaIgnored || (level == PragmaNone && !d.enabled[int(w)]) || diag_line_in_system_header(loc.line)
-        || line_in_quiet_file(loc.line)) {
+        || (line_in_quiet_file(loc.line) && !late_warnings)) {
         d.pend = Pending{};
         return;
     }

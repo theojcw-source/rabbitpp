@@ -325,7 +325,15 @@ locale_t uselocale(locale_t l) {
   return old;
 }
 typedef int nl_item;
+extern const char* __ftl_wday_name[7];
+extern const char* __ftl_mon_name[12];
 char* nl_langinfo(nl_item item) {
+  static const char* const time_text[] = {"AM", "PM", "%a %b %e %H:%M:%S %Y", "%m/%d/%y", "%H:%M:%S", "%I:%M:%S %p"};
+  static const char ab[] = "Sun\0Mon\0Tue\0Wed\0Thu\0Fri\0Sat\0Jan\0Feb\0Mar\0Apr\0May\0Jun\0Jul\0Aug\0Sep\0Oct\0Nov\0Dec";
+  unsigned t = (unsigned)item - 131072;
+  if (t < 44)
+    return (char*)(t < 7 ? ab + 4 * t : t < 14 ? __ftl_wday_name[t - 7] : t < 26 ? ab + 4 * (t - 7)
+                   : t < 38 ? __ftl_mon_name[t - 26] : time_text[t - 38]);
   switch (item) {
     case 14: return (char*)(__ftl_utf8_loc ? "UTF-8" : "ANSI_X3.4-1968");
     case 65536: return (char*)".";

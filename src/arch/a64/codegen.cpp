@@ -113,6 +113,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
         prepare();
         opt_ = optimized_ && f_.blocks.size() > 1 && !lone_switch();
         frame_facts();
+        if (has_musttail(f_)) [[unlikely]] note_musttail(*musttail_of(f_));
         rf_ = &a64_register_file(!optimized_ || lr_temp_          ? LinkReg::Reserved
                                  : has_call_ || needs_record() ? LinkReg::CallerSaved
                                  : bare_                       ? LinkReg::Preserved
@@ -373,6 +374,17 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 n[3] = {};
         for (const Inst* o : c->ops) next_arg(in_v(o->ty), n);
         return n[2] == 0;
+    }
+    void note_musttail(ThinVec<MustTail>& list) {
+        for (const Inst* c : insts_of(f_)) {
+            if (c->op != Op::Call || !c->musttail || c->dead || tail_call(c)) continue;
+            u32 n[3] = {};
+            for (const Inst* o : c->ops) next_arg(in_v(o->ty), n);
+            const Inst* r = c->block->terminator();
+            missed_tail(list, c, f_.calls_setjmp ? TailMiss::Setjmp : !may_tail_ && !optimized_ ? TailMiss::Unoptimized
+                : !may_tail_ ? TailMiss::LocalInMemory : n[2] ? TailMiss::StackArgs
+                : r && r->op == Op::Ret && r->ops.size() > 1 ? TailMiss::Other : TailMiss::WorkAfter);
+        }
     }
     void frame_facts() {
         if (facts_) return;

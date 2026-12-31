@@ -238,7 +238,8 @@ static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZE
     {"__NR_sched_getaffinity", 204}, {"MINSIGSTKSZ", 2048}, {"SIGSTKSZ", 8192}, {"SYS_getcpu", 309},
     {"__NR_getcpu", 309}, {"SYS_waitid", 247}, {"__NR_waitid", 247}, {"SYS_pidfd_send_signal", 424},
     {"__NR_pidfd_send_signal", 424}, {"__NR_clone", 56}, {"__NR_futex", 202},
-    {"SYS_perf_event_open", 298}, {"__NR_perf_event_open", 298}, {"SYS_personality", 135}, {"__NR_personality", 135}};
+    {"SYS_perf_event_open", 298}, {"__NR_perf_event_open", 298}, {"SYS_personality", 135}, {"__NR_personality", 135},
+    {"SYS_arch_prctl", 158}, {"__NR_arch_prctl", 158}, {"SYS_sched_getaffinity", 204}};
 #elif defined(FTL_ARCH_A64)
 static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZERO", 2}, {"FE_OVERFLOW", 4},
     {"FE_UNDERFLOW", 8}, {"FE_INEXACT", 16}, {"FE_ALL_EXCEPT", 31}, {"FE_TONEAREST", 0}, {"FE_DOWNWARD", 0x800000},
@@ -266,6 +267,7 @@ static constexpr HeaderInt arch_header_ints[] = {{"FE_INVALID", 1}, {"FE_DIVBYZE
     {"SYS_getcpu", 168}, {"__NR_getcpu", 168}, {"SYS_waitid", 95}, {"__NR_waitid", 95},
     {"SYS_pidfd_send_signal", 424}, {"__NR_pidfd_send_signal", 424}, {"__NR_clone", 220}, {"__NR_futex", 98},
     {"SYS_perf_event_open", 241}, {"__NR_perf_event_open", 241}, {"SYS_personality", 92}, {"__NR_personality", 92},
+    {"SYS_sched_getaffinity", 123},
 #if defined(FTL_OS_MACOS)
     {"MINSIGSTKSZ", 32768}, {"SIGSTKSZ", 131072}};
 #else
@@ -648,6 +650,32 @@ const HeaderInt* find_header_int(StringView name) {
         {"SYS_landlock_create_ruleset", 444}, {"SYS_landlock_add_rule", 445}, {"SYS_landlock_restrict_self", 446},
         {"__NR_landlock_create_ruleset", 444}, {"__NR_landlock_add_rule", 445}, {"__NR_landlock_restrict_self", 446},
         {"LANDLOCK_RULE_PATH_BENEATH", 1}, {"LANDLOCK_RULE_NET_PORT", 2},
+        {"RESOLVE_NO_XDEV", 0x01}, {"RESOLVE_NO_MAGICLINKS", 0x02}, {"RESOLVE_NO_SYMLINKS", 0x04},
+        {"RESOLVE_BENEATH", 0x08}, {"RESOLVE_IN_ROOT", 0x10}, {"RESOLVE_CACHED", 0x20}, {"SYS_openat2", 437},
+        {"__NR_openat2", 437},
+#if defined(FTL_OS_LINUX)
+        {"SPLICE_F_MOVE", 1}, {"SPLICE_F_NONBLOCK", 2}, {"SPLICE_F_MORE", 4}, {"SPLICE_F_GIFT", 8},
+#endif
+#if !defined(FTL_OS_WASI)
+        {"CLOSE_RANGE_UNSHARE", 2}, {"CLOSE_RANGE_CLOEXEC", 4},
+#endif
+        {"EREMOTE", 66}, {"S_IREAD", 0400}, {"S_IWRITE", 0200}, {"S_IEXEC", 0100}, {"EAI_SYSTEM", -11},
+        {"SI_TIMER", -2}, {"SI_MESGQ", -3}, {"SI_ASYNCIO", -4}, {"SI_SIGIO", -5}, {"SI_TKILL", -6},
+        {"PR_TASK_PERF_EVENTS_DISABLE", 31}, {"PR_TASK_PERF_EVENTS_ENABLE", 32}, {"BUS_PCI", 0x01},
+        {"BUS_ISAPNP", 0x02}, {"BUS_USB", 0x03}, {"BUS_HIL", 0x04}, {"BUS_BLUETOOTH", 0x05}, {"BUS_VIRTUAL", 0x06},
+        {"BUS_ISA", 0x10}, {"BUS_I8042", 0x11}, {"BUS_XTKBD", 0x12}, {"BUS_RS232", 0x13}, {"BUS_GAMEPORT", 0x14},
+        {"BUS_PARPORT", 0x15}, {"BUS_AMIGA", 0x16}, {"BUS_ADB", 0x17}, {"BUS_I2C", 0x18}, {"BUS_HOST", 0x19},
+        {"BUS_GSC", 0x1A}, {"BUS_ATARI", 0x1B}, {"BUS_SPI", 0x1C}, {"BUS_RMI", 0x1D}, {"BUS_CEC", 0x1E},
+        {"BUS_INTEL_ISHTP", 0x1F}, {"BUS_AMD_SFH", 0x20},
+        {"ABDAY_1", 0x20000}, {"ABDAY_2", 0x20001}, {"ABDAY_3", 0x20002}, {"ABDAY_4", 0x20003}, {"ABDAY_5", 0x20004},
+        {"ABDAY_6", 0x20005}, {"ABDAY_7", 0x20006}, {"DAY_1", 0x20007}, {"DAY_2", 0x20008}, {"DAY_3", 0x20009},
+        {"DAY_4", 0x2000A}, {"DAY_5", 0x2000B}, {"DAY_6", 0x2000C}, {"DAY_7", 0x2000D}, {"ABMON_1", 0x2000E},
+        {"ABMON_2", 0x2000F}, {"ABMON_3", 0x20010}, {"ABMON_4", 0x20011}, {"ABMON_5", 0x20012}, {"ABMON_6", 0x20013},
+        {"ABMON_7", 0x20014}, {"ABMON_8", 0x20015}, {"ABMON_9", 0x20016}, {"ABMON_10", 0x20017},
+        {"ABMON_11", 0x20018}, {"ABMON_12", 0x20019}, {"MON_1", 0x2001A}, {"MON_2", 0x2001B}, {"MON_3", 0x2001C},
+        {"MON_4", 0x2001D}, {"MON_5", 0x2001E}, {"MON_6", 0x2001F}, {"MON_7", 0x20020}, {"MON_8", 0x20021},
+        {"MON_9", 0x20022}, {"MON_10", 0x20023}, {"MON_11", 0x20024}, {"MON_12", 0x20025}, {"AM_STR", 0x20026},
+        {"PM_STR", 0x20027}, {"D_T_FMT", 0x20028}, {"D_FMT", 0x20029}, {"T_FMT", 0x2002A}, {"T_FMT_AMPM", 0x2002B},
         {"SIGEV_SIGNAL", 0}, {"SIGEV_NONE", 1}, {"SIGEV_THREAD", 2}, {"SIGEV_THREAD_ID", 4}, {"SIGRTMIN", 34},
         {"SIGRTMAX", 64}, {"CLOCK_TAI", 11}, {"MQ_PRIO_MAX", 32768}, {"SEM_VALUE_MAX", 0x7fffffff},
         {"POSIX_SPAWN_SETSCHEDPARAM", 16}, {"POSIX_SPAWN_SETSCHEDULER", 32},
@@ -787,7 +815,10 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
                     "bit_SSE2 (1 << 26)\nbit_FSGSBASE (1 << 0)\nbit_BMI (1 << 3)\nbit_AVX2 (1 << 5)\n"
                     "bit_BMI2 (1 << 8)\nbit_AVX512F (1 << 16)\nbit_AVX512DQ (1 << 17)\nbit_RDSEED (1 << 18)\n"
                     "bit_ADX (1 << 19)\nbit_AVX512IFMA (1 << 21)\nbit_AVX512CD (1 << 28)\nbit_SHA (1 << 29)\n"
-                    "bit_AVX512BW (1 << 30)\nbit_AVX512VL (1u << 31)\nbit_LZCNT (1 << 5)\n");
+                    "bit_AVX512BW (1 << 30)\nbit_AVX512VL (1u << 31)\nbit_LZCNT (1 << 5)\n"
+                    "bit_PCLMULQDQ (1 << 1)\nbit_AVX512VBMI (1 << 1)\nbit_AVX512VBMI2 (1 << 6)\nbit_GFNI (1 << 8)\n"
+                    "bit_VAES (1 << 9)\nbit_VPCLMULQDQ (1 << 10)\nbit_AVX512VNNI (1 << 11)\nbit_AVX512BITALG (1 << 12)\n"
+                    "bit_AVX512VPOPCNTDQ (1 << 14)\nbit_LAHF_LM (1 << 0)\n");
     }
 #endif
     if (included("endian.h"))
@@ -800,7 +831,8 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm) {
         intm("_POSIX_TIMERS", 200809);
         text("_POSIX_VERSION 200809L\n_POSIX_THREADS 200809L\n_POSIX_MONOTONIC_CLOCK 0\n_XOPEN_VERSION 700\n");
     }
-    if (included("limits.h") || included("climits")) intm("_POSIX_ARG_MAX", 4096), intm("_POSIX_PIPE_BUF", 512);
+    if (included("limits.h") || included("climits"))
+        intm("_POSIX_ARG_MAX", 4096), intm("_POSIX_PIPE_BUF", 512), intm("PIPE_BUF", target_os_macos ? 512 : 4096);
     if (included("sysexits.h"))
         text("EX_OK 0\nEX__BASE 64\nEX_USAGE 64\nEX_DATAERR 65\nEX_NOINPUT 66\nEX_NOUSER 67\nEX_NOHOST 68\n"
              "EX_UNAVAILABLE 69\nEX_SOFTWARE 70\nEX_OSERR 71\nEX_OSFILE 72\nEX_CANTCREAT 73\nEX_IOERR 74\n"
@@ -3706,6 +3738,7 @@ struct Preprocessor {
             if (builtin_assert && k + 1 >= seq.size() && macros.contains(sym_ndebug)) {
                 Token v = t;
                 v.sym = interner().intern("__ftl_assert_off");
+                assert_off_named = true;
                 dst->push_back(v);
                 return true;
             }
@@ -4341,6 +4374,12 @@ struct Preprocessor {
         if (marks && use_filter) note_output(dst->size(), 0);
         else marks = nullptr;
         dst->push_back(in[i]);
+        if (assert_off_named) {
+            const u32 off = interner().intern("__ftl_assert_off"), own = interner().intern("assert");
+            Vec<Token>& all = *dst;
+            for (usize k = 0; k + 1 < all.size(); ++k)
+                if (all[k].kind == Tok::Ident && all[k].sym == off && all[k + 1].kind != Tok::LParen) all[k].sym = own;
+        }
         if (unit_langs) switch_language(lib_cxx);
     }
     struct UnitOut {
@@ -4647,6 +4686,7 @@ struct Preprocessor {
     const Vec<u8>* unit_langs = nullptr;
     usize unit = 0;
     bool lib_cxx = false;
+    bool assert_off_named = false;
     bool tail_space = false;
     bool space_next = false;
     struct SavedBuiltin {

@@ -526,7 +526,7 @@ void __ftl_stable_sort_cmp(T* first, T* last, C cmp) {
     long k;
     ~G() {
       for (long i = 0; i < k; i++) t[i].~T();
-      free(t);
+      ::free(t);
     }
   } g{tmp, 0};
   if constexpr (is_trivially_copyable_v<T>) {

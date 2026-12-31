@@ -40,6 +40,11 @@ Ty abi_ty(const Type* t) { return t->kind == TypeKind::Float ? Ty::F32 : value_t
 Ty mem_ty(const Type* t) { return mem_tys[usize(t->kind)]; }
 static const Type* ref_word() { return target_ptr_size == 8 ? Types::long_type : Types::char_ptr_type; }
 
+[[gnu::noinline]] static void mark_musttail(Function& f, Inst* c, SrcLoc at) {
+    c->musttail = true;
+    musttail_of(f, true)->push_back({u64(at.line) << 24 | min<u32>(at.col, 0xffffff), c, {}});
+}
+
 static Inst* mark_narrow(Inst* v, const Type* t) {
     if (t->is_integer() && t->size < 4) v->mem = mem_ty(t), v->mem_signed = !t->is_unsigned();
     return v;
@@ -3207,6 +3212,7 @@ class Lowerer {
                 Function* callee = func_of(terminate ? prog_.uncaught : e->fn);
                 f_->calls_vec_alloc |= callee->vec_alloc;
                 Inst* c = mark_narrow(f_->new_inst(Op::Call, callee->ret_ty), e->fn->ty->base);
+                if (e->bit_offset == Expr::musttail_call) [[unlikely]] mark_musttail(*f_, c, e->loc);
                 if (callee->is_runtime && callee->name == "__ftl_fnptr_raw")
                     c->ty = e->ty->kind == TypeKind::Void ? Ty::None : abi_ty(e->ty);
                 bool checked = e->b && prog_.exc_active && e->fn->may_throw && handlers();

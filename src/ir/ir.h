@@ -203,7 +203,8 @@ struct alignas(64) Inst {
     bool crossing : 1 = false;
     bool int_addr : 1 = false;
     bool call_copy : 1 = false;
-    bool spare : 2 = false;
+    bool musttail : 1 = false;
+    bool spare : 1 = false;
     bool fresh = false;
     bool lifetime = false;
     u8 tbaa = 0;
@@ -443,6 +444,24 @@ struct GlobalUses {
     ThinVec<PlainPair<Block*, Inst*>> loads;
     bool operator==(const GlobalUses&) const = default;
 };
+
+enum class TailMiss : u8 {
+    None, Unoptimized, PointerAtO0, StackArgs, LocalAddress, LocalInMemory, Setjmp, WorkAfter, Other
+};
+struct MustTail {
+    u64 at;
+    const Inst* call;
+    TailMiss why;
+};
+extern bool musttail_marked;
+[[nodiscard]] ThinVec<MustTail>* musttail_of(const Function& f, bool make = false);
+[[nodiscard]] inline bool has_musttail(const Function& f) {
+    return std::atomic_ref<bool>(musttail_marked).load(std::memory_order_relaxed) && musttail_of(f);
+}
+inline void missed_tail(ThinVec<MustTail>& list, const Inst* c, TailMiss why) {
+    for (MustTail& x : list)
+        if (x.call == c && x.why == TailMiss::None) x.why = why;
+}
 
 struct Function {
     String name;

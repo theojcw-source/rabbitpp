@@ -399,6 +399,22 @@ void number_dominators(Function& f) {
 
 thread_local BodyFreeLists body_free_lists;
 
+bool musttail_marked = false;
+static UnorderedMap<const Function*, Unique<ThinVec<MustTail>>>* musttail_lists = nullptr;
+static Mutex musttail_mu;
+ThinVec<MustTail>* musttail_of(const Function& f, bool make) {
+    std::lock_guard<Mutex> lock(musttail_mu);
+    if (!musttail_lists) {
+        if (!make) return nullptr;
+        musttail_lists = new UnorderedMap<const Function*, Unique<ThinVec<MustTail>>>;
+    }
+    auto it = musttail_lists->find(&f);
+    if (it != musttail_lists->end()) return it->second.get();
+    if (!make) return nullptr;
+    std::atomic_ref<bool>(musttail_marked).store(true, std::memory_order_relaxed);
+    return ((*musttail_lists)[&f] = std::make_unique<ThinVec<MustTail>>()).get();
+}
+
 void release_body(Function& f) {
     BodyFreeLists& fl = body_free_lists;
     for (Block* b : f.blocks) {

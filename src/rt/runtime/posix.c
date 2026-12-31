@@ -1230,6 +1230,7 @@ int __ftl_spawn_add(posix_spawn_file_actions_t* fa, int kind, int fd, int to, co
 int posix_spawn_file_actions_adddup2(posix_spawn_file_actions_t* fa, int fd, int to) { return __ftl_spawn_add(fa, 0, fd, to, 0); }
 int posix_spawn_file_actions_addclose(posix_spawn_file_actions_t* fa, int fd) { return __ftl_spawn_add(fa, 1, fd, 0, 0); }
 int posix_spawn_file_actions_addchdir_np(posix_spawn_file_actions_t* fa, const char* path) { return __ftl_spawn_add(fa, 2, 0, 0, path); }
+int posix_spawn_file_actions_addclosefrom_np(posix_spawn_file_actions_t* fa, int from) { return from < 0 ? 9 : __ftl_spawn_add(fa, 4, from, 0, 0); }
 int posix_spawn_file_actions_addopen(posix_spawn_file_actions_t* fa, int fd, const char* path, int flags, int mode) {
   int r = __ftl_spawn_add(fa, 3, fd, flags, path);
   if (!r) fa->__a[fa->__n - 1].mode = mode;

@@ -1002,6 +1002,8 @@ int getuid(void) { return __FTL_WASI_UID; }
 int geteuid(void) { return __FTL_WASI_UID; }
 int getgid(void) { return __FTL_WASI_UID; }
 int getegid(void) { return __FTL_WASI_UID; }
+int getresuid(unsigned* r, unsigned* e, unsigned* s) { return *r = *e = *s = __FTL_WASI_UID, 0; }
+int getresgid(unsigned* r, unsigned* e, unsigned* s) { return *r = *e = *s = __FTL_WASI_UID, 0; }
 int raise(int sig) { return (int)__ftl_sysret(__ftl_wasi_raise(sig)); }
 long __ftl_sig_tramp(long which) { return 0; }
 __attribute__((noinline, cold)) long __ftl_fnptr_raw(long id) { __builtin_trap(); }
@@ -1070,6 +1072,8 @@ int sched_setaffinity(int pid, unsigned long size, const cpu_set_t* set) {
 }
 int sched_getscheduler(int pid) { return 0; }
 int sched_setscheduler(int pid, int policy, const void* p) { return policy ? (int)__ftl_sysret(-1) : 0; }
+int sched_getparam(int pid, struct sched_param* p) { return p->sched_priority = 0, 0; }
+int sched_setparam(int pid, const struct sched_param* p) { return p->sched_priority ? (int)__ftl_sysret(-22) : 0; }
 int sched_get_priority_max(int policy) { return policy == 1 || policy == 2 ? 99 : 0; }
 int sched_get_priority_min(int policy) { return policy == 1 || policy == 2 ? 1 : 0; }
 int sched_rr_get_interval(int pid, struct timespec* t) {
@@ -1156,22 +1160,24 @@ long write(int fd, const void* p, unsigned long n) {
   if (fd == 1 || fd == 2) __ftl_before_stderr();
   return __ftl_sysret(__ftl_wasi_rw(fd, (void*)p, n, -1, 1));
 }
-static long __ftl_wasi_rwv(int fd, const struct iovec* v, int n, int write) {
+static long __ftl_wasi_rwv(int fd, const struct iovec* v, int n, long off, int write) {
   long total = 0;
   if (n < 0 || n > 1024) return -22;
   for (int k = 0; k < n; k++) {
-    long r = v[k].iov_len ? __ftl_wasi_rw(fd, v[k].iov_base, v[k].iov_len, -1, write) : 0;
+    long r = v[k].iov_len ? __ftl_wasi_rw(fd, v[k].iov_base, v[k].iov_len, off < 0 ? -1 : off + total, write) : 0;
     if (r < 0) return total ? total : r;
     total += r;
     if ((unsigned long)r < v[k].iov_len) break;
   }
   return total;
 }
-long readv(int fd, const struct iovec* v, int n) { return __ftl_sysret(__ftl_wasi_rwv(fd, v, n, 0)); }
+long readv(int fd, const struct iovec* v, int n) { return __ftl_sysret(__ftl_wasi_rwv(fd, v, n, -1, 0)); }
 long writev(int fd, const struct iovec* v, int n) {
   if (fd == 1 || fd == 2) __ftl_before_stderr();
-  return __ftl_sysret(__ftl_wasi_rwv(fd, v, n, 1));
+  return __ftl_sysret(__ftl_wasi_rwv(fd, v, n, -1, 1));
 }
+long preadv(int fd, const struct iovec* v, int n, long off) { return __ftl_sysret(off < 0 ? -22 : __ftl_wasi_rwv(fd, v, n, off, 0)); }
+long pwritev(int fd, const struct iovec* v, int n, long off) { return __ftl_sysret(off < 0 ? -22 : __ftl_wasi_rwv(fd, v, n, off, 1)); }
 int posix_fallocate(int fd, long off, long len) {
   if (off < 0 || len <= 0) return 22;
   uint32_t e = __wasi_fd_allocate((uint32_t)fd, (uint64_t)off, (uint64_t)len);
@@ -1390,6 +1396,10 @@ int chmod(const char* path, unsigned mode) {
 int fchmod(int fd, unsigned mode) {
   struct stat st;
   return (int)__ftl_sysret(__ftl_wasi_fstat(fd, &st));
+}
+int fchmodat(int dir, const char* path, unsigned mode, int flags) {
+  struct stat st;
+  return (int)__ftl_sysret(flags & ~0x100 ? -22 : __ftl_wasi_fstatat(dir, path, &st, flags));
 }
 static unsigned __ftl_wasi_umask = 022;
 unsigned umask(unsigned mask) {

@@ -23,7 +23,7 @@ template <class N> N* __ftl_nnew() {
 }
 template <class N> void __ftl_ndel(N* p) {
   if constexpr (alignof(N) <= 16) __ftl_node_free((char*)p, sizeof(N));
-  else free(p);
+  else ::free(p);
 }
 template <class N> struct __ftl_nguard {
   N* n;
@@ -293,7 +293,7 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
       if constexpr (__std) nm = (T**)__ftl_alloc(nc * (long)sizeof(T*));
       else nm = this->__new_map(nc);
       memcpy((void*)(nm + nb), (void*)__first_node, used * sizeof(T*));
-      if constexpr (__std) free(m);
+      if constexpr (__std) ::free(m);
       else this->__free_map();
       m = nm;
       mcap = nc;
@@ -491,8 +491,8 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
   ~deque() {
     clear();
     if constexpr (__std) {
-      if (m) free(*__first_node);
-      free(m);
+      if (m) ::free(*__first_node);
+      ::free(m);
     } else {
       if (m) this->__free_block(*__first_node);
       this->__free_map();
@@ -596,7 +596,7 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
       if constexpr (__std) new (p) T(static_cast<X&&>(a)...);
       else allocator_traits<A>::construct(__a, p, static_cast<X&&>(a)...);
     } catch (...) {
-      if constexpr (__std) free(*__first_node++);
+      if constexpr (__std) ::free(*__first_node++);
       else this->__free_block(*__first_node++);
       __first_cur = __first_blk = *__first_node;
       throw;
@@ -605,13 +605,13 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
     return *p;
   }
   void __back_block_done() {
-    if constexpr (__std) free(*__end_node--);
+    if constexpr (__std) ::free(*__end_node--);
     else this->__free_block(*__end_node--);
     __end_last = *__end_node + B - 1;
     __end_cur = __end_last;
   }
   void __front_block_done() {
-    if constexpr (__std) free(*__first_node++);
+    if constexpr (__std) ::free(*__first_node++);
     else this->__free_block(*__first_node++);
     __first_cur = __first_blk = *__first_node;
   }
@@ -671,7 +671,7 @@ class deque : public __ftl_seq_ops<deque<T, A>> {
         else allocator_traits<A>::destroy(__a, i.cur);
       }
     for (T** b = __first_node + 1; b <= __end_node; b++) {
-      if constexpr (__std) free(*b);
+      if constexpr (__std) ::free(*b);
       else this->__free_block(*b);
     }
     __end_node = __first_node;

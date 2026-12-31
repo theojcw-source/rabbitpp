@@ -978,6 +978,7 @@ void Parser::declare_checked(u32 sym, EntryKind kind, void* p, i64 value, SrcLoc
             || (tu_main_lines_ && header_static_again(&stack.back(), loc.line ? loc : peek().loc())));
     if (!stack.empty() && stack.back().depth == depth() && kind != EntryKind::Func
         && stack.back().kind != EntryKind::Func && !shadows_runtime && kind != EntryKind::Namespace
+        && (cxx() || stack.back().kind != EntryKind::Namespace)
         && (depth() > 0 || stack.back().ns == cur_ns_)
         && !(view_filter_ && stack.back().kind == EntryKind::Type && !stack.back().rt && view_hides(stack.back().p))
         && !(

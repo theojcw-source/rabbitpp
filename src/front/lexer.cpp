@@ -597,7 +597,13 @@ static bool lex_chunked(
                 return;
             }
             lock.unlock();
-            for (int k = 0; k < 40; ++k) __builtin_ia32_pause();
+            for (int k = 0; k < 40; ++k) {
+#if defined(__aarch64__) && !defined(__FTLC__)
+                __asm__ __volatile__("yield" ::: "memory");
+#else
+                __builtin_ia32_pause();
+#endif
+            }
             lock.lock();
         }
     };

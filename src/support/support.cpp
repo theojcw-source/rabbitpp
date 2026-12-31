@@ -298,7 +298,11 @@ void TaskQueue::wait(DeferredTask* t) {
     if (t->state.compare_exchange_strong(queued, 1, std::memory_order_acquire)) return run(*t);
     for (int k = 0; k < 2000; ++k) {
         if (t->state.load(std::memory_order_acquire) == 2) return;
+#if defined(__aarch64__) && !defined(__FTLC__)
+        __asm__ __volatile__("yield" ::: "memory");
+#else
         __builtin_ia32_pause();
+#endif
     }
     std::unique_lock<Mutex> lock(mu_);
     waiting_.fetch_add(1, std::memory_order_seq_cst);
@@ -335,8 +339,13 @@ void TaskQueue::help() {
             for (int k = 0;
                  k < 4000 && next_.load(std::memory_order_acquire) >= published_.load(std::memory_order_acquire)
                  && pending_.load(std::memory_order_acquire) != 0;
-                 ++k)
+                 ++k) {
+#if defined(__aarch64__) && !defined(__FTLC__)
+                __asm__ __volatile__("yield" ::: "memory");
+#else
                 __builtin_ia32_pause();
+#endif
+            }
             spinning_.fetch_sub(1, std::memory_order_acq_rel);
             continue;
         }

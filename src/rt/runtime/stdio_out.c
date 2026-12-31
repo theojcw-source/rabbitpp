@@ -77,10 +77,11 @@ long __ftl_write_fd(long fd, const char* p, long n) {
   return off;
 }
 int __ftl_std_err;
+const char* __ftl_obase = __ftl_obuf;
 void __ftl_flush_raw(void) {
   long off = 0;
   while (off < __ftl_olen) {
-    long r = __builtin_syscall(__FTL_NR_write, 1, (long)(__ftl_obuf + off), __ftl_olen - off);
+    long r = __builtin_syscall(__FTL_NR_write, 1, (long)(__ftl_obase + off), __ftl_olen - off);
     if (r <= 0) {
       __ftl_std_err |= 2;
       if (r < 0) errno = (int)-r;
@@ -344,8 +345,9 @@ __attribute__((noinline)) void __ftl_put_str(const char* s, long n) {
   if (n > __FTL_OBUF_SIZE - __ftl_olen) {
     __ftl_flush();
     if (n > __FTL_OBUF_SIZE) {
-      long r = __builtin_syscall(__FTL_NR_write, 1, (long)s, n);
-      if (r > 0) __ftl_oflushed += r;
+      __ftl_obase = s, __ftl_olen = n;
+      __ftl_flush_raw();
+      __ftl_obase = __ftl_obuf;
       return;
     }
   }

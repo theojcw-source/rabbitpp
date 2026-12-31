@@ -35,6 +35,7 @@ __FTL_MATH1(log1p) __FTL_MATH1(cbrt) __FTL_MATH1D(floor) __FTL_MATH1D(ceil) __FT
 __FTL_MATH1D(rint) __FTL_MATH1D(nearbyint) __FTL_MATH1(erf) __FTL_MATH1(erfc) __FTL_MATH1(tgamma) __FTL_MATH1(lgamma)
 __FTL_MATH1D(logb)
 inline float sqrt(float x) { return sqrtf(x); }
+inline long double sqrt(long double x) { return sqrtl(x); }
 inline float fabs(float x) { return fabsf(x); }
 inline double fabs(double x) { return fabs(x); }
 inline double abs(double x) { return fabs(x); }

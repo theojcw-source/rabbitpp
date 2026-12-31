@@ -699,6 +699,16 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             for (usize k = a, d = 0; k < b; d += nesting(t[k++].kind))
                 if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_ft || t[k].sym == sym_ft2)) t[b].suffix |= SufFallthrough;
     };
+    auto mark_musttail = [&](usize a, usize b) {
+        if (b >= t.size() || t[b].kind != Tok::KwReturn) return;
+        u32 sym_mt = interner().intern("musttail"), sym_mt2 = interner().intern("__musttail__");
+        for (usize k = a, d = 0; k < b; d += nesting(t[k++].kind))
+            if (!d && t[k].kind == Tok::Ident && (t[k].sym == sym_mt || t[k].sym == sym_mt2)) {
+                StringView ns = k >= a + 2 && t[k - 1].kind == Tok::ColonColon && t[k - 2].kind == Tok::Ident
+                    ? attr_plain_name(interner().name(t[k - 2].sym)) : StringView("gnu");
+                if (ns == "gnu" || ns == "clang" || ns == "_Clang") t[b].suffix |= SufMustTail;
+            }
+    };
     auto past_packed = [&]() { return w > from && t[w - 1].kind == Tok::Ident && t[w - 1].sym == sym_packed_mark ? w - 1 : w; };
     auto after_template_header = [&]() {
         if (!cxx || w == from || t[w - 1].kind != Tok::Gt) return false;
@@ -994,6 +1004,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
             usize c = i + 1;
             for (int d = 0; c < t.size() && (d += (t[c].kind == Tok::LParen) - (t[c].kind == Tok::RParen)) > 0;) ++c;
             mark_fallthrough(i + 3, c + 1);
+            mark_musttail(i + 3, c + 1);
             if (cxx && (at.sym == sym_alignas || at.sym == sym_alignas2)) {
                 if (is_class_head()) {
                     usize j = i + 1;
@@ -1298,6 +1309,7 @@ static void strip_attributes(LexResult& lx, usize from, bool cxx) {
                 if (Token& c = t[i + 2]; c.kind == Tok::Ident && t[i + 3 + (t[i + 3].kind == Tok::Ident)].kind == Tok::Colon)
                     if (StringView a = attr_plain_name(interner().name(c.sym)); c.sym == S_pre || c.sym == S_post || a == "assert")
                         fatal(c.loc(), "'[[{}: ...]]' is not a C++ contract: write '{}(...)'", String(a), a == "assert" ? "contract_assert" : String(a));
+                mark_musttail(i + 2, j + 2);
                 drop_foreign_attributes(t, i + 2, j, cxx);
                 mark_fallthrough(i + 2, j + 2);
                 usize vs = 0;
@@ -1587,7 +1599,8 @@ void Parser::end_translation_unit() {
             if (i >= poly_unit_start_ && m->lazy && (td ? constructed(poly_classes_[i]) : !m->runtime && in_tu_main(m->loc) && !in_group_header(m->loc)))
                 lazy_queue_.push_back(m);
             else if (td && !m->lazy && !m->queued && any_of(td->members, [&](const TemplateDef* d) {
-                         return d->name == m->method && d->pos >= tu_start_;
+                         return d->name == m->method
+                             && (d->pos >= tu_start_ || (i >= poly_unit_start_ && constructed(poly_classes_[i])));
                      }))
                 lazy_queue_.push_back(m), unit_end_made_.insert(m);
         }

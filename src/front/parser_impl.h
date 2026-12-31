@@ -579,6 +579,7 @@ class Parser : TokenCursor, ParseState, SoftState {
             u32 sym_aw = interner().intern("co_await"), sym_y = interner().intern("co_yield"),
                 sym_r = interner().intern("co_return");
             usize co_words = 0;
+            Vec<usize> co_drop;
             bool lib_words = lx.exc_coro_words != 3;
             const u8 words = lx.exc_coro_words == 1 ? 0 : lx.marks.words;
             const bool exc_words = words & (LexResult::WordThrow | (lib_words ? LexResult::WordExcLib : 0));
@@ -602,12 +603,19 @@ class Parser : TokenCursor, ParseState, SoftState {
                         && toks_[i - 1].sym == S_operator) {
                         toks_[i - 1].sym = interner().intern("__ftl_op_co_await");
                         has_op_co_await_ = true;
-                        toks_.erase(i);
-                        shift_token_tables(i, -1);
-                        peek_lim_ = 0;
-                        --i;
+                        co_drop.push_back(i);
                     }
                 }
+            }
+            if (!co_drop.empty()) {
+                usize to = co_drop[0], k = 0;
+                for (usize i = to; i < toks_.size(); ++i) {
+                    if (k < co_drop.size() && co_drop[k] == i) { ++k; continue; }
+                    toks_[to++] = toks_[i];
+                }
+                toks_.resize(to);
+                for (usize j = co_drop.size(); j-- > 0;) shift_token_tables(co_drop[j], -1);
+                peek_lim_ = 0;
             }
             if (has_coro_) has_exc_ = true, prog_.has_handlers = true;
             if (has_coro_) coro_room = 2 * (toks_.size() - user_start) + 512 * co_words;
@@ -938,8 +946,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void named_fn(Func* f);
     bool is_base_of(Type* base, Type* derived, u32* offset);
     bool base_or_lib_base(Type* base, Type* derived) {
-        return is_base_of(base, derived, nullptr)
-            || (base->is_owning() && derived->is_class() && derived->sd->lib_base && same_type(derived->sd->lib_base, base));
+        return is_base_of(base, derived, nullptr) || lib_base_of(base, derived);
     }
     bool nv_base_offset(Type* base, Type* derived, u32* offset);
     const VBase* vbase_path(Type* base, Type* derived, u32* off);
@@ -1337,11 +1344,12 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<u32, Vec<StructDef*>> befrienders_;
     Func* last_ctor_ = nullptr;
     void add_friend(StructDef* sd, u32 name);
-    void add_friend_class(StructDef* sd, usize from, usize to);
+    void add_friend_class(Type* cls, usize from, usize to);
     struct FriendSpecs {
         Vec<usize> at;
         u32 name;
         bool any;
+        Type* cls;
     };
     UnorderedMap<StructDef*, Vec<FriendSpecs>> friend_specs_;
     bool friend_spec_ok(StructDef* sd, Type* c);
@@ -2248,6 +2256,10 @@ class Parser : TokenCursor, ParseState, SoftState {
     void grow_tokens(usize n);
     usize token_room_ = 0;
     usize append_tokens(const Vec<Token>& tk, Token end);
+    usize past_injected_name(usize j, u32 cls) const {
+        while (toks_[j].kind == Tok::Ident && toks_[j].sym == cls && toks_[j + 1].kind == Tok::ColonColon) j += 2;
+        return j;
+    }
     Pair<const Vec<Token>*, Vec<LexResult::AttrRec>> copied_attrs_;
     void drop_synthetic(usize start, usize n);
     Pair<usize, usize> synth_{SIZE_MAX, 0};
@@ -2269,6 +2281,10 @@ class Parser : TokenCursor, ParseState, SoftState {
                     && static_cast<Type*>(e->p)->sd->tmpl && static_cast<Type*>(e->p)->sd->tmpl->name == sym));
     }
     void std_bind_rename(int qns);
+    bool std_bind_renamed(u32 a, u32 b) const {
+        u32 lib = interner().intern("__ftl_std_bind");
+        return (a == lib && b == S_bind) || (a == S_bind && b == lib);
+    }
     bool adl_finds_own(u32 name);
     bool bind_placeholder_ahead() const {
         int d = 0;
@@ -2456,6 +2472,7 @@ class Parser : TokenCursor, ParseState, SoftState {
         return false;
     }
     UnorderedMap<String, i64> var_tmpl_values_;
+    UnorderedMap<String, Pair<Type*, i64>> var_tmpl_autos_;
     UnorderedMap<String, Var*> var_tmpl_objects_;
     struct PendingVarTmpl {
         TemplateDef* td;
@@ -3170,6 +3187,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     void facts_of_defining_unit();
     void unit_weak_end();
     const LexResult::AttrRec* var_attrs_ = nullptr;
+    bool new_type_ = false;
     void note_section(Var* g, usize from, usize to) {
         if (lx_.sections) [[unlikely]]
             add_section(g, in_runtime() ? 0 : attrs_in(from, to).section);
@@ -5364,6 +5382,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     Type* lone_type_id();
     void warn_deprecated_use(Type* ty, usize start);
     DeclSpec decl_spec_impl(Type* base = nullptr, bool is_const = false);
+    static constexpr i64 dependent_vector_bytes = INT64_MIN;
+    [[gnu::noinline]] i64 vector_size_bytes(Type* base);
     void warn_discarded(Expr* e, SrcLoc loc, usize from);
     void check_format_call(const Func* f, StringView name, const Vec<Expr*>& args, SrcLoc loc);
     void warn_format_security(const Vec<Expr*>& args, usize fmt, usize first, SrcLoc loc);
@@ -6028,6 +6048,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     };
     MoveSource move_source(Expr* e);
     Stmt* return_stmt(SrcLoc loc);
+    __attribute__((noinline)) void mark_musttail_return(Expr* e, SrcLoc loc);
     struct ReturnSyntax {
         SrcLoc loc;
         usize e_from;

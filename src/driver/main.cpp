@@ -256,6 +256,7 @@ struct Options {
     u32 quote_count = 0;
     u32 system_from = 0;
     bool level_default = false;
+    bool level_given = false;
     bool deps_only = false;
     Lang lang = Lang::ByExtension;
     bool cxx26 = false;
@@ -1406,6 +1407,7 @@ Options parse_args(int argc, char** argv) {
             usage("no -O flag (FTLC_REQUIRE_LEVEL is set): add -O0 or -O3", nullptr);
         if (sources) o.opt_level = 3, o.level_default = true;
     }
+    o.level_given = level_given;
     if (Ftl::target_has_stack_protector && (o.link.ssp || o.link.ssp_strong || o.link.ssp_all))
         o.predefs.insert(0, o.link.ssp_all ? "#define __SSP_ALL__ 2\n"
                             : o.link.ssp ? "#define __SSP__ 1\n" : "#define __SSP_STRONG__ 3\n");
@@ -2259,6 +2261,8 @@ void link_summary(const Ftl::Program& prog, bool cxx, Unit& u) {
     }
     for (const Ftl::Var* g : prog.globals)
         if (!g->weak_undef && (!g->undefined || g->referenced)) add(g->undefined ? u.undefs : u.defs, Ftl::interner().name(g->name));
+    for (u32 n : prog.asm_defs) add(u.defs, Ftl::interner().name(n));
+    for (u32 n : prog.asm_undefs) add(u.undefs, Ftl::interner().name(n));
     u.summarized = true;
 }
 
@@ -2965,6 +2969,35 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
 }
 #endif
 
+static void report_missed_tail_calls(const ThinVec<Ftl::IR::MustTail>& list) {
+    using namespace Ftl;
+    bool lift = Plugin::link_warnings && diag_no_warnings();
+    if (lift) diag_set_no_warnings(false);
+    diag_set_late(true);
+    for (const IR::MustTail& t : list) {
+        const char* why = nullptr;
+        switch (t.why) {
+            case IR::TailMiss::None: continue;
+            case IR::TailMiss::Unoptimized: why = "optimization is off (-O0)"; break;
+            case IR::TailMiss::PointerAtO0:
+                why = "a call through a function pointer is a jump only with optimization on (-O1 or higher)";
+                break;
+            case IR::TailMiss::StackArgs: why = "some of its arguments are passed on the stack"; break;
+            case IR::TailMiss::LocalAddress: why = "the address of a local variable may reach the callee"; break;
+            case IR::TailMiss::LocalInMemory: why = "a local variable of the function is kept in memory"; break;
+            case IR::TailMiss::Setjmp: why = "the function calls setjmp"; break;
+            case IR::TailMiss::WorkAfter:
+                why = "work is left after it returns (a destructor, or a conversion or copy of its result)";
+                break;
+            case IR::TailMiss::Other: why = "FTLC cannot make this kind of call a jump on this target"; break;
+        }
+        warning(Warn::Musttail, SrcLoc{u32(t.at >> 24), u32(t.at & 0xffffff)},
+                "FTLC does not make this 'musttail' call a tail call: {}", why);
+    }
+    diag_set_late(false);
+    if (lift) diag_set_no_warnings(true);
+}
+
 int compile(Options& opt, Vec<Unit>* units, const char* object) {
     Vec<Unit>* front_units = object && units && units->size() == 1 ? nullptr : units;
     using namespace Ftl;
@@ -3031,7 +3064,7 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
                            name(u), name(*first_c));
             unit_langs.push_back(u.cxx), unit_common.push_back(u.link.common), unit_contracts.push_back(u.contracts);
             cxx |= u.cxx;
-            opt.opt_level = max(opt.opt_level, u.opt_level);
+            if (!opt.level_given) opt.opt_level = max(opt.opt_level, u.opt_level);
             u.scan = scan_text(u.src, false);
             opt.isa |= pragma_program_isa(u.src, u.isa, u.scan.pragmas);
             if (u.strict_std) Ftl::lex_options.strict_std = true, opt.strict_std = true;
@@ -3470,6 +3503,9 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     for (const IR::Function* f : mod.funcs)
         if (u64 at = f->asm_impossible_at)
             error(SrcLoc{u32(at >> 24), u32(at & 0xffffff)}, "{}", asm_invalid_message(at));
+    if (IR::musttail_marked) [[unlikely]]
+        for (const IR::Function* f : mod.funcs)
+            if (const auto* list = IR::musttail_of(*f)) report_missed_tail_calls(*list);
     if (diag_errors()) diag_finish();
     if (!undefined_uses.empty()) {
         erase_if(undefined_uses, [](const IR::UndefinedUse& u) { return !u.irf->undefined_called; });

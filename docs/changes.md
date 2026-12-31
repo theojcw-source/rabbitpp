@@ -1,5 +1,16 @@
 # Changes
 
+## 0.5.4 (2026-12-29)
+
+- `musttail` (`__attribute__((musttail))`, `[[gnu::musttail]]`, `[[clang::musttail]]`): the call is a jump when all its arguments are passed in registers, at `-O0` too on x86-64 and WebAssembly; any other `musttail` call gets a `-Wmusttail` warning that says why.
+- An explicit `-O` on a command that links object files is the level of that link.
+- Various bug fixes and performance improvements.
+
+## 0.5.3 (2026-12-28)
+
+- More Linux library names: `close_range`, `mkdirat`, `fchmodat`, `preadv`, `pwritev`, `splice`, `sendfile`, `<linux/openat2.h>` and others.
+- Various bug fixes and performance improvements.
+
 ## 0.5.2 (2026-12-28)
 
 - Various bug fixes and performance improvements.

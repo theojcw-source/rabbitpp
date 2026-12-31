@@ -42,6 +42,9 @@ does not support gives one error (the few noted below throw at run time instead)
   file-scope `asm` block (`call f`, `jmp f`); an `asm` statement inside a function cannot name it yet.
 - Machine code made at run time (a JIT) is callable through a cast pointer with up to 5 integer and 8
   floating-point arguments and a word-sized or `void` result, not variadic.
+- `musttail`: the call is a jump when all its arguments are passed in registers and nothing in the caller's frame can
+  reach the callee (at `-O0` too on x86-64 and WebAssembly). Any other `musttail` call stays an ordinary call, with
+  a `-Wmusttail` warning that says why; GCC and Clang reject such a call.
 
 ## Numbers
 

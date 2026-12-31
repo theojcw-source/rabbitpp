@@ -47,6 +47,7 @@ class FuncGen {
         Ftl::Wasm::Structured s = f_.calls_setjmp ? Ftl::Wasm::structure_setjmp(f_)
                                                   : Ftl::Wasm::structure(f_, early_.empty() ? nullptr : &early_);
         if (s.states) state_ = new_local(ValType::I32);
+        if (has_musttail(f_)) [[unlikely]] note_musttail(*musttail_of(f_));
         prologue();
         if (f_.calls_setjmp) longjmp_catcher(s);
         else
@@ -174,9 +175,10 @@ class FuncGen {
     void find_stackable(const Vec<i32>& cls) {
         Vec<u32> uses(usize(f_.next_id), 0);
         Vec<const Block*> user_block(usize(f_.next_id), nullptr);
+        auto* fg = this;
         auto read = [&](this auto& self, const Inst* i, const Block* b) -> void {
             for (const Inst* o : i->ops) {
-                if (is_folded(o)) {
+                if (fg->is_folded(o)) {
                     self(o, b);
                     continue;
                 }
@@ -888,16 +890,24 @@ class FuncGen {
     }
 
     const Inst* tail_call(const Block* b) {
+        const Inst* c = nullptr;
+        return tail_miss(b, c) == TailMiss::None ? c : nullptr;
+    }
+    TailMiss tail_miss(const Block* b, const Inst*& c) {
         const Vec<Inst*>& in = b->insts;
-        if (!lex_options.optimize || f_.calls_setjmp || in.size() < 2 || in.back()->op != Op::Ret) return nullptr;
-        const Inst *r = in.back(), *c = in[in.size() - 2];
-        if (c->op != Op::Call || !c->callee || r->ops.size() > 1 || (r->ops.size() == 1 && r->ops[0] != c))
-            return nullptr;
+        c = in.size() >= 2 && in.back()->op == Op::Ret ? in[in.size() - 2] : nullptr;
+        if (!c || c->op != Op::Call) return TailMiss::WorkAfter;
+        if (!c->callee) return TailMiss::Other;
         const Function* g = c->callee;
+        if (!lex_options.optimize && (!c->musttail || (g->dispatch_arg >= 0 && g->fnptr_table.empty())))
+            return TailMiss::PointerAtO0;
+        const Inst* r = in.back();
+        if (f_.calls_setjmp || g->name.find("setjmp") != String::npos) return TailMiss::Setjmp;
+        if (r->ops.size() > 1 || (r->ops.size() == 1 && r->ops[0] != c)) return TailMiss::WorkAfter;
         if ((g->undefined && target_host_function(g->name) && host_import(g->name).first.empty()) || bulk_memory(g)
-            || (g->is_runtime && g->name == "__ftl_fnptr_raw") || g->name.find("setjmp") != String::npos
-            || g->params.size() != c->ops.size() || !(sig_of(*g).results == out_.sig.results))
-            return nullptr;
+            || (g->is_runtime && g->name == "__ftl_fnptr_raw") || g->params.size() != c->ops.size()
+            || !(sig_of(*g).results == out_.sig.results))
+            return TailMiss::Other;
         if (frame_escapes_ < 0) {
             Vec<u8> slot(usize(f_.next_id), 0);
             for (bool more = true; more;) {
@@ -916,7 +926,15 @@ class FuncGen {
                         && !((i->op == Op::Load || i->op == Op::Store) && k == 0))
                         frame_escapes_ = 1;
         }
-        return frame_escapes_ ? nullptr : c;
+        return frame_escapes_ ? TailMiss::LocalAddress : TailMiss::None;
+    }
+    void note_musttail(ThinVec<MustTail>& list) {
+        for (const Inst* c : insts_of(f_)) {
+            if (c->op != Op::Call || !c->musttail || c->dead) continue;
+            const Inst* t = nullptr;
+            TailMiss why = tail_miss(c->block, t);
+            if (t != c || why != TailMiss::None) missed_tail(list, c, t != c ? TailMiss::WorkAfter : why);
+        }
     }
     static constexpr u64 max_moves = 64;
     i32 moves(const Inst* dst, const Inst* src, u64 fill, u64 n) {
@@ -1253,11 +1271,12 @@ class FuncGen {
                 if (k != n - 1) c(u64{0xff} << (8 * to)), int_op(Opc::I32And, t);
             }
         };
+        auto* fg = this;
         auto tree = [&](this auto& self, u32 lo, u32 count) -> void {
             if (count == 1) return term(lo);
             self(lo, count / 2);
             self(lo + count / 2, count / 2);
-            int_op(Opc::I32Or, t);
+            fg->int_op(Opc::I32Or, t);
         };
         tree(0, n);
         finish(i, t);

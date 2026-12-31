@@ -1599,12 +1599,12 @@ template <class T> struct __ftl_vec_members {
       } catch (...) {
         __ftl_destroy_fwd(d, i);
         __ftl_destroy_fwd(x, k);
-        free(d);
+        ::free(d);
         throw;
       }
       for (long j = 0; j < n; j++) s[j].~T();
     }
-    if (release) free(s);
+    if (release) ::free(s);
     return d;
   }
   void reserve(unsigned long n) {
@@ -1621,7 +1621,7 @@ template <class T> struct __ftl_vec_members {
     if ((long)n <= __cap) return;
     if (n > max_size()) throw length_error("cannot create std::vector larger than max_size()");
     if (n > (1UL << 30) / sizeof(T)) __ftl_alloc_guard((long)n, (long)sizeof(T));
-    free(__p);
+    ::free(__p);
     __p = nullptr, __cap = 0;
     __p = __block((long)n);
     __cap = (long)n;
@@ -1676,7 +1676,7 @@ template <class T> struct __ftl_vec_members {
           try {
             __make<true>(d + at, (long)n, &x);
           } catch (...) {
-            free(d);
+            ::free(d);
             throw;
           }
         }
@@ -1689,11 +1689,11 @@ template <class T> struct __ftl_vec_members {
         } catch (...) {
           for (long j = 0; j < i; j++) d[j < at ? j : j + (long)n].~T();
           __ftl_destroy_fwd(d + at, (long)n);
-          free(d);
+          ::free(d);
           throw;
         }
         __ftl_destroy_fwd(__p, __n);
-        free(__p);
+        ::free(__p);
         __p = d;
         __n += (long)n;
         __cap = len;
@@ -1755,7 +1755,7 @@ template <class T> struct __ftl_vec_members {
           try {
             __make<Fill>(d + o, n - o, x);
           } catch (...) {
-            free(d);
+            ::free(d);
             throw;
           }
         }

@@ -417,6 +417,16 @@ Expr* Parser::var_template_ref(TemplateDef* td, SrcLoc loc) {
         }
         return done(g);
     }
+    const bool memo_auto = deduced && !ref_decl && cxx() && !any_dep && !lib && !in_pattern_ && (declared_constexpr || vds.is_constexpr);
+    if (memo_auto) {
+        const String key = tkey("");
+        if (auto it = var_tmpl_autos_.find(key); it != var_tmpl_autos_.end()) {
+            pop_scope();
+            restore(st);
+            vtmpl_const_key_ = key;
+            return vtmpl_const_expr_ = int_lit(it->second.second, it->second.first, loc);
+        }
+    }
 parse_init:
     Expr* init;
     if (toks_[pos_ - 1].kind == Tok::LBrace || is(Tok::LBrace) || no_init) {
@@ -525,6 +535,7 @@ parse_init:
         && const_eval(r, &v);
     if (memo_hit && (!known || v != memo_was)) fatal(loc, "internal: variable template memo disagrees");
     if (known && memo) var_tmpl_values_[memo_key] = v;
+    else if (known && memo_auto) var_tmpl_autos_[tkey("")] = {r->ty, v};
     else if (memo && !lib && !unevaluated()) constexpr_failed(primary->name, loc);
     if (known && is_const && r->ty->is_integer() && r->kind != ExprKind::Int) r = int_lit(v, r->ty, loc);
     if (is_const) {
@@ -1288,7 +1299,8 @@ void Parser::add_friend(StructDef* sd, u32 name) {
     if (v.empty() || v.back() != sd) v.push_back(sd);
 }
 
-void Parser::add_friend_class(StructDef* sd, usize from, usize to) {
+void Parser::add_friend_class(Type* cls, usize from, usize to) {
+    StructDef* sd = cls->sd;
     u32 name = 0;
     usize at = 0;
     int d = 0;
@@ -1306,7 +1318,7 @@ void Parser::add_friend_class(StructDef* sd, usize from, usize to) {
     auto& specs = friend_specs_[sd];
     bool spec = at + 1 < to && toks_[at + 1].kind == Tok::Lt && !(from > 0 && toks_[from - 1].kind == Tok::Gt);
     auto it = find_if(specs, [&](const FriendSpecs& f) { return f.name == pn; });
-    if (it == specs.end()) specs.push_back({{}, pn, !spec}), it = specs.end() - 1;
+    if (it == specs.end()) specs.push_back({{}, pn, !spec, cls}), it = specs.end() - 1;
     if (spec) it->at.push_back(from);
     else it->any = true;
 }
@@ -1319,8 +1331,10 @@ bool Parser::friend_spec_ok(StructDef* sd, Type* c) {
         if (f.any) return true;
         for (usize from : f.at) {
             SavedState st = save();
-            push_scope();
+            push_floor_scope();
             cur_ns_ = sd->ns;
+            enter_class_scope(f.cls);
+            Override in_class(cur_class_, f.cls);
             pos_ = from;
             while (is(Tok::KwClass) || is(Tok::KwStruct) || is_ident(S_union) || is_ident(S_friend)) next();
             Type* t = nullptr;
@@ -1452,7 +1466,8 @@ void Parser::access_classes(Func* ctx, AccessClasses& out) {
         auto it = befrienders_.find(plain_name(name));
         if (it != befrienders_.end())
             for (StructDef* d : it->second)
-                if (!cls || friend_spec_ok(d, cls)) add(d);
+                if (!cls) out.push_back(d);
+                else if (friend_spec_ok(d, cls)) add(d);
     };
     bool own = !default_arg_fn_;
     Type *cur = cur_class_, *body = body_class_, *fr = friend_class_;
@@ -1995,7 +2010,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                 if (!e || e->depth != d) continue;
                 if ((e->kind != EntryKind::Var
                      || (static_cast<Var*>(e->p)->const_init && !static_cast<Var*>(e->p)->global))
-                    && e->kind != EntryKind::Func && e->kind != EntryKind::Namespace) {
+                    && e->kind != EntryKind::Func) {
                     sd->local_names.push_back({sym, u8(e->kind), e->p, e->value});
                 } else if (e->kind == EntryKind::Var) {
                     Var* v = static_cast<Var*>(e->p);
@@ -2734,7 +2749,7 @@ Type* Parser::class_body(Type* st, u32 name) {
         if (is_friend && (is(Tok::KwClass) || is(Tok::KwStruct)) && !declares_function()) {
             usize from = pos_;
             while (!accept(Tok::Semi)) next();
-            add_friend_class(sd, from, pos_ - 1);
+            add_friend_class(st, from, pos_ - 1);
             continue;
         }
         if (is_friend && is(Tok::Ident) && peek(1).kind == Tok::ColonColon
@@ -2797,7 +2812,7 @@ Type* Parser::class_body(Type* st, u32 name) {
                     add_friend(sd, ft->sd->name);
                     if (ft->sd->tmpl) add_friend(sd, ft->sd->tmpl->name);
                 } else if (qualified && peek(k - 1).kind == Tok::Ident) {
-                    add_friend_class(sd, pos_, pos_ + k);
+                    add_friend_class(st, pos_, pos_ + k);
                 } else {
                     sd->friends_unknown = true;
                 }
@@ -2853,6 +2868,7 @@ Type* Parser::class_body(Type* st, u32 name) {
             } else
                 ds = decl_spec();
         }
+        is_friend |= ds.is_friend;
         if (is(Tok::Semi) && ds.ty && ds.ty->is_struct() && interner().name(ds.ty->sd->name) == "__anon_struct") {
             next();
             end_bits();
@@ -3180,7 +3196,8 @@ Type* Parser::class_body(Type* st, u32 name) {
                     name_static();
                 }
                 bool init_last = accept(Tok::Assign), init_parens = init_last && paren_init(ds.decltype_auto);
-                if (init_last || is(Tok::LBrace)) init = initializer();
+                if (init_last) init = initializer();
+                else if (is(Tok::LBrace)) init = initializer(), enum_direct_list(ft, init);
                 auto reads_self = [&](auto& self, Expr* e, bool deref) -> bool {
                     if (!e || (e->kind == ExprKind::AddrOf && !deref)) return false;
                     if (e->kind == ExprKind::Var) return e->var == g;
@@ -5361,7 +5378,9 @@ Expr* Parser::list_init(Type* cls, Expr* obj, Expr* list, SrcLoc loc, InitKind k
                          && !has_user_ctor(et) && !et->sd->polymorphic && !list_fits_aggregate(a, et))
                     && !(a->kind == ExprKind::InitList && et->is_struct() && et->sd && et->sd->user_class
                          && !is_init_list(et) && has_user_ctor(et) && !list_converts(et, a));
-                if (viable && a->kind != ExprKind::InitList && a->kind != ExprKind::Desig && !et->is_class())
+                if (viable && a->kind != ExprKind::InitList && a->kind != ExprKind::Desig
+                    && (!et->is_class() || (cxx() && a->ty && et->is_struct() && et->sd
+                                            && !(a->ty->is_struct() && a->ty->sd == et->sd))))
                     *worst = max(*worst, seq_rank(implicit_seq(a, et)));
             }
         return viable;
@@ -8779,7 +8798,7 @@ Stmt* Parser::static_local(u32 name, Type* ty, SrcLoc loc, const DeclSpec& ds, u
         init_parens = paren_init(ds.decltype_auto);
         init = initializer();
         init_last = true;
-    } else if (is(Tok::LBrace)) init = initializer();
+    } else if (is(Tok::LBrace)) init = initializer(), enum_direct_list(ty, init);
     else if (is(Tok::LParen)) {
         args = parse_args();
         paren = true;

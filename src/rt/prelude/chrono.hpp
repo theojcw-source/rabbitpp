@@ -366,7 +366,11 @@ typedef local_time<seconds> local_seconds;
 typedef local_time<days> local_days;
 inline steady_clock::time_point steady_clock::now() noexcept {
   long ts[2];
+#if defined(__APPLE__)
+  __ftl_clock_gettime(4, ts);
+#else
   __ftl_clock_gettime(1, ts);
+#endif
   return time_point(nanoseconds(ts[0] * 1000000000 + ts[1]));
 }
 inline system_clock::time_point system_clock::now() noexcept {

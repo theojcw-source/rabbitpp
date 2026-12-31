@@ -1660,6 +1660,10 @@ inline void _mm_mask_cvtepi32_storeu_epi16(void* p, __mmask8 k, __m128i a) { _mm
   inline __m128i _mm_maskz_##name(__mmask64 k, __m128i a, __m128i b) { __m128i r; __builtin_ftl_vopk(__FTL_EV | __FTL_KM | __FTL_KZ | (enc), &r, &a, &b, &b, k, &r); return r; }
 __FTLX_VLM(min_epi8, __FTL_E38(0x38)) __FTLX_VLM(max_epi8, __FTL_E38(0x3C))
 __FTLX_VLM(min_epi16, 0xEA) __FTLX_VLM(max_epi16, 0xEE) __FTLX_VLM(min_epu16, __FTL_E38(0x3A)) __FTLX_VLM(max_epu16, __FTL_E38(0x3E))
+#define __FTLX_PERM_M(f, V, M, W)                                                                             \
+  inline V _mm512_mask_permutexvar_##f(V s, M k, __m512i idx, V a) { V r; __builtin_ftl_vopk(__FTL_Z | __FTL_KM | (W) | __FTL_E38(0x16), &r, &idx, &a, &a, k, &s); return r; } \
+  inline V _mm512_maskz_permutexvar_##f(M k, __m512i idx, V a) { V r; __builtin_ftl_vopk(__FTL_Z | __FTL_KM | __FTL_KZ | (W) | __FTL_E38(0x16), &r, &idx, &a, &a, k, &r); return r; }
+__FTLX_PERM_M(ps, __m512, __mmask16, 0) __FTLX_PERM_M(pd, __m512d, __mmask8, __FTL_W)
 #define __FTLX_P2M(f, V, M, W)                                                                                \
   inline V _mm512_mask_permutex2var_##f(V a, M k, __m512i idx, V b) { V r; __builtin_ftl_vopk(__FTL_Z | __FTL_DS | __FTL_KM | (W) | __FTL_E38(0x7F), &r, &a, &idx, &b, k, &a); return r; } \
   inline V _mm512_maskz_permutex2var_##f(M k, V a, __m512i idx, V b) { V r; __builtin_ftl_vopk(__FTL_Z | __FTL_DS | __FTL_KM | __FTL_KZ | (W) | __FTL_E38(0x7F), &r, &a, &idx, &b, k, &r); return r; }

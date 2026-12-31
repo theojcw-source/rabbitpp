@@ -1374,7 +1374,9 @@ int __ftl_spawn(int* pid, const char* path, const posix_spawn_file_actions_t* fa
   for (int i = 0; fa && i < fa->__n && !r; i++) {
     struct __ftl_spawn_action* x = &fa->__a[i];
     struct __ftl_win_fd* from = (unsigned)x->fd < max ? &fds[x->fd] : x->kind == 0 ? __ftl_win_of(x->fd) : 0;
-    if (x->kind != 2 && ((unsigned)x->fd >= (x->kind < 2 ? __FTL_FDS : max) || (x->kind == 0 && (unsigned)x->to >= max))) r = -9;
+    if (x->kind == 4)
+      for (int j = x->fd; j < max; j++) fds[j].kind = 0;
+    else if (x->kind != 2 && ((unsigned)x->fd >= (x->kind < 2 ? __FTL_FDS : max) || (x->kind == 0 && (unsigned)x->to >= max))) r = -9;
     else if (x->kind == 0) from && from->kind ? (void)(fds[x->to] = *from, fds[x->to].cloexec = 0) : (void)(r = -9);
     else if (x->kind == 1 && from) from->kind = 0;
     else if (x->kind == 2) r = __ftl_win_path(-100, (long)x->path, dir), moved = 1;

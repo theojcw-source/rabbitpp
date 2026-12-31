@@ -181,12 +181,12 @@ template <class T, class X> T* __ftl_vec_insert_obs(void* vp, long at, X* val) {
     } catch (...) {
       for (long j = 0; j < k; j++) nb[j < at ? j : j + 1].~T();
       nb[at].~T();
-      free(nb);
+      ::free(nb);
       throw;
     }
     for (long k = 0; k < n; k++) d[k].~T();
   }
-  free(d);
+  ::free(d);
   v->p = (char*)nb;
   v->n = n + 1;
   v->cap = nc;
@@ -202,7 +202,7 @@ template <class T> void __ftl_vec_reloc_copy(T* d, T* s, long n, T* x) {
   } catch (...) {
     for (long j = 0; j < i; j++) d[j].~T();
     x->~T();
-    free(d);
+    ::free(d);
     throw;
   }
   for (long k = 0; k < n; k++) s[k].~T();
@@ -310,7 +310,8 @@ template <bool End = false, class V, class It> void __ftl_insert_range(V& v, lon
         __ftl_vec_insert_copy((char*)&v, at, (const char*)src, k, (long)sizeof(T));
         return;
       }
-      __ftl_insert_k<End>(v, at, k, f);
+      if constexpr (requires { f[0L]; }) __ftl_insert_k<End>(v, at, k, f);
+      else __ftl_insert_k<End>(v, at, k, __ftl_fwd_at<It>{f, f});
       return;
     }
   }

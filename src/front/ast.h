@@ -593,6 +593,7 @@ struct Expr {
     bool is_vph() const { return vph() == 1; }
     bool direct_list() const { return kind == ExprKind::InitList && bit_offset == 1; }
     static constexpr u8 reinterpreting = 2;
+    static constexpr u8 musttail_call = 1;
 
   private:
     static Vec<Expr*>* copy_list(const Vec<Expr*>& v);
@@ -824,6 +825,7 @@ struct Program {
     Func* memset = nullptr;
     Func* ubsan = nullptr;
     Unique<Plugin::Program> view;
+    Vec<u32> asm_defs, asm_undefs;
 };
 
 String ubsan_type_name(const Type* t, bool cxx);
