@@ -1743,7 +1743,7 @@ bool simplify(Function& f, bool lower_div, OfferedUses* offered) {
                     changed = true;
                     continue;
                 }
-                if (i->op == Op::SIToF && (!rounding_math || int_to_fp_exact(x, false, i->ty == Ty::F32))) {
+                if (i->op == Op::SIToF && !i->imm && (!rounding_math || int_to_fp_exact(x, false, i->ty == Ty::F32))) {
                     become_fconst(i, int_to_fp(x, false, i->ty == Ty::F32));
                     changed = true;
                     continue;

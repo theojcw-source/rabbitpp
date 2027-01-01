@@ -3506,7 +3506,7 @@ class FuncGen : public FuncAlloc<FuncGen> {
                 }
                 case Op::Mul: {  // x * (2^k + 1) is one addition, a cycle where the multiplication takes three
                     u64 m = (sf ? u64(v) : u64(u32(v))) - 1;
-                    if (m < 2 || (m & (m - 1))) break;
+                    if (m < 2 || (m & (m - 1)) || skip_[x->id] == Fold::Operand) break;
                     u32 rx = R(x, S0);
                     a_.ins(add_reg(sf, d, rx, rx, 0, u32(__builtin_ctzll(m))));
                     return done(i, d);
@@ -3650,9 +3650,11 @@ class FuncGen : public FuncAlloc<FuncGen> {
         u32 size = log2_size(mem), dbl = dbl_of(j->ty), width = 2 + dbl;
         bool narrow = size < 2 && !i->mem_signed;
         if (!narrow && (size != width || (size == 2 && i->ty != Ty::I32))) return false;
+        if (j->imm > (dbl ? 64 : 32)) return false;
         u32 d = D(j, FS0);
+        bool uns = narrow || j->op == Op::UIToF;
         access(size, 1, true, d, address(i));
-        a_.ins(int_to_fp_v(narrow || j->op == Op::UIToF, dbl, d, d));
+        a_.ins(j->imm ? fixed_to_fp_v(uns, dbl, d, d, u32(j->imm)) : int_to_fp_v(uns, dbl, d, d));
         done(j, d);
         paired_ = j;
         return true;

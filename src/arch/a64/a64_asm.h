@@ -235,6 +235,8 @@ inline u32 ucvtf(u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E230000u | sf << 3
 enum class FToI : u32 { NS = 0x200000, PS = 0x280000, MS = 0x300000, ZS = 0x380000, ZU = 0x390000, AS = 0x240000 };
 inline u32 fcvt_int(FToI to, u32 sf, u32 dbl, u32 rd, u32 rn) { return 0x1E000000u | u32(to) | sf << 31 | dbl << 22 | rn << 5 | rd; }
 inline u32 int_to_fp_v(bool uns, u32 dbl, u32 rd, u32 rn) { return 0x5E21D800u | u32{uns} << 29 | dbl << 22 | rn << 5 | rd; }
+// The integer has `bits` fraction bits: 1 to 64 for a double, 1 to 32 for a float.
+inline u32 fixed_to_fp_v(bool uns, u32 dbl, u32 rd, u32 rn, u32 bits) { return 0x5F00E400u | u32{uns} << 29 | ((dbl ? 128 : 64) - bits) << 16 | rn << 5 | rd; }
 inline u32 fmov_to_gpr(u32 sf, u32 rd, u32 vn) { return (sf ? 0x9E660000u : 0x1E260000u) | vn << 5 | rd; }
 inline u32 fmov_from_gpr(u32 sf, u32 vd, u32 rn) { return (sf ? 0x9E670000u : 0x1E270000u) | rn << 5 | vd; }
 enum class VOp3 : u32 { FAdd = 0x4E20D400, FSub = 0x4EA0D400, FMul = 0x6E20DC00, FDiv = 0x6E20FC00, Orr = 0x4EA01C00 };
