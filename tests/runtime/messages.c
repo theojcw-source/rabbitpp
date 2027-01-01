@@ -42,6 +42,8 @@ static unsigned long hash(id self, SEL s) {
 static double twice(id self, SEL s, Rect4 r) { return 2 * r.w * r.h; }
 static void each(const void* o, void* sum) { *(long*)sum += ((long (*)(id, SEL))objc_msgSend)((id)o, S("longValue")); }
 static id (*const send)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
+static void* data = (void*)objc_msgSend;
+static IMP code = (IMP)objc_msgSend;
 
 int main(void) {
     Class k = objc_allocateClassPair(objc_getClass("NSObject"), "RabbitMessages", 0);
@@ -84,5 +86,10 @@ int main(void) {
     long sum = 0;
     Range2 all = {0, 4};
     CFArrayApplyFunction((CFArrayRef)list, all, each, &sum);
+    printf("%g %g\n", ((double (*)(id, SEL, Rect4))data)(o, S("area:"), r), ((double (*)(id, SEL, Rect4))code)(o, S("area:"), r));
+    q = ((Rect4 (*)(id, SEL, Rect4, int))data)(o, S("grown:by:"), r, 2);
+    b = ((Big (*)(id, SEL, int))(IMP)objc_msgSend)(o, S("big:"), 4);
+    printf("%g %g %g\n", q.x, q.w, b.a[5]);
+    printf("%lu %g\n", ((unsigned long (*)(id, SEL))send)(text, S("length")), ((float (*)(id, SEL, float))code)(o, S("half:"), 9));
     printf("%ld %d\n", sum, ((signed char (*)(id, SEL, id))objc_msgSend)(list, S("isEqual:"), list) != 0);
 }

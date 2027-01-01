@@ -1820,6 +1820,8 @@ bool Parser::fp_served(Type* from, Type* to) {
     return ok || (fp_words(from) && fp_words(to));
 }
 
+static StringView untyped_import(const Func* f);
+
 void Parser::warn_fp_casts() {
     for (FpCastSite& s : fp_cast_sites_) {
         String tk = sig_key(s.to);
@@ -1831,7 +1833,7 @@ void Parser::warn_fp_casts() {
             if (any_of(fp_cast_fns_, [&](const auto& c) { return c.second.contains(fk); })) continue;
             auto g = find_if(at->second, [&](Func* f) {
                 Type* vt = visible_func_type(f);
-                return func_ids_.contains(f) && (!f->cls || f->is_static) && sig_key(vt) != tk && !fp_served(vt, s.to);
+                return func_ids_.contains(f) && untyped_import(f).empty() && (!f->cls || f->is_static) && sig_key(vt) != tk && !fp_served(vt, s.to);
             });
             if (g == at->second.end()) continue;
             diag_note("FTLC calls through a pointer of another function type only when both signatures are scalar: "
@@ -1843,7 +1845,7 @@ void Parser::warn_fp_casts() {
             continue;
         }
         if (!s.fn) s.fn = func_of_id(s.id);
-        if (d == fp_dispatchers_.end() || !d->second.user_call || !s.fn || !func_ids_.contains(s.fn)
+        if (d == fp_dispatchers_.end() || !d->second.user_call || !s.fn || !func_ids_.contains(s.fn) || (lex_options.host_calls && !untyped_import(s.fn).empty())
             || any_of(func_ids_, [&](const auto& g) {
                    return g.first->name == s.fn->name && sig_key(visible_func_type(g.first)) == tk;
                }))
@@ -1858,19 +1860,16 @@ void Parser::warn_fp_casts() {
 
 static bool host_can_take(const Type* fty);
 
-// objc_msgSend and its like jump to a method with the registers as they are: the type they are cast to is that of the
-// method. Each type is one more import of the same function.
-Expr* Parser::host_as(Expr* e, Type* to) {
-    const Expr* v = e;
-    while (v->kind == ExprKind::Cast && v->a->ty->kind == TypeKind::Ptr) v = v->a;
-    Func* f = v->kind == ExprKind::FuncRef ? v->fn
-        : v->kind == ExprKind::Int && v->ty->kind == TypeKind::Ptr && v->ty->base && v->ty->base->kind == TypeKind::Func ? func_of_id(v->ival)
-        : nullptr;
-    if (!f || f->body || f->cls) return nullptr;
+// objc_msgSend and its like jump to a method with the registers as they are: the type they are called with is that of the
+// method. Each type is one more import of the same function. Gives the name of such a function, or nothing.
+static StringView untyped_import(const Func* f) {
+    if (!f || f->body || f->cls) return {};
     StringView name = interner().name(f->name);
-    if (!name.starts_with("objc_msgSend") && name != "method_invoke") return nullptr;
-    Type* fty = to->base;
-    if (!host_can_take(fty)) return nullptr;
+    if (name.starts_with("__ftl_as ")) return name.substr(9, name.find(' ', 9) - 9);
+    return name.starts_with("objc_msgSend") || name == "method_invoke" ? name : StringView();
+}
+
+Func* Parser::import_as(StringView name, Type* fty) {
     const u32 as = interner().intern("__ftl_as " + String(name) + " " + sig_key(fty));
     Func*& own = host_as_[as];
     if (!own) {
@@ -1882,7 +1881,34 @@ Expr* Parser::host_as(Expr* e, Type* to) {
         own->hidden = sret ? 1 : 0;
         if (fty->variadic) own->ty = func(fty->base, ps, true);
     }
-    return un(ExprKind::Cast, to, func_address(own, e->loc));
+    return own;
+}
+
+Expr* Parser::host_as(Expr* e, Type* to) {
+    const Expr* v = e;
+    while (v->kind == ExprKind::Cast && v->a->ty->kind == TypeKind::Ptr) v = v->a;
+    Func* f = v->kind == ExprKind::FuncRef ? v->fn
+        : v->kind == ExprKind::Int && v->ty->kind == TypeKind::Ptr && v->ty->base && v->ty->base->kind == TypeKind::Func ? func_of_id(v->ival)
+        : nullptr;
+    const StringView name = untyped_import(f);
+    // IMP says nothing of the method: what it is cast to later does. An object that comes back is retained in the dispatcher.
+    if (name.empty() || to->base->params.empty() || !host_can_take(to->base) || IR::host_object(to->base->base)) return nullptr;
+    return un(ExprKind::Cast, to, func_address(import_as(name, to->base), e->loc));
+}
+
+// The functions above whose address a pointer of the type `key` may hold: cast to it by way of void*, IMP or a variable.
+Vec<Func*> Parser::untyped_imports(const String& key) {
+    for (; untyped_scanned_ < func_by_id_.size(); ++untyped_scanned_)
+        if (!untyped_import(func_by_id_[untyped_scanned_]).empty()) untyped_.push_back(func_by_id_[untyped_scanned_]);
+    Vec<Func*> r;
+    for (Func* f : untyped_) {
+        bool may = fp_cast_fns_.contains(f);
+        if (!may)
+            if (auto to = fp_cast_from_.find(sig_key(visible_func_type(f))); to != fp_cast_from_.end())
+                may = to->second.contains(key) || to->second.contains(String());
+        if (may) r.push_back(f);
+    }
+    return r;
 }
 
 // Whether the host's code can be called with this signature.
@@ -2021,6 +2047,9 @@ bool Parser::build_fn_dispatchers() {
         bool from_data = asm_code_addrs_ || loads_libraries() || fp_raw_.contains(sk);
         bool data_other = data_in && any_of(fp_data_fns_, [&](Func* f) { return vt_key(visible_func_type(f)) != sk; });
         usize to_wide = open ? !fp_wide_fns_.empty() : data_other ? 2 + fp_data_fns_.size() : 0;
+        Vec<Func*> untyped;
+        if (lex_options.host_calls && !info.wrapper && !info.fty->variadic && !info.noproto && host_can_take(info.fty)) [[unlikely]]
+            untyped = untyped_imports(sk), to_wide += untyped.size() << 32;
         if (info.built_fns == fns.size() && info.built_cls == cls.size() && info.built_raw == from_data
             && info.built_wide == to_wide)
             continue;
@@ -2195,15 +2224,16 @@ bool Parser::build_fn_dispatchers() {
                     {var_node(fn_->params[d->fp_id], long_type, loc)}, loc), void_type), loc));
         };
         auto no_function = [&](Stmt* to) {
-            if (info.host) {
+            auto through_host = [&](Func* by, i64 id) {
                 Stmt* s = mk_stmt(StmtKind::If, loc);
                 Var* at = fn_->params[d->fp_id];
-                s->expr = bin(ExprKind::Ge, int_type, cast(var_node(at, long_type, loc), ulong_type), int_lit(0x10000, ulong_type, loc));
+                s->expr = id ? bin(ExprKind::Eq, int_type, cast(var_node(at, long_type, loc), long_type), int_lit(id, long_type, loc))
+                    : bin(ExprKind::Ge, int_type, cast(var_node(at, long_type, loc), ulong_type), int_lit(0x10000, ulong_type, loc));
                 Expr* c = mk(ExprKind::Call, sret ? void_type : info.fty->base, loc);
-                c->fn = info.host;
-                use(info.host);
+                c->fn = by;
+                use(by);
                 if (sret) c->args().push_back(var_node(fn_->params[0], fn_->params[0]->ty, loc));
-                c->args().push_back(cast(var_node(at, long_type, loc), ptr(void_type)));
+                if (!id) c->args().push_back(cast(var_node(at, long_type, loc), ptr(void_type)));
                 for (usize i = first; i < args_end; ++i) c->args().push_back(var_node(fn_->params[i], fn_->params[i]->ty, loc));
                 Stmt* r = mk_stmt(StmtKind::Return, loc);
                 if (sret || info.fty->base->kind == TypeKind::Void) {
@@ -2218,7 +2248,9 @@ bool Parser::build_fn_dispatchers() {
                     s->body->list().push_back(r);
                 } else r->expr = c, s->body = r;
                 to->list().push_back(s);
-            }
+            };
+            for (Func* f : untyped) through_host(import_as(untyped_import(f), info.fty), func_ids_[f]);
+            if (info.host) through_host(info.host, 0);
             if (!info.wrapper) {
                 Stmt* null = mk_stmt(StmtKind::If, loc);
                 null->expr = bin(ExprKind::Eq, int_type, cast(var_node(fn_->params[d->fp_id], long_type, loc), long_type),
@@ -2265,7 +2297,7 @@ bool Parser::build_fn_dispatchers() {
         };
         auto arm_of = [&](Func* f) {
             Func*& t = info.thunks[f];
-            u8 mode = u8(1 + wide + 2 * (raw_fn != nullptr));
+            u8 mode = u8(1 + wide + 2 * (raw_fn != nullptr) + 4 * min<usize>(untyped.size(), 60));
             if (t && (f || info.null_arm_mode == mode)) return t;
             if (!f) info.null_arm_mode = mode;
             bool convert = f && (unknown(f) || other_type(f));

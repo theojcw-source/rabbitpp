@@ -3136,6 +3136,11 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
             fatal("-framework {}: no such framework in {}", f, root);
     add(root + "/usr/lib/libobjc.A.tbd");
     add(root + "/usr/lib/libSystem.B.tbd");
+    // Foundation gives CoreFoundation's functions as its own, Cocoa those of AppKit: they are loaded from where they are.
+    for (usize k = 0; k < libraries.size(); ++k)
+        for (const String& l : Vec<String>(libraries[k].reexports))
+            if (std::ranges::none_of(libraries, [&](const auto& o) { return o.install_name == l; }))
+                add(root + (l.ends_with(".dylib") ? l.substr(0, l.size() - 6) : l) + ".tbd");
     for (usize k = 0; k < opt.frameworks.size(); ++k) prog.host_libraries.push_back(libraries[k].install_name);
     for (Ftl::Func* f : prog.funcs) {
         if (!f->body && interner().name(f->name) == "__ftl_host_address") prog.host_calls_back = true;
