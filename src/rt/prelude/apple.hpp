@@ -27,8 +27,9 @@ struct proc_regioninfo {
 };
 int __darwin_proc_pidinfo(int pid, int what, unsigned long arg, void* b, int n);
 int __darwin_proc_pidpath(int pid, void* b, unsigned n);
-int proc_pidinfo(int pid, int what, unsigned long arg, void* b, int n) { return __darwin_proc_pidinfo(pid, what, arg, b, n); }
-int proc_pidpath(int pid, void* b, unsigned n) { return __darwin_proc_pidpath(pid, b, n); }
+int __ftl_mac_some(int r);
+int proc_pidinfo(int pid, int what, unsigned long arg, void* b, int n) { return __ftl_mac_some(__darwin_proc_pidinfo(pid, what, arg, b, n)); }
+int proc_pidpath(int pid, void* b, unsigned n) { return __ftl_mac_some(__darwin_proc_pidpath(pid, b, n)); }
 typedef int CCRNGStatus, CCCryptorStatus;
 CCRNGStatus CCRandomGenerateBytes(void* b, unsigned long n) { arc4random_buf(b, n); return 0; }
 typedef unsigned mach_port_t, mach_port_name_t, task_t, task_name_t, thread_t, thread_act_t, semaphore_t, natural_t;

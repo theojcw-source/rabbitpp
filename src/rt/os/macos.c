@@ -982,6 +982,23 @@ int gethostuuid(uuid_t id, const struct timespec* wait) { return (int)__ftl_sysr
 int fsctl(const char* path, unsigned long what, void* arg, unsigned flags) {
   return (int)__ftl_sysret(__ftl_mac_ret(__darwin_fsctl(path, what, arg, flags)));
 }
+// Apple's own calls, with the errno the program reads and this library's AT_FDCWD.
+int renameatx_np(int d, const char* a, int e, const char* b, unsigned flags) {
+  return (int)__ftl_sysret(__ftl_mac_ret(__darwin_renameatx_np(__ftl_mac_dir(d), a, __ftl_mac_dir(e), b, flags)));
+}
+int renamex_np(const char* a, const char* b, unsigned flags) { return renameatx_np(-100, a, -100, b, flags); }
+int __darwin_proc_pid_rusage(int pid, int flavor, void* buf);
+int proc_pid_rusage(int pid, int flavor, void** buf) { return (int)__ftl_sysret(__ftl_mac_ret(__darwin_proc_pid_rusage(pid, flavor, buf))); }
+int __ftl_mac_some(int r) {  // these calls fail with 0
+  if (r <= 0) errno = (int)__ftl_mac_errno(*__darwin___error());
+  return r;
+}
+unsigned long __darwin_confstr(int name, char* buf, unsigned long n);
+unsigned long __ftl_mac_confstr(int name, char* buf, unsigned long n) {
+  unsigned long r = __darwin_confstr(name, buf, n);
+  if (!r) errno = (int)__ftl_mac_errno(*__darwin___error());
+  return r;
+}
 void srandomdev(void) {
   unsigned seed;
   arc4random_buf(&seed, sizeof seed), srandom(seed);

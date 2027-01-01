@@ -1487,7 +1487,8 @@ static void header_gated_macros(I&& included, T&& text, F&& fn, N&& intm, bool u
 #endif
     if (included("unistd.h")) {
         intm("_POSIX_TIMERS", 200809);
-        if constexpr (target_os_macos) text("_POSIX_THREAD_ATTR_STACKSIZE 200112L\n");
+        if constexpr (target_os_macos)
+            text("_POSIX_THREAD_ATTR_STACKSIZE 200112L\n_CS_DARWIN_USER_DIR 65536\n_CS_DARWIN_USER_TEMP_DIR 65537\n_CS_DARWIN_USER_CACHE_DIR 65538\n");
         text("_POSIX_VERSION 200809L\n_POSIX_THREADS 200809L\n_POSIX_MONOTONIC_CLOCK 0\n_XOPEN_VERSION 700\n");
     }
     if (included("limits.h") || included("climits"))

@@ -40,7 +40,7 @@ int __ftl_mstream_sync(long fd, int closing) {
 extern long (*__ftl_mstream_size)(long fd);
 static long __ftl_mstream_cap(long fd) {
   struct __ftl_mstream* m = fd >= 0 && fd < __FTL_STREAMS ? __ftl_mstreams[fd] : 0;
-  return m && !m->bufp ? (long)m->size : -1;
+  return !m ? -1 : m->bufp ? -2 : (long)m->size;
 }
 FILE* __ftl_mstream_open(struct __ftl_mstream* m, const char* init, long n, int readable) {
   long fd = __ftl_above_std(__builtin_syscall(__FTL_NR_memfd_create, (long)"memstream", 1), 1);

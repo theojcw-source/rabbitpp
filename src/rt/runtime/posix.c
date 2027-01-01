@@ -312,7 +312,11 @@ void rewind(FILE* fp) {
   fseek(fp, 0, 0);
   clearerr(fp);
 }
-int fileno(FILE* fp) { return (int)((long)fp - 1); }
+int fileno(FILE* fp) {
+  long fd = (long)fp - 1;
+  if (__ftl_mstream_size && __ftl_mstream_size(fd) != -1) return errno = 9, -1;  // a stream over memory has none
+  return (int)fd;
+}
 int fileno_unlocked(FILE* fp) { return fileno(fp); }
 int remove(const char* path) {
   long r = __builtin_syscall(__FTL_NR_unlinkat, -100L, (long)path, 0);
@@ -1274,7 +1278,13 @@ long fpathconf(int fd, int name) {
   struct statfs s;
   return __ftl_pathconf(fstatfs(fd, &s), &s, name);
 }
+#if defined(__APPLE__)
+unsigned long __ftl_mac_confstr(int name, char* buf, unsigned long n);
+#endif
 unsigned long confstr(int name, char* buf, unsigned long n) {
+#if defined(__APPLE__)
+  if (name >= 65536) return __ftl_mac_confstr(name, buf, n);  // the user's own directories
+#endif
   if (name != 0) return errno = 22, 0;
   if (n) {
     unsigned long k = n < sizeof __ftl_cs_path ? n - 1 : sizeof __ftl_cs_path - 1;
