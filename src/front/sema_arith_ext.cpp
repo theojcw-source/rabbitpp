@@ -1024,6 +1024,9 @@ Expr* Parser::cast_full(Expr* e, Type* to, bool expl) {
         return assign(var_ref(t, e->loc), e);
     }
 
+    if (lex_options.host_calls && to->kind == TypeKind::Ptr && to->base && to->base->kind == TypeKind::Func && !to->mem_of
+        && !in_runtime() && !is_dependent(to)) [[unlikely]]
+        if (Expr* own = host_as(e, to)) return own;
     if (to->kind == TypeKind::Ptr && to->base && to->base->kind == TypeKind::Func && !to->mem_of && !in_runtime()
         && e->ty->kind == TypeKind::Ptr && e->ty->base && e->ty->base->kind == TypeKind::Func && e->ty->base != to->base)
         [[unlikely]] {

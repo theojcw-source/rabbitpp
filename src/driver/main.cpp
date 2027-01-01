@@ -1001,7 +1001,7 @@ Options parse_args(int argc, char** argv) {
         } else if (a.starts_with("-fno-objc-arc=")) {
             Ftl::lex_options.manual_files.push_back(a.substr(14));
         } else if (a == "-fobjc") {
-            Ftl::lex_options.objc = true;
+            Ftl::lex_options.objc = Ftl::lex_options.host_calls = true;
             o.predefs += "#define __OBJC__ 1\n#define __OBJC2__ 1\n#define __BLOCKS__ 1\n#define __OBJC_BOOL_IS_BOOL 1\n#define JSC_OBJC_API_ENABLED 1\n#define OBJC_OLD_DISPATCH_PROTOTYPES 0\n"
                          "#define _Nullable\n#define _Nonnull\n#define _Null_unspecified\n#define __nullable\n#define __nonnull\n"
                          "#define _Nullable_result\n#define __unsafe_unretained\n#define __autoreleasing\n#define IBOutlet\n#define UNAVAILABLE_ATTRIBUTE\n#define IBAction void\n"
@@ -1072,7 +1072,7 @@ Options parse_args(int argc, char** argv) {
                              "#define __APPLE_CC__ 6000\n#define __DYNAMIC__ 1\n"
                              "#define __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ 140000\n"
                              "#define __ENVIRONMENT_OS_VERSION_MIN_REQUIRED__ 140000\n";
-            o.frameworks.push_back(argv[++i]);
+            o.frameworks.push_back(argv[++i]), Ftl::lex_options.host_calls = true;
         }
         else if ((a.starts_with("-l") || a.starts_with("-L")) && (a.size() > 2 || i + 1 < argc)) {
             String v = a.size() > 2 ? a.substr(2) : String(argv[++i]);
@@ -3146,8 +3146,10 @@ void import_frameworks(Ftl::Program& prog, const Options& opt) {
             prog.host_calls_back = true;
             continue;
         }
-        if (f->body || !(f->extern_c || f->c_linkage || !Ftl::lex_options.cxx) || f->runtime || prog.host_names.contains(f)) continue;
         String name(interner().name(f->name));
+        const bool retyped = !f->body && name.starts_with("__ftl_as ");      // Parser::host_as: "__ftl_as <name> <type>"
+        if (retyped) name = name.substr(9, name.find(' ', 9) - 9), prog.host_calls_back = true;
+        else if (f->body || !(f->extern_c || f->c_linkage || !Ftl::lex_options.cxx) || f->runtime || prog.host_names.contains(f)) continue;
         if (name == "__ftl_dlsym") name = "dlsym";       // FTLC has a dlsym of its own
         for (const auto& l : libraries)
             if (l.symbols.contains(name)) {

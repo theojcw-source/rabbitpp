@@ -1856,6 +1856,35 @@ void Parser::warn_fp_casts() {
     }
 }
 
+static bool host_can_take(const Type* fty);
+
+// objc_msgSend and its like jump to a method with the registers as they are: the type they are cast to is that of the
+// method. Each type is one more import of the same function.
+Expr* Parser::host_as(Expr* e, Type* to) {
+    const Expr* v = e;
+    while (v->kind == ExprKind::Cast && v->a->ty->kind == TypeKind::Ptr) v = v->a;
+    Func* f = v->kind == ExprKind::FuncRef ? v->fn
+        : v->kind == ExprKind::Int && v->ty->kind == TypeKind::Ptr && v->ty->base && v->ty->base->kind == TypeKind::Func ? func_of_id(v->ival)
+        : nullptr;
+    if (!f || f->body || f->cls) return nullptr;
+    StringView name = interner().name(f->name);
+    if (!name.starts_with("objc_msgSend") && name != "method_invoke") return nullptr;
+    Type* fty = to->base;
+    if (!host_can_take(fty)) return nullptr;
+    const u32 as = interner().intern("__ftl_as " + String(name) + " " + sig_key(fty));
+    Func*& own = host_as_[as];
+    if (!own) {
+        const bool sret = fty->base->is_aggregate();
+        Vec<Type*> ps;
+        if (sret) ps.push_back(ptr(fty->base));
+        for (Type* p : fty->params) ps.push_back(p);
+        own = internal_func(as, fty->base, ps);
+        own->hidden = sret ? 1 : 0;
+        if (fty->variadic) own->ty = func(fty->base, ps, true);
+    }
+    return un(ExprKind::Cast, to, func_address(own, e->loc));
+}
+
 // Whether the host's code can be called with this signature.
 static bool host_can_take(const Type* fty) {
     auto fits = [](const Type* t) {
@@ -2103,14 +2132,14 @@ bool Parser::build_fn_dispatchers() {
                 raw &= word(p);
                 ++(p->kind != TypeKind::Ref && p->is_float() ? floats : ints);
             }
-            const bool by_host = lex_options.objc && !info.wrapper && host_can_take(info.fty);  // through the message call below
+            const bool by_host = lex_options.host_calls && !info.wrapper && host_can_take(info.fty);  // through the message call below
             if (raw && from_data && !by_host) raw_fn = foreign_call(info.fty);
             raw &= ints <= 5 && floats <= 8;
             i64 span = 0;
             for (Func* f : *all) span = max(span, func_ids_[f]);
             table = raw && !info.wrapper && all->size() >= fp_table_min && usize(span) <= 32 * all->size() + 256;
         }
-        if (lex_options.objc && !info.wrapper && !raw_fn && !info.fty->variadic && host_can_take(info.fty) && !info.host) {
+        if (lex_options.host_calls && !info.wrapper && !raw_fn && !info.fty->variadic && host_can_take(info.fty) && !info.host) {
             Vec<Type*> ps;
             if (sret) ps.push_back(ptr(info.fty->base));
             ps.push_back(ptr(void_type));

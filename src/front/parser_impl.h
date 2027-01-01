@@ -3590,6 +3590,8 @@ class Parser : TokenCursor, ParseState, SoftState {
     UnorderedMap<String, Vec<Func*>> addr_taken_;
     StringSet fp_open_;
     StringSet fp_raw_;
+    UnorderedMap<u32, Func*> host_as_;
+    Expr* host_as(Expr* e, Type* to);
     bool new_code_ = false;
     UnorderedMap<String, Func*> foreign_calls_;
     bool fp_to_data_ = false;

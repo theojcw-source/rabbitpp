@@ -369,6 +369,7 @@ struct LexOptions {
     bool cxx26 = false;
     bool objc = false;
     bool arc = false;
+    bool host_calls = false;       // linked with a framework: an address from the system is called through its own convention
     bool apple_sdk = false;        // the headers of the macOS SDK are searched after the library's
     Vec<String> manual_files;      // under -fobjc-arc, the files that count for themselves (-fno-objc-arc=FILE)
     bool hardened = false;

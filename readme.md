@@ -15,6 +15,7 @@ OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Appl
 
 - Objective-C and Objective-C++: classes, protocols, properties, literals, blocks, `@try`, ARC (`-fobjc-arc`).
 - Linking with the frameworks of the macOS SDK, and `-mmacosx-version-min=` for the oldest macOS that the program runs on (11.0 if not given).
+- The same from plain C and C++, with no Objective-C: `objc_msgSend` cast to the type of a method, methods written in C, and the `IMP`s of the system. Not with a variable number of arguments.
 - `<arm_neon.h>`: 2,812 of the 2,907 functions of clang's header that take or give a vector.
 - `__fp16`, `ms_struct`, `transparent_union`, and Apple's layout of unnamed bit-fields.
 - Without FTLC's CUDA compiler and its TypeScript compiler: `mac/merge-ftlc.py` leaves them out when it merges a new version.
