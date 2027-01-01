@@ -969,7 +969,19 @@ Options parse_args(int argc, char** argv) {
             if (StringView(argv[++i]) != "arm64")
                 option_error("'-arch %s': this ftlc builds arm64 programs only", argv[i]);
         } else if (Ftl::target_os_macos && a == "-isysroot" && i + 1 < argc) o.sysroot = argv[++i];
-        else if (Ftl::target_os_macos && a.starts_with("-mmacosx-version-min=")) continue;
+        else if (Ftl::target_os_macos && (a.starts_with("-mmacosx-version-min=") || a.starts_with("-mmacos-version-min="))) {
+            u32 v[3] = {}, n = 0;
+            const char* p = a.c_str() + a.find('=') + 1;
+            for (bool digits = true; digits && n < 3; ++n) {
+                digits = *p >= '0' && *p <= '9';
+                if (!digits) break;
+                while (*p >= '0' && *p <= '9' && v[n] < 1000) v[n] = v[n] * 10 + u32(*p++ - '0');
+                if (*p != '.') { ++n; break; }
+                ++p;
+            }
+            if (!n || *p || v[0] > 999 || v[1] > 255 || v[2] > 255) option_error("'%s': expected a version of macOS, as in 12.0", a.c_str());
+            Ftl::min_macos = max(11u << 16, v[0] << 16 | v[1] << 8 | v[2]);
+        }
         else if (!Ftl::target_is_x64 && a.starts_with("-mbranch-protection=")) {
             if (a != "-mbranch-protection=none" && !contains(ignored_hardening, a)) ignored_hardening.push_back(a);
         } else if (a == "-dumpmachine" || a == "-dumpversion" || a == "-dumpfullversion") {

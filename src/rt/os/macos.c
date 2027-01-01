@@ -79,7 +79,10 @@ long __FTL_NR_openat(long d, long path, long flags, long mode, long, long) {
   return __ftl_mac_ret(__darwin_openat(__ftl_mac_dir(d), p, (int)__ftl_mac_bits(__ftl_mac_oflags, (unsigned)flags, 0), 0, 0, 0, 0, 0, mode));
 }
 long __FTL_NR_memfd_create(long, long flags, long, long, long, long) {
-  return __FTL_NR_openat(-100, (long)"/tmp", 020040002 | (flags & 1 ? 02000000 : 0), 0600, 0, 0);
+  flags = 020040002 | (flags & 1 ? 02000000 : 0);
+  long fd = __FTL_NR_openat(-100, (long)"/tmp", flags, 0600, 0, 0);
+  const char* own = fd < 0 ? getenv("TMPDIR") : 0;  // a sandbox may leave the program this one only
+  return own && *own ? __FTL_NR_openat(-100, (long)own, flags, 0600, 0, 0) : fd;
 }
 long __FTL_NR_close_range(long fd, long last, long, long, long, long) {
   unsigned long l[2];

@@ -15,7 +15,6 @@ constexpr u64 image_base = 0x100000000;
 constexpr u64 page = os_info.max_page;
 usize headers_size = 4096;      // 16384 with a library of the host's: it may bring many commands
 constexpr usize stub_size = 12, sign_page = 4096;
-constexpr u32 min_macos = 11 << 16;
 
 struct Section {
     StringView name;

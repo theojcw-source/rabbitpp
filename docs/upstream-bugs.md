@@ -2,7 +2,7 @@
 
 Each has a small program in [tests/upstream-bugs](../tests/upstream-bugs). All were seen on arm64 macOS with the 0.4.28
 sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 still has 2, 3, 6 and 7.
-8 and 9 were first seen in 0.5.9 and are still in 0.5.10. 10 to 15 come from FTLC's own list of issues, and are in 0.5.10; so is 16, found on a Mac.
+8 and 9 were first seen in 0.5.9 and are still in 0.5.10. 10 to 15 come from FTLC's own list of issues, and are in 0.5.10; so are 16 and 17, found on a Mac.
 
 | Program | What FTLC does | Expected |
 |---|---|---|
@@ -22,3 +22,4 @@ sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 st
 | `14-constinit-self.cpp` | a `constinit` object with its own address and an array of `char` is zero until its turn comes ([#2380](https://github.com/rysana-os/ftlc/issues/2380)) | set before the program starts |
 | `15-cast-function` | a C++ file calls a function that a C file converted to another type of pointer: nothing happens, and the result is 0 ([#2354](https://github.com/rysana-os/ftlc/issues/2354)) | calls it |
 | `16-methods-then-c` | on macOS, with two C files after the C++ ones and `dlsym` in the first: a call through a pointer to a member, or of a `std::bind` or `std::function` that holds one, does nothing and gives 0 (0.5.10 itself stops with an error in some of these programs) | calls the method |
+| `17-function-to-enum` | `invalid conversion from 'int' to 'strat'`, at a place of no relation: the program has a `std::function<void(int)>`, and takes the address of a C function of an `enum` | compiles |

@@ -2121,7 +2121,9 @@ bool Parser::build_fn_dispatchers() {
         d->rare.own().fp_table.clear();
         auto unknown = [](const Func* f) { return !f->body && f->ty->noproto; };
         auto other_type = [&](Func* f) {
-            return (open || data_arms) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
+            // A std::function<void(int)> may hold C's void(enum e): the same call, but C++ converts no int to an enum.
+            bool from_c = info.wrapper && !merged.empty() && vt_key(visible_func_type(f)) != sk && fp_served(visible_func_type(f), info.fty);
+            return (open || data_arms || from_c) && !(f->cls && !f->is_static) && (info.noproto || vt_key(visible_func_type(f)) != sk);
         };
         auto fitted = [&](Func* f, Vec<Expr*> a) {
             Expr* c = call_func(f, unknown(f) ? std::move(a) : abi_args(f->ty->params, f->hidden, a, loc), loc);

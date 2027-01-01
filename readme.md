@@ -14,10 +14,10 @@ OpenColorIO, zstd, HarfBuzz and Yoga). It has been tried on one machine: an Appl
 ## What it adds
 
 - Objective-C and Objective-C++: classes, protocols, properties, literals, blocks, `@try`, ARC (`-fobjc-arc`).
-- Linking with the frameworks of the macOS SDK.
+- Linking with the frameworks of the macOS SDK, and `-mmacosx-version-min=` for the oldest macOS that the program runs on (11.0 if not given).
 - `<arm_neon.h>`: 2,812 of the 2,907 functions of clang's header that take or give a vector.
 - `__fp16`, `ms_struct`, `transparent_union`, and Apple's layout of unnamed bit-fields.
-- Fixes for defects of FTLC, thirteen of them still in 0.5.10: see [the list](docs/upstream-bugs.md).
+- Fixes for defects of FTLC, fourteen of them still in 0.5.10: see [the list](docs/upstream-bugs.md).
 
 Left out of FTLC's repository: its TypeScript compiler (`ts/`) and its release workflow.
 

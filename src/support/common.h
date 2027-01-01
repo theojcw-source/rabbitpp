@@ -264,6 +264,7 @@ inline bool c_permissive = false;    // -fpermissive: C as before C99, with impl
 inline bool profiling = false;
 inline int stack_protector = 0;
 inline bool glibc_bridge = false;
+inline u32 min_macos = 11 << 16;  // the oldest macOS the program says it runs on: 11.0, the first on arm64
 inline bool rounding_math = false;
 inline bool popcnt_insn = false;
 
