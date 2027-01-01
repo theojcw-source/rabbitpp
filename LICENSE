@@ -42,4 +42,4 @@ named.
    Apache-2.0 WITH LLVM-exception); the text is in docs/apache-2.0.txt.
    Used for: exp, exp2, exp10, log, log2, pow, expf, exp2f, logf, log2f, powf,
    sinf, cosf, sincosf (src/rt/runtime/math_exp_log.c, math_float.c, math.c,
-   changed).
+   and the copies of the last two in src/cuda/core_rt/runtime/, changed).

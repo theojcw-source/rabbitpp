@@ -20,6 +20,12 @@ static void __ftl_dec8(unsigned x, char* p) {
   memcpy(p + 4, __ftl_dig2 + b1 * 2, 2);
   memcpy(p + 6, __ftl_dig2 + (b - b1 * 100) * 2, 2);
 }
+static unsigned long __ftl_dec8_word(unsigned long x) {
+  x = x / 10000 | x % 10000 << 32;
+  unsigned long y = x * 10486 >> 20 & 0x7F0000007F;
+  x = y | (x - y * 100) << 16, y = x * 103 >> 10 & 0x000F000F000F000F;
+  return y | (x - y * 10) << 8;
+}
 static int __ftl_ndig32(unsigned v) {
   int n = 1;
   while (n < 10 && v >= (unsigned)__ftl_p10x[n]) n++;
@@ -138,16 +144,16 @@ unsigned long __ftl_shortest(unsigned long ieeeM, int ieeeE, int mbits, int* exp
   unsigned long vr = __ftl_shortest_round_odd(g, (4 * c + 2) << h), s = vx >> 2, d;
   int in = !(c & 1);
   unsigned long d10 = s / 10, lo = 40 * d10, hi = lo + 40;
-  int lin = in ? vl <= lo : vl < lo, hin = in ? hi <= vr : hi < vr;
+  int lin = (vl < lo) | (in & (vl == lo)), hin = (hi < vr) | (in & (hi == vr));
   if (lin | hin) {
-    d = d10 + (!lin || (hin && (vx > lo + 20 || (vx == lo + 20 && (d10 & 1)))));
+    d = d10 + (unsigned long)(!lin | (hin & ((vx > lo + 20) | ((vx == lo + 20) & (int)(d10 & 1)))));
     k++;
     while (d % 100 == 0) d /= 100, k += 2;
     if (d % 10 == 0) d /= 10, k++;
   } else {
     lo = 4 * s, hi = lo + 4;
-    lin = in ? vl <= lo : vl < lo, hin = in ? hi <= vr : hi < vr;
-    d = s + (!lin || (hin && (vx > lo + 2 || (vx == lo + 2 && (s & 1)))));
+    lin = (vl < lo) | (in & (vl == lo)), hin = (hi < vr) | (in & (hi == vr));
+    d = s + (unsigned long)(!lin | (hin & ((vx > lo + 2) | ((vx == lo + 2) & (int)(s & 1)))));
   }
   *exp10 = k;
   return d;
@@ -173,12 +179,12 @@ double __ftl_strtod_word(unsigned long m, int e, int fl);
 __attribute__((always_inline)) static int __ftl_shortest_text(double d, int fmt, int isf, char* p) {
   unsigned long bits = *(unsigned long*)&d, man = bits & 4503599627370495UL;
   int n = (int)(bits >> 63), ex = (int)(bits >> 52 & 2047), nd, X = 0;
-  if (n) p[0] = '-';
+  p[0] = '-';
   if (ex == 2047) {
     memcpy(p + n, man ? "nan" : "inf", 3);
     return n + 3;
   }
-  double a = d < 0 ? -d : d;
+  double a = __builtin_fabs(d);
   char ds[24] = "0";
   if (a == 0) nd = 1;
   else {
@@ -190,14 +196,19 @@ __attribute__((always_inline)) static int __ftl_shortest_text(double d, int fmt,
       memcpy(&fb, &f, 4);
       rm = fb & 0x7fffff, re = (int)(fb >> 23), mb = 23;
     }
-    nd = __ftl_u64_dec(__ftl_shortest(rm, re, mb, &X), p + n);
-    X += nd - 1;
+    unsigned long v = __ftl_shortest(rm, re, mb, &X), top = v / 10000000000000000UL, w[5] = {0};
+    v -= top * 10000000000000000UL;
+    w[0] = top << 56, w[1] = __ftl_dec8_word(v / 100000000), w[2] = __ftl_dec8_word(v % 100000000);
+    int lead = top ? 7 : w[1] ? 8 + __builtin_ctzl(w[1]) / 8 : 16 + __builtin_ctzl(w[2]) / 8;
+    for (int i = 0; i < 3; i++) w[i] |= 0x3030303030303030UL;
+    const char* s = (const char*)w + lead;
+    nd = 24 - lead, X += nd - 1;
     if (!fmt && X >= 0 && X < nd - 1) {
-      memmove(p + n + X + 2, p + n + X + 1, (unsigned long)(nd - X - 1));
+      memcpy(p + n, s, 16), memcpy(p + n + X + 2, s + X + 1, 16);
       p[n + X + 1] = '.';
       return n + nd + 1;
     }
-    memcpy(ds, p + n, (unsigned long)nd);
+    memcpy(ds, s, 17);
   }
   return n + __ftl_shortest_out(p + n, ds, nd, X, fmt, a >= (isf ? 16777216.0 : 9007199254740992.0),
                              ex ? man | 4503599627370496UL : man, (ex ? ex : 1) - 1075, 0);
@@ -382,7 +393,7 @@ static int __ftl_dec_to_bin(unsigned long w, int q, double* out) {
     unsigned long p1, p2 = __ftl_mul128(w << lz, __ftl_dec_to_bin_pow5(q + 342)[0], &p1);
     int hi = (int)(p2 >> 63), c = 10 + hi, E = ((q * 152170) >> 16) + 63 + hi + q - lz;
     unsigned long fh = p2 & ((1UL << c) - 1), hb = 1UL << (c - 1);
-    if ((unsigned)(E + 1022) < 2046 && (fh <= hb - 3 || fh > hb)) {
+    if ((unsigned)(E + 1022) < 2046 && ((fh <= hb - 3) | (fh > hb))) {
       bits = ((unsigned long)(E + 1022) << 52) + (p2 >> c) + (fh > hb);
       goto done;
     }

@@ -12,6 +12,7 @@ struct LibraryLoad {
     struct Seg {
         const u8* filter = nullptr;
         const u8* filter_end = nullptr;
+        StringView names;
         u32 str_base = 0, lazy_base = 0, nstr = 0, nlazy = 0;
         u32 body = 0;
         u8 kind = 0;

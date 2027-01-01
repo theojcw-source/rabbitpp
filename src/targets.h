@@ -13,6 +13,11 @@
 #if !defined(FTL_OS_LINUX) && !defined(FTL_OS_WASI) && !defined(FTL_OS_MACOS) && !defined(FTL_OS_WINDOWS)
 #define FTL_OS_LINUX 1
 #endif
+#if !defined(FTLC_CUDA)
+#define FTLC_CUDA 0
+#elif FTLC_CUDA && !(defined(FTL_ARCH_X64) && defined(FTL_OS_LINUX))
+#error "FTLC_CUDA needs x86-64 Linux"
+#endif
 
 namespace Ftl {
 

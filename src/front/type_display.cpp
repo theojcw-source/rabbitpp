@@ -493,7 +493,8 @@ String Parser::display_struct_text(const Type* t) {
                     return e && e->kind == EntryKind::Type && (e->rt || (e->in_std && e->p == t));
                 }())
                 r = "std::";
-        } else if (!r.empty() && !r.starts_with("std::") && (td ? td->runtime : sd->complete && !sd->user_class)) {
+        } else if (!r.empty() && !r.starts_with("std::") && !r.starts_with("ftl::") &&
+                   (td ? td->runtime : sd->complete && !sd->user_class)) {
             r.insert(0, "std::");
         }
     }

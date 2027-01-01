@@ -458,7 +458,8 @@ __gnu_linux__ 1
 __unix__ 1
 __unix 1
 __ELF__ 1
-)";
+)"
+    ;
 static const char os_int_macro[] = "__linux__";
 #elif defined(FTL_OS_WINDOWS)
 static const char os_macros[] = R"(__unix__ 1

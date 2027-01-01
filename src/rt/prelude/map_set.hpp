@@ -94,7 +94,7 @@ template <class K>
 inline constexpr bool __ftl_enum_key = is_enum_v<K> && !requires(K a) { operator<(a, a); } && !requires(K a) { operator>(a, a); };
 template <class K, class V, class C = less<K>,
           bool B = ((is_arithmetic_v<K> && sizeof(K) <= 8) || __ftl_enum_key<K> || is_pointer_v<K>) && __ftl_bsent<K, C> != 0 &&
-                   __builtin_ftl_optimizing() && __SIZEOF_POINTER__ == 8>
+                   __builtin_ftl_fast_maps() && __SIZEOF_POINTER__ == 8>
 struct __ftl_tree : __ftl_value_maker<__ftl_tree<K, V, C, B>, __ftl_tnode<K, V>, V> {
   using __ftl_relocatable = void;
   C cmp{};

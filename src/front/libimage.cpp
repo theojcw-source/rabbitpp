@@ -26,7 +26,7 @@ enum : u32 { ValNone, ValU32, ValU64, ValSym, ValStr, ValLazy, ValBack };
 constexpr u32 in_namespace = 1u << 31, from_runtime = 1u << 30, by_runtime = in_namespace;
 
 constexpr u64 layout_hash = [] {
-    u64 x = fnv1a("ftlimg-v22");
+    u64 x = fnv1a("ftlimg-v23");
     usize keywords = 0;
 #define X(name, text) ++keywords;
     FTL_KEYWORDS(X)
@@ -296,9 +296,35 @@ struct Droppable {
     Vec<u32> demand;
     Vec<u32> pinned;
     Vec<u32> in_place;
+    Vec<Pair<u32, Vec<StringView>>> cond_pins;
 };
 #endif
 #if defined(FTLC_MKIMAGE)
+
+static void drop_other_build(String& text) {
+    struct Open { bool ours, keep, outer; };
+    Vec<Open> open;
+    bool keep = true;
+    for (usize b = 0, e; b < text.size(); b = e + 1) {
+        e = text.find('\n', b);
+        if (e == String::npos) e = text.size();
+        StringView line = StringView(text).substr(b, e - b);
+        bool was = keep;
+        if (line == "#if FTLC_CUDA" || line == "#if !FTLC_CUDA") {
+            open.push_back({true, keep && (line.size() == 13) == bool(FTLC_CUDA), keep});
+            keep = open.back().keep;
+        } else if (line.starts_with("#if")) {
+            open.push_back({false, keep, keep});
+        } else if (line == "#else" && !open.empty() && open.back().ours) {
+            keep = open.back().outer && !open.back().keep;
+        } else if (line.starts_with("#endif") && !open.empty()) {
+            keep = open.back().outer;
+            open.pop_back();
+        }
+        if (!was || !keep)
+            for (usize i = b; i < e; ++i) text[i] = ' ';
+    }
+}
 
 const Vec<String>& compiler_names() {
     static Vec<String> names = [] {
@@ -312,6 +338,7 @@ const Vec<String>& compiler_names() {
             String text;
             if (!read_regular_file(path, text)) continue;
             any = true;
+            drop_other_build(text);
             for (usize at = text.find("#include \""); at != String::npos; at = text.find("#include \"", at + 1)) {
                 usize b = at + 10, e = text.find('"', b);
                 if (e == String::npos) break;
@@ -1194,7 +1221,32 @@ void pick_demand_keys(Vec<SegSource>& segs) {
                 bool rt, ns;
             };
             UnorderedMap<u32, Vec<User>> users;
-            Vec<u32> bad, bad_rt;
+            constexpr u32 everywhere = ~0u;
+            UnorderedMap<u32, Vec<u32>> bad, bad_rt;
+            Vec<Pair<u32, bool>> todo;
+            auto add = [](Vec<u32>& to, const Vec<u32>& from) {
+                if (!to.empty() && to.back() == everywhere) return false;
+                if (!from.empty() && from.back() == everywhere) {
+                    to = {everywhere};
+                    return true;
+                }
+                usize n = to.size();
+                for (u32 s : from)
+                    if (!contains(to, s)) to.push_back(s);
+                if (to.size() == n) return false;
+                sort(to);
+                return true;
+            };
+            auto pin = [&](u32 k, bool rt, const Vec<u32>& why) {
+                if (add(bad[k], why)) todo.push_back({k, false});
+                if (rt && add(bad_rt[k], why)) todo.push_back({k, true});
+            };
+            auto source = [&](const SegSource& g) {
+                bool own = g.kind == 1 && g.names.find("ftl/") != StringView::npos;
+                for (StringView n : split(g.names, ' '))
+                    own &= n.empty() || n.starts_with("ftl/");
+                return Vec<u32>{own ? u32(&g - segs.data()) : everywhere};
+            };
             UnorderedSet<u32> hooked;
             for (const SegSource& g : segs)
                 if (world(g)) hooked.insert(g.hook_entities.begin(), g.hook_entities.end());
@@ -1203,41 +1255,37 @@ void pick_demand_keys(Vec<SegSource>& segs) {
                 for (usize k = 0; k < g.drop.name.size(); ++k)
                     if (!g.drop.cond[k] && hooked.contains(g.drop.name[k])) {
                         g.drop.demand.push_back(g.drop.name[k]);
-                        if (g.kind != 1) bad.push_back(g.drop.name[k]), bad_rt.push_back(g.drop.name[k]);
+                        if (g.kind != 1) pin(g.drop.name[k], true, {everywhere});
                     }
             }
 
             for (const SegSource& g : segs) {
                 if (!world(g)) continue;
                 const Droppable& d = g.drop;
+                const Vec<u32> here = source(g);
                 for (usize k = 0; k < d.name.size(); ++k) {
                     if (d.cond[k]) {
                         for (u32 t : d.trig[k]) {
-                            if (d.nested[k]) bad.push_back(t);
+                            if (d.nested[k]) pin(t, false, here);
                             for (u32 u : d.uses[k]) users[u].push_back({t, false, true});
                         }
                         continue;
                     }
-                    if (d.nested[k]) bad.push_back(d.name[k]);
-                    if (d.nested[k] == 1) bad_rt.push_back(d.name[k]);
+                    if (d.nested[k]) pin(d.name[k], d.nested[k] == 1, here);
                     for (u32 u : d.uses[k]) users[u].push_back({d.name[k], g.kind != 1, d.nested[k] == 2});
                 }
-                for (u32 w : d.gate_words) bad.push_back(w), bad_rt.push_back(w);
+                for (u32 w : d.gate_words) pin(w, true, here);
             }
             UnorderedSet<u32> candidates;
             for (const SegSource& g : segs)
                 if (world(g)) candidates.insert(g.drop.demand.begin(), g.drop.demand.end());
-            UnorderedSet<u32> pinned(bad.begin(), bad.end()), pinned_rt(bad_rt.begin(), bad_rt.end());
-            auto pin = [&](u32 k, bool rt) {
-                if (pinned.insert(k).second) bad.push_back(k);
-                if (rt && pinned_rt.insert(k).second) bad_rt.push_back(k);
-            };
-            for (usize i = 0, j = 0; i < bad.size() || j < bad_rt.size();) {
-                bool rt = i == bad.size();
-                u32 b = rt ? bad_rt[j++] : bad[i++];
-                if (auto it = users.find(b); it != users.end() && !candidates.contains(b))
-                    for (const User& u : it->second)
-                        if (u.rt == rt) pin(u.key, rt || !u.ns);
+            while (!todo.empty()) {
+                auto [b, rt] = take_back(todo);
+                auto it = users.find(b);
+                if (it == users.end() || candidates.contains(b)) continue;
+                const Vec<u32> why = (rt ? bad_rt : bad)[b];
+                for (const User& u : it->second)
+                    if (u.rt == rt) pin(u.key, rt || !u.ns, why);
             }
             for (SegSource& g : segs) {
                 if (!world(g)) continue;
@@ -1245,8 +1293,24 @@ void pick_demand_keys(Vec<SegSource>& segs) {
                 sort_unique(d.demand);
                 usize w = 0;
                 for (u32 key : d.demand) {
-                    if (pinned.contains(key)) d.always.push_back(key), d.pinned.push_back(key);
-                    else d.demand[w++] = key;
+                    auto it = bad.find(key);
+                    if (it == bad.end()) {
+                        d.demand[w++] = key;
+                        continue;
+                    }
+                    d.pinned.push_back(key);
+                    Vec<StringView> sections;
+                    bool always = false;
+                    for (u32 s : it->second) {
+                        always |= s == everywhere || segs[s].names == g.names;
+                        if (!always) sections.push_back(segs[s].names);
+                    }
+                    if (always) {
+                        d.always.push_back(key);
+                    } else {
+                        sort_unique(sections);
+                        d.cond_pins.push_back({key, std::move(sections)});
+                    }
                 }
                 d.demand.resize(w);
                 sort_unique(d.always);
@@ -1296,7 +1360,7 @@ struct BodyPool {
     }
 };
 
-void write_macro_table(Writer& w, MacroTable* t, bool spellings) {
+void write_macro_table(Writer& w, MacroTable* t, bool spellings, const Vec<u32>& at_new) {
     Vec<Pair<u32, const Macro*>> ms;
     for (auto& [sym, m] : t->all()) ms.push_back({sym, &m});
     sort(ms, [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -1310,14 +1374,17 @@ void write_macro_table(Writer& w, MacroTable* t, bool spellings) {
         r.put_u8(m->variadic ? 1 : 0);
         r.put_u32(u32(m->params.size()));
         for (u32 p : m->params) r.put_u32(p);
-        r.put_u32(u32(m->body.size()));
-        r.tokens(m->body);
+        Vec<Token> body = m->body;
+        for (Token& x : body)
+            if (x.kind == Tok::StrLit || x.kind == Tok::PPNumber) x.str = at_new[x.str];
+        r.put_u32(u32(body.size()));
+        r.tokens(body);
         if (!spellings) continue;
         u32 n = 0;
         for (const Token& x : m->body) n += x.spelling != 0;
         r.put_u32(n);
         for (usize k = 0; k < m->body.size(); ++k)
-            if (m->body[k].spelling) r.put_u32(u32(k)), r.put_u32(m->body[k].spelling - 1);
+            if (m->body[k].spelling) r.put_u32(u32(k)), r.put_u32(at_new[m->body[k].spelling - 1]);
     }
     w.put_u32(u32(r.out.size()));
     w.out.append(r.out);
@@ -1383,10 +1450,27 @@ String segment_body(const SegSource& g, BodyPool& pool, const Vec<u8>& demand_an
     f.put_u32(u32(room));
     f.put_u32(u32(d.in_place.size()));
     for (u32 u : d.in_place) f.put_u32(u);
+    f.put_u32(u32(d.cond_pins.size()));
+    for (const auto& [key, sections] : d.cond_pins) {
+        f.put_u32(key);
+        f.put_u32(u32(sections.size()));
+        for (StringView n : sections) f.str(n);
+    }
     Vec<Token> toks = lr.tokens;
-    Vec<u32> at_new(lr.strings.size(), g.kind == 1 && !lr.lazy_macros ? ~0u : 0);
-    for (const Token& x : toks)
+    Vec<u32> at_new(lr.strings.size(), ~0u);
+    auto named = [&](const Token& x) {
         if (x.kind == Tok::StrLit || x.kind == Tok::PPNumber) at_new[x.str] = 0;
+        if (x.spelling) at_new[x.spelling - 1] = 0;
+    };
+    for (const Token& x : toks) named(x);
+    Vec<MacroTable*> tables;
+    if (lr.lazy_macros) tables.push_back(std::static_pointer_cast<MacroTable>(lr.lazy_macros).get());
+    if (g.kind == 0) tables.push_back(g.predefined.get());
+    for (MacroTable* t : tables)
+        for (auto& [sym, m] : t->all())
+            for (const Token& x : m.body) named(x);
+    if (g.kind == 0)
+        for (u32 k = g.predefined->str_from; k < g.predefined->str_to; ++k) at_new[k] = 0;
     Vec<const String*> strings;
     for (usize k = 0; k < at_new.size(); ++k)
         if (at_new[k] == 0) at_new[k] = u32(strings.size()), strings.push_back(&lr.strings[k]);
@@ -1450,10 +1534,12 @@ String segment_body(const SegSource& g, BodyPool& pool, const Vec<u8>& demand_an
     w.str(sw.out);
     w.put_u64(lr.lazy_bytes);
     w.put_u8(lr.lazy_macros ? 1 : 0);
-    if (lr.lazy_macros) write_macro_table(w, std::static_pointer_cast<MacroTable>(lr.lazy_macros).get(), false);
+    if (lr.lazy_macros) write_macro_table(w, std::static_pointer_cast<MacroTable>(lr.lazy_macros).get(), false, at_new);
     if (g.kind == 0) {
-        w.put_u32(g.predefined->str_from), w.put_u32(g.predefined->str_to), w.put_u8(g.predefined->ldbl);
-        write_macro_table(w, g.predefined.get(), true);
+        auto kept_before = [&](u32 k) { return u32(std::count_if(at_new.begin(), at_new.begin() + k, [](u32 v) { return v != ~0u; })); };
+        w.put_u32(kept_before(g.predefined->str_from)), w.put_u32(kept_before(g.predefined->str_to));
+        w.put_u8(g.predefined->ldbl);
+        write_macro_table(w, g.predefined.get(), true, at_new);
     }
     return w.out;
 }
@@ -1479,7 +1565,8 @@ Vec<Pair<StringView, StringView>> prelude_sections() {
 }
 
 bool prelude_section_wanted(StringView names, const Vec<StringView>& headers, bool all) {
-    if (all && names.find('&') == StringView::npos) return true;
+    bool library = names.contains("ftl/") && !names.contains("ftl/debug.h") && !names.contains("ftl/sha256.h");
+    if (all && !library && names.find('&') == StringView::npos) return true;
     usize k = 0;
     while (k < names.size()) {
         while (k < names.size() && names[k] == ' ') ++k;
@@ -1715,6 +1802,60 @@ String build_library_image() {
             }
         }
     }
+    {
+        UnorderedSet<u32> named;
+        auto words = [&](StringView t) {
+            for (usize i = 0; i < t.size();) {
+                if (!is_ident_char(t[i])) {
+                    ++i;
+                    continue;
+                }
+                usize e = i;
+                while (e < t.size() && is_ident_char(t[e])) ++e;
+                if (i64 id = interner().find(t.substr(i, e - i)); id >= 0) named.insert(u32(id));
+                i = e;
+            }
+        };
+        words(prelude_source);
+        for (const SegSource& g : layers) {
+            for (const LexResult::LazySpan& sp : g.lr.lazy) words(StringView(sp.begin, sp.len));
+            if (g.lr.lazy_macros)
+                for (auto& [sym, m] : std::static_pointer_cast<MacroTable>(g.lr.lazy_macros)->all()) {
+                    named.insert(sym);
+                    for (const Token& x : m.body)
+                        if (x.kind == Tok::Ident) named.insert(x.sym);
+                }
+        }
+        for (const SegSource& g : segs)
+            if (g.kind == 0)
+                for (usize k = 0; k < g.lr.lazy.size(); ++k)
+                    if (k >= g.kept.size() || g.kept[k].empty()) words(StringView(g.lr.lazy[k].begin, g.lr.lazy[k].len));
+        for (SegSource& g : segs) {
+            if (g.kind != 0 || !g.lr.lazy_macros) continue;
+            auto& table = std::static_pointer_cast<MacroTable>(g.lr.lazy_macros)->all();
+            auto helper = [&](u32 sym) {
+                StringView n = interner().name(sym);
+                if (!(n.starts_with("__FTL_") || n.starts_with("__ftl_")) || named.contains(sym)) return false;
+                for (const Token& x : table.find(sym)->second.body)
+                    if (x.kind == Tok::StrLit) return true;
+                return false;
+            };
+            UnorderedSet<u32> keep;
+            Vec<u32> work;
+            for (auto& [sym, m] : table)
+                if (!helper(sym)) keep.insert(sym), work.push_back(sym);
+            while (!work.empty()) {
+                u32 sym = work.back();
+                work.pop_back();
+                for (const Token& x : table.find(sym)->second.body)
+                    if (x.kind == Tok::Ident && table.contains(x.sym) && keep.insert(x.sym).second) work.push_back(x.sym);
+            }
+            Vec<u32> drop;
+            for (auto& [sym, m] : table)
+                if (!keep.contains(sym)) drop.push_back(sym);
+            for (u32 sym : drop) table.erase(sym);
+        }
+    }
     x87_long_double = x87_was;
     {
         Vec<SegSource> all;
@@ -1785,6 +1926,9 @@ String build_library_image() {
     Vec<u8> demand_any(interner().size(), 0);
     for (const SegSource& g : segs)
         for (u32 k : g.drop.demand)
+            if (k < demand_any.size()) demand_any[k] = 1;
+    for (const SegSource& g : segs)
+        for (const auto& [k, sections] : g.drop.cond_pins)
             if (k < demand_any.size()) demand_any[k] = 1;
     Vec<u64> posts;
     for (SegSource& g : segs) {
@@ -2110,6 +2254,7 @@ bool load_library_image(
         ls.kind = g.kind;
         ls.body = g.body;
         ls.c_shared = g.names.starts_with("-c");
+        ls.names = g.names;
         ls.str_base = u32(lx.strings.size());
         ls.lazy_base = lx.lazy_count;
         s.read_u32();
@@ -2357,6 +2502,18 @@ struct Filter {
             if (!s.need(usize(ni) * 4)) ni = 0;
             for (u32 q = 0; q < ni; ++q)
                 if (u32 k = s.read_u32(); k < f.nsym) f.in_place.push_back(k);
+            u32 ncp = s.read_u32();
+            for (u32 q = 0; q < ncp && s.ok; ++q) {
+                u32 key = s.read_u32(), nsec = s.read_u32();
+                bool with = false;
+                for (u32 c = 0; c < nsec && s.ok; ++c) {
+                    StringView n = s.str();
+                    for (const LibraryLoad::Seg& w : f.segs) with |= w.names == n;
+                }
+                ok &= key < f.nsym;
+                if (with) always.push_back(key | (g.kind != 1 ? by_runtime : 0));
+                else f.demand.push_back(key);
+            }
             part.nalways = s.read_u32();
             if (!s.need(usize(part.nalways) * 4)) part.nalways = 0;
             part.always = s.p;

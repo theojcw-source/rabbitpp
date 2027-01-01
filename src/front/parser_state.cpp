@@ -212,6 +212,7 @@ usize Parser::materialize_lazy(usize at) {
     return start;
 }
 
+
 bool Parser::std_alias(u32 alias, bool block) {
     usize k = peek().kind == Tok::ColonColon ? 1 : 0;
     if (peek(k).kind != Tok::Ident || peek(k).sym != S_std || peek(k + 1).kind != Tok::Semi) return false;

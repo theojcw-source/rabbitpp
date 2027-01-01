@@ -44,4 +44,12 @@ alloc_nodes.hpp
 regex_wide.hpp
 mdspan_flat.hpp
 debug.hpp
+crypto.hpp
+crypto_keys.hpp
 sha256.hpp
+x509.hpp
+tls.hpp
+compress.hpp
+json.hpp
+jit.hpp
+web.hpp

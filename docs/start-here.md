@@ -56,6 +56,8 @@ ftlc install ts   # FTL TS (ftl-ts): a TypeScript compiler and type checker
 - [How FTLC differs from GCC and Clang](differences.md): read before porting a project.
 - [Diagnostics, warnings and fixes](diagnostics.md)
 - [Library additions](library.md): FTLC's own headers and names, beyond the standard.
+- [FTL libraries](ftl-libraries.md): cryptography, TLS, HTTP, compression, JSON and run-time compiling that come with the compiler (experimental).
+- [CUDA](cuda.md): `ftlc install cuda` adds a build of the compiler for NVIDIA GPUs (experimental, x86-64 Linux).
 - [Shared libraries](shared-libraries.md): `dlopen` (experimental).
 - [Targets](targets.md), [plugins](plugins.md), [install, upgrade, remove](install.md), [build from source](build.md)
 - [For coding agents](agents.md), [changes](changes/)

@@ -36,6 +36,8 @@ enum WarnGroups : u16 {
     WDefault = 1, WAll = 2, WAllCxx = 4, WExtra = 8, WExtraC = 16, WUnused = 32, WPerf = 64, WNotEverything = 128,
     WAllKeepsDefaultForm = 256
 };
+#define FTL_WARNINGS_CUDA_VARIABLE(X)
+#define FTL_WARNINGS_CUDA_ATTRIBUTE(X)
 #define FTL_WARNINGS(X) \
     X(UnusedVariable, "unused-variable", WDefault | WAll | WUnused) \
     X(UnusedParameter, "unused-parameter", WExtra | WUnused) \
@@ -45,6 +47,7 @@ enum WarnGroups : u16 {
     X(Deprecated, "deprecated-declarations", WDefault) \
     X(AsmFnPtr, "asm-function-pointer", WDefault) \
     X(Odr, "odr", WDefault) \
+    FTL_WARNINGS_CUDA_VARIABLE(X) \
     X(ReturnLocalAddr, "return-local-addr", WDefault | WAll) \
     X(Dangling, "dangling", WDefault | WAll) \
     X(IteratorInvalidation, "iterator-invalidation", WDefault | WAll) \
@@ -60,6 +63,7 @@ enum WarnGroups : u16 {
     X(Include, "include", WNotEverything) \
     X(Padding, "padding", WAll) \
     X(Attributes, "attributes", WAll) \
+    FTL_WARNINGS_CUDA_ATTRIBUTE(X) \
     X(EnumCompare, "enum-compare", WDefault | WAll) \
     X(Format, "format", WDefault | WAll) \
     X(Switch, "switch", WDefault | WAll) \

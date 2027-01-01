@@ -254,7 +254,7 @@ struct Options {
     String plugin_out;
     String profile, pgo_train;
     String explicit_pie;
-    int opt_level = 0;
+    int opt_level = 0, fast_maps = -1;
     u32 quote_count = 0;
     u32 system_from = 0;
     bool explicit_static = false;
@@ -1101,7 +1101,8 @@ Options parse_args(int argc, char** argv) {
             if (o.link.glibc_bridge && !Ftl::target_has_glibc_bridge && !Ftl::target_loads_libraries)
                 option_error("FTLC does not support '%s' on this target", a.c_str());
             o.link.glibc_bridge &= Ftl::target_has_glibc_bridge;
-        } else if (a == "-fhardened") o.link.hardened = true;
+        } else if (a.starts_with("-fmap-nodes=")) o.fast_maps = a.back() == '1';
+        else if (a == "-fhardened") o.link.hardened = true;
         else if (a.starts_with("-fsanitize") || a.starts_with("-fno-sanitize"))
             sanitize_option(a);
         else if (f_switch("trapv", trapv)) {
@@ -1191,6 +1192,8 @@ Options parse_args(int argc, char** argv) {
             else if (l == "none") o.lang = Options::Lang::ByExtension;
             else if (l == "assembler") o.lang = Options::Lang::Asm;
             else if (l == "assembler-with-cpp") o.lang = Options::Lang::AsmCpp;
+            else if (l == "cuda" || l == "cu")
+                option_error("'-x %s': CUDA is in a separate build of FTLC: `ftlc install cuda`, then ftlc-cuda", l.c_str());
             else option_error("'-x %s': expected c, c++, assembler or assembler-with-cpp", l.c_str());
         } else if (a == "--emit-ir") o.emit_ir = true;
         else if (a.starts_with("-I") && (a.size() > 2 || i + 1 < argc))
@@ -1393,6 +1396,9 @@ Options parse_args(int argc, char** argv) {
         if (!Ftl::target_is_x64 && (o.input_langs[k] >= Options::Lang::Asm || (by_ext && asm_extension(base))))
             Ftl::fatal("'%s': assembly source files are supported on x86-64 only (this ftlc targets %s)", o.inputs[k],
                        Ftl::target_name().c_str());
+        if (by_ext && (base.ends_with(".cu") || base.ends_with(".cuh")))
+            Ftl::fatal("'%s': CUDA is in a separate build of FTLC: `ftlc install cuda`, then `ftlc-cuda %s`", o.inputs[k],
+                       o.inputs[k]);
         if (by_ext && (base.ends_with(".so") || base.contains(".so.") || base.ends_with(".dylib")))
             Ftl::fatal("'%s': FTLC does not link shared libraries%s", o.inputs[k],
                        Ftl::target_has_glibc_bridge ? "; a program built with -fdlopen can open one with dlopen"
@@ -1844,8 +1850,33 @@ PreludeSelection prelude_selection(StringView src, TextScan* scanned, bool cxx) 
         if (h == "ftl/debug.h")
             for (StringView d : {"format", "sstream", "cstring", "cstdio"})
                 if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/crypto.h")
+            for (StringView d : {"array", "cstdlib", "cstring", "optional", "span", "string", "string_view", "vector"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/web.h")
+            for (StringView d : {"atomic", "cerrno", "charconv", "cstdio", "expected", "exception", "fcntl.h", "ftl/compress.h",
+                                 "ftl/tls.h", "functional", "map", "netdb.h", "netinet/tcp.h", "poll.h", "sstream", "sys/epoll.h",
+                                 "sys/stat.h", "sys/time.h", "thread", "unistd.h"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/compress.h" || h == "ftl/web.h")
+            for (StringView d : {"algorithm", "bit", "cstring", "expected", "memory", "string", "string_view", "utility", "vector"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/tls.h" || h == "ftl/web.h")
+            for (StringView d : {"algorithm", "arpa/inet.h", "array", "chrono", "cstdlib", "cstring", "ctime", "format", "fstream",
+                                 "ftl/crypto.h", "iterator", "memory", "netinet/in.h", "optional", "span", "string",
+                                 "string_view", "sys/socket.h", "utility", "variant", "vector"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/jit.h")
+            for (StringView d : {"bit", "cerrno", "cstdlib", "cstring", "elf.h", "expected", "fcntl.h", "format", "fstream", "iterator", "memory",
+                                 "span", "spawn.h", "stdexcept", "string", "string_view", "sys/mman.h", "sys/wait.h", "unistd.h", "utility", "vector"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
+        if (h == "ftl/json.h")
+            for (StringView d : {"array", "bit", "charconv", "cmath", "cstdlib", "cstring", "expected", "map", "memory", "optional",
+                                 "span", "string", "string_view", "utility", "variant", "vector"})
+                if (seen.insert(d).second) sel.headers.push_back(d);
         if (h == "ftl/sha256.h")
-            for (StringView d : {"array", "string", "string_view"})
+            for (StringView d : {"ftl/crypto.h", "array", "cstdlib", "cstring", "optional", "span", "string", "string_view",
+                                 "vector"})
                 if (seen.insert(d).second) sel.headers.push_back(d);
     }
     bool dunder_import = false;
@@ -2026,6 +2057,7 @@ constexpr LinkFlagField link_flag_fields[] = {
 
 void code_flags(const Options& opt) {
     const LinkFlags& l = opt.link;
+    Ftl::lex_options.fast_maps = opt.fast_maps < 0 ? opt.opt_level > 0 : opt.fast_maps;
     Ftl::lex_options.optimize = opt.opt_level > 0, Ftl::lex_options.optimize_size = opt.opt_level == 2, Ftl::lex_options.hardened = l.hardened;
     Ftl::stack_protector = Ftl::target_has_stack_protector ? (l.ssp_all ? 3 : l.ssp_strong ? 2 : l.ssp ? 1 : 0) : 0;
     Ftl::plain_char_signed = !l.unsigned_char, Ftl::signed_wrap = l.wrapv;
@@ -3337,6 +3369,8 @@ int compile(Options& opt, Vec<Unit>* units, const char* object) {
     LexResult lx;
     PreludeSelection sel = prelude_selection(src, spliced_known ? &spliced : nullptr, cxx || mixed);
     sel.all |= every_header;
+    if (every_header)
+        for (StringView h : {"ftl/compress.h", "ftl/crypto.h", "ftl/jit.h", "ftl/json.h", "ftl/tls.h", "ftl/web.h"}) sel.headers.push_back(h);
     auto [img, img_size] = library_image();
     const char* lib_from = Ftl::debug_env().libimage ? "image (FTLC_LIBIMAGE)" : "image (embedded)";
     LibraryLoad load;

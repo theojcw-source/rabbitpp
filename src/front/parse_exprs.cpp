@@ -5142,6 +5142,7 @@ Expr* Parser::primary_full() {
     }
     if (cxx() && name.starts_with("__builtin_ftl_") && (peek(1).kind == Tok::Lt || peek(1).kind == Tok::LParen)
         && (name == "__builtin_ftl_field" || name == "__builtin_ftl_fields" || name == "__builtin_ftl_field_name"
+            || name == "__builtin_ftl_field_default"
             || name == "__builtin_ftl_bases" || name == "__builtin_ftl_base" || name == "__builtin_ftl_type_name"
             || name == "__builtin_ftl_enum_name"))
         return reflect_builtin(name, loc);

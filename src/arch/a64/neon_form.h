@@ -46,6 +46,12 @@ struct NeonForm {
             if (opc == 25) return {F::NarrowFloats, u8(size)};
             if (opc == 29) return {F::Across, u8(size), 0, false, 0x4EA1B800u};
             if (opc == 6) return {F::PairSums, u8(size), 0, u != 0};
+            if (opc == 30) {
+                if (size == 1) return {F::Across, 0, 0, false, 0x4E286800u};
+                return {F::Accumulate, u8(size), 1, false, size ? 0x5E282800u : 0x4E284800u};
+            }
+            if (opc == 31) return {F::Bin, u8(size), 0, false, 0x0EE0E000u | u << 30};
+            if (opc == 15) return {F::Accumulate, u8(size), 0, false, 0x5E004000u | size << 12};
             if (opc == 3) return {F::CountBits, u8(size)};
             if (opc == 4 || opc == 5) return {F::Across, u8(size), 0, u != 0, 0x4E30A800u | u << 29 | size << 22 | (opc - 4) << 16};
             return {F::Bin, u8(size), 0, false, neon_permute(size, 1)};

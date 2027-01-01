@@ -3,6 +3,7 @@
 Each has a small program in [tests/upstream-bugs](../tests/upstream-bugs). All were seen on arm64 macOS with the 0.4.28
 sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 still has 2, 3, 6 and 7.
 8 and 9 were first seen in 0.5.9 and are still in 0.5.10. 10 to 15 come from FTLC's own list of issues, and are in 0.5.10; so are 16 and 17, found on a Mac.
+2, 6, 7, 8, 10 to 15 and 17 are still in 0.6.1, tried on x86-64 Linux; 9 and 16 show on a Mac only and were not tried there with 0.6.1.
 
 | Program | What FTLC does | Expected |
 |---|---|---|

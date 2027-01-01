@@ -24,18 +24,17 @@ std::uniform_int_distribution<int> die(1, 6);
 int roll = die(rng);
 ```
 
-`ftl::pcg32` returns 32-bit values, `ftl::pcg64` 64-bit ones.
+`ftl::pcg32` returns 32-bit values, `ftl::pcg64` 64-bit ones. They are for simulations, games and tests, not for secrets:
+keys and tokens come from `ftl::crypto::random_bytes`.
 
-## SHA-256: `<ftl/sha256.h>`
+## The FTL libraries: `<ftl/crypto.h>`, `<ftl/tls.h>`, `<ftl/web.h>`, `<ftl/compress.h>`, `<ftl/json.h>`, `<ftl/jit.h>`
 
-```cpp
-std::array<unsigned char, 32> d = ftl::sha256("abc");
-std::string hex = ftl::sha256_hex("abc");                  // "ba7816bf...f20015ad"
-ftl::sha256_state h;                                       // for data that comes in pieces
-std::array<unsigned char, 32> same = h.update("ab").update("c").finish();
-```
+Cryptography, TLS, an HTTP server and client, gzip and Zstandard, JSON, and compiling C++ at run time: small
+libraries that come with the compiler. Experimental, first released in 0.6.0: [FTL libraries](ftl-libraries.md).
 
-Each takes a `std::string_view` of bytes. After `finish()` the state starts over.
+`<ftl/sha256.h>` of earlier releases still works: `ftl::sha256`, `ftl::sha256_state` and `ftl::sha256_hex` are now
+`<ftl/crypto.h>`'s SHA-256 under their old names. One difference: `sha256_state::update` no longer takes a
+`char` array as text; write `update(std::string_view(buf))`, or `update({buf, n})` for bytes.
 
 ## `std::string::remove_prefix`, `remove_suffix`
 

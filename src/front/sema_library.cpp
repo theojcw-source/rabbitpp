@@ -3461,7 +3461,7 @@ Expr* Parser::reflect_builtin(StringView name, SrcLoc loc) {
     bool evaluated = name == "__builtin_ftl_field" || name == "__builtin_ftl_base" || name == "__builtin_ftl_enum_name";
     auto args = evaluated ? parse_args() : unevaluated_args();
     Expr* x = arg_at(args, 0);
-    bool count = name == "__builtin_ftl_fields" || name == "__builtin_ftl_bases";
+    bool count = name == "__builtin_ftl_fields" || name == "__builtin_ftl_bases" || name == "__builtin_ftl_field_default";
     if (in_pattern_ && is_dependent(x->ty))
         return count || evaluated ? dependent_value_ref(loc) : str_literal("", loc);
     Type* t = Types::unqual(x->ty->kind == TypeKind::Ref ? Types::pointee(x->ty) : x->ty);
@@ -3500,8 +3500,30 @@ Expr* Parser::reflect_builtin(StringView name, SrcLoc loc) {
     if (idx < 0 || idx >= i64(fs.size())) fatal(loc, "{} index out of range", String(name));
     const Field& f = *fs[idx];
     if (name == "__builtin_ftl_field_name") return str_literal(String(interner().name(f.name)), loc);
+    if (name == "__builtin_ftl_field_default") return int_lit(f.init || f.init_pos, bool_type, loc);
     Expr* m = member(x, f);
     return f.ty->kind == TypeKind::Ref ? un(ExprKind::Deref, Types::pointee(f.ty), m) : m;
+}
+
+Expr* Parser::exports_builtin(Vec<Expr*> args, SrcLoc loc) {
+    Type* cell = ptr(void_type);
+    Var* v = new_temp(ptr(cell), loc);
+    Expr* r = assign(var_ref(v, loc), cast(rvalue(arg_at(args, 0)), ptr(cell)));
+    i64 i = 0;
+    auto put = [&](Expr* x) { r = comma(r, assign(index(var_ref(v, loc), int_lit(i++, long_type, loc), loc), cast(x, cell))); };
+    for (Func* f : Vec<Func*>(prog_.funcs)) {
+        if (fn_ && f != fn_ && f->name == fn_->name && !f->cls && (f->body || f->lazy)) fatal(f->loc, "a source that is loaded has no 'main'");
+        if (!f->extern_c || f->runtime || f->hides_rt || f->is_static || (!f->body && !f->lazy)) continue;
+        if (!callback_entry(f))
+            fatal(f->loc, "'{}' cannot be called from outside: only numbers and pointers cross",
+                String(interner().name(plain_name(f->name))));
+        Expr* p = func_address(f, loc);
+        fp_raw_.insert(sig_key(p->ty->base));
+        put(str_literal(String(interner().name(plain_name(f->name))), loc)), put(str_literal(Types::display(p->ty->base), loc));
+        put(callback_address(p, loc));
+    }
+    if (i > 3 * 1024) fatal(loc, "more than 1024 functions");
+    return comma(r, int_lit(i / 3, int_type, loc));
 }
 
 Expr* Parser::swap_expand(Vec<Expr*>& a, bool own_only, bool std_named, SrcLoc loc) {
@@ -3974,7 +3996,7 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         expect(Tok::RParen);
         return vec_convert(v, to, loc);
     }
-    if (nullary("__builtin_ftl_optimizing")) return int_lit(lex_options.optimize ? 1 : 0, bool_type, loc);
+    if (nullary("__builtin_ftl_fast_maps")) return int_lit(lex_options.fast_maps ? 1 : 0, bool_type, loc);
     if (nullary("__builtin_ftl_cxx26")) return int_lit(lex_options.cxx26 ? 1 : 0, bool_type, loc);
     if (name == "__builtin_ftl_callback" && peek(1).kind == Tok::LParen) {
         auto a = call_args();
@@ -3985,6 +4007,18 @@ Expr* Parser::builtin_call(StringView name, SrcLoc loc) {
         fp_raw_.insert(sig_key(f->ty->base));
         return callback_address(f, loc);
     }
+    if ((name == "__builtin_ftl_signature" || name == "__builtin_ftl_address") && peek(1).kind == Tok::LParen) {
+        auto a = call_args();
+        Expr* f = a.size() == 1 ? decay(a[0]) : nullptr;
+        bool text = name == "__builtin_ftl_signature";
+        if (f && in_pattern_ && is_dependent(f->ty)) return text ? str_literal("", loc) : f;
+        if (!f || f->ty->kind != TypeKind::Ptr || !f->ty->base || f->ty->base->kind != TypeKind::Func)
+            fatal(loc, "'{}' takes one pointer to a function", String(name));
+        if (text) return str_literal(Types::display(f->ty->base), loc);
+        fp_raw_.insert(sig_key(f->ty->base)), new_code_ = true;
+        return f;
+    }
+    if (name == "__builtin_ftl_exports" && peek(1).kind == Tok::LParen) return exports_builtin(call_args(), loc);
     if (nullary("__builtin_ftl_glibc_bridge")) {
         hard_off_seen_ = !glibc_bridge;
         return int_lit(glibc_bridge, int_type, loc);

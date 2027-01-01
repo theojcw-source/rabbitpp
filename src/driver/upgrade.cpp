@@ -15,6 +15,9 @@
 
 #include <algorithm>
 #include <atomic>
+#if defined(FTLC_UPGRADE_DIRECT) && __has_include(<ftl/web.h>)
+#include <ftl/web.h>
+#endif
 
 #include "driver/cache.cpp"
 #include "driver/semver.h"
@@ -59,10 +62,17 @@ inline int fail(const char* fmt, const String& a = {}, const String& b = {}, con
 
 struct Tool {
     const char *name, *program, *prefix, *about;
+    const char* only = nullptr;
 };
 inline constexpr Tool tools[] = {
     {"ts", "ftl-ts", "ftl-ts-", "FTL TS, a TypeScript compiler and type checker"},
+    {"cuda", "ftlc-cuda", "ftlc-cuda-", "FTLC with CUDA and OpenMP support (experimental, x86-64 Linux)", "x64-linux"},
 };
+inline bool builds_from_source(const Tool& t) { return !std::strcmp(t.name, "ts"); }
+inline int not_from_source(const Tool& t) {
+    return fail("%s cannot be built from source yet (`ftlc install %s` without --from-source installs the release's)",
+                t.program, t.name);
+}
 inline const Tool* tool_named(StringView name) {
     for (const Tool& t : tools)
         if (name == t.name) return &t;
@@ -213,10 +223,28 @@ inline int run_child(const String& file, const Vec<String>& args, String* out = 
 }
 
 inline int http_status = 0;
+#if defined(FTLC_UPGRADE_DIRECT) && __has_include(<ftl/web.h>)
+inline std::optional<int> fetch_directly(const String& url, const String& file, usize max) {
+    std::ofstream out(file, std::ios::binary | std::ios::trunc);
+    bool full = !out;
+    ftl::web::options o;
+    o.max_body = max, o.timeout = std::chrono::minutes(10);
+    o.sink = [&](StringView piece) { return !(full = !out.write(piece.data(), std::streamsize(piece.size()))); };
+    auto r = ftl::web::fetch(url, o);
+    out.close();
+    if (full || (r && r->ok() && !out)) return 23;
+    if (!r) return r.error() == "the answer is too long" ? std::optional(63) : std::nullopt;
+    http_status = r->status;
+    return r->ok() ? 0 : 22;
+}
+#endif
 inline int fetch(const String& url, const String& file, usize max, const char*& tool, bool redirects = false) {
     int ws = -1;
     String code;
     http_status = 0;
+#if defined(FTLC_UPGRADE_DIRECT) && __has_include(<ftl/web.h>)
+    if (auto done = fetch_directly(url, file, max)) return tool = "c", *done;
+#endif
     if (String curl = find_tool(tool = "curl"); !curl.empty())
         ws = run_child(curl, {"curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs",
                               "5", "--max-filesize", std::to_string(max), "--connect-timeout", "10", "--speed-limit",
@@ -587,6 +615,7 @@ inline int main(int argc, char** argv) {
     Vec<Pair<const Tool*, String>> carried;
     for (const Tool& t : tools)
         if (!ss.self.empty() && installed(ss, t)) {
+            if (source && !builds_from_source(t)) return not_from_source(t);
             String w = listed(sums, t.prefix + ss.host);
             if (source && w != "-") w = "";
             else if (w == "-" || w.empty()) {
@@ -658,10 +687,14 @@ inline int install_main(int argc, char** argv) {
     if (wanted.empty()) {
         std::printf("%sTools%s (ftlc install <tool>; each of ftlc's version, beside it):\n", s.head, s.reset);
         for (const Tool& t : tools)
-            std::printf("  %-6s%s%-8s%s %s%s\n", t.name, s.bold, t.program, s.reset, t.about,
+            std::printf("  %-6s%s%-9s%s %s%s\n", t.name, s.bold, t.program, s.reset, t.about,
                         !ss.self.empty() && installed(ss, t) ? (String(" (") + s.good + "installed" + s.reset + ")").c_str()
                                                              : "");
         return 0;
+    }
+    for (const Tool* t : wanted) {
+        if (t->only && ss.host != t->only) return fail("%s is not available for %s (only for %s)", t->program, ss.host, t->only);
+        if (source && !builds_from_source(*t)) return not_from_source(*t);
     }
     if (int e = writable(ss)) return e;
     String version = ftlc_public_version, sums;

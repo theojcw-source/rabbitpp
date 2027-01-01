@@ -1583,7 +1583,7 @@ Func* Parser::foreign_call(const Type* fty) {
         }
     }
     bool wide = ints > 5;
-    if (floats > 8 || (wide && (ints > 15 || !loads_libraries()))) return nullptr;
+    if (floats > 8 || (wide && (ints > 15 || !(loads_libraries() || new_code_)))) return nullptr;
     return runtime_func(wide ? "__ftl_fnptr_raw_wide" : "__ftl_fnptr_raw");
 }
 static Type* foreign_word(Type* t) {

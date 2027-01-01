@@ -30,6 +30,10 @@ constexpr u32 neon_gt = 6, neon_ge = 7, neon_eq = 17, neon_halving_add = 0, neon
 [[nodiscard]] constexpr i64 neon_vmem_fields(i64 n, int lane, i64 field = 0) { return n << 8 | lane << 4 | field; }
 constexpr i64 neon_vop_narrow_floats = neon_vop_misc(false, 3, 25), neon_vop_f32_to_i32 = neon_vop_misc(false, 2, 29);
 [[nodiscard]] constexpr i64 neon_vop_from_int(bool uns, int lane) { return neon_vop_misc(uns, lane, 7); }
+constexpr i64 neon_vop_aese = neon_vop_misc(false, 0, 30), neon_vop_aesmc = neon_vop_misc(false, 1, 30),
+              neon_vop_sha256su0 = neon_vop_misc(false, 2, 30), neon_vop_pmull = neon_vop_misc(false, 3, 31),
+              neon_vop_pmull2 = neon_vop_misc(true, 3, 31), neon_vop_sha256h = neon_vop_misc(false, 0, 15),
+              neon_vop_sha256h2 = neon_vop_misc(false, 1, 15), neon_vop_sha256su1 = neon_vop_misc(false, 2, 15);
 constexpr i64 neon_vop_from_i64 = neon_vop(false, 3, 7) | 3 << vop_map_shift;
 [[nodiscard]] constexpr i64 neon_vop_across(bool uns, bool most, int lane) { return neon_vop(uns, lane, most ? 4 : 5) | 3 << vop_map_shift; }
 

@@ -32,4 +32,17 @@ posix_more.c
 dlopen.c
 glibc_bridge.c linux
 wide_io.c
-sha256.c
+crypto_cpu.c
+crypto_vec.c
+sha2.c
+aes_gcm.c
+chacha20_poly1305.c
+crypto_mont.c
+crypto_ec.c
+x25519.c
+rsa.c
+mlkem768.c
+checksum.c
+lz.c
+deflate.c
+zstd.c

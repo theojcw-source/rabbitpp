@@ -53,3 +53,32 @@ commands, also to the one that builds `mkembed`; on macOS leave out `-static`.
 `build/a64-macos/ftlc` is `ftlc-a64-macos` of `checksums.txt`. The other cross compilers take
 `-DFTL_ARCH_X64 -DFTL_OS_WINDOWS` (`x64-windows`), `-DFTL_ARCH_WASM64 -DFTL_OS_WASI` (`wasm64-wasi`) and
 `-DFTL_ARCH_WASM32 -DFTL_OS_WASI` (`wasm32-wasi`).
+
+## FTLC with CUDA
+
+`ftlc-cuda-x64-linux` is the same `src/` compiled with `-DFTLC_CUDA=1`, which adds `src/cuda` and the lines between
+`#if FTLC_CUDA` and `#endif`. It has generated sources of its own, and its runtime for the GPU is built first by its
+stage 1. With `build/stage2` and `$flags` from above:
+
+```sh
+gen=build/gen/cuda; cuda="-DFTLC_CUDA=1 -include src/cuda/core_includes.h"; mkdir -p $gen build/rtmemo-cuda
+build/stage2 -std=c++23 -O3 $cuda src/tools/mkembed.cpp -o build/mkembed-cuda && build/mkembed-cuda src $gen
+build/stage2 -std=c++23 -O3 $cuda -Isrc -I$gen src/tools/mkimage.cpp -o build/mkimage-cuda
+build/mkimage-cuda $gen/libimage.bin $gen/libimage_embed.cpp
+build/stage2 $flags $cuda -Isrc -I$gen src/unity.cpp -static -o build/cuda-stage1
+for at in 0x10000000 0x20000000; do
+  build/cuda-stage1 -std=c++23 -O3 -Isrc/cuda/rt/include -I$gen --cuda-image=$at src/cuda/rt/image.cpp -o build/cuda-$at
+done
+build/mkembed-cuda --cuda build/cuda-0x10000000 build/cuda-0x20000000 $gen
+build/cuda-stage1 $flags $cuda -DFTLC_CUDA_PREBUILT -Isrc -I$gen src/unity.cpp -static -o build/cuda-stage1c
+top=$PWD; n=0
+for f in src/tools/train/*.c src/tools/train/*.cpp src/cuda/train/*.cu; do for o in -O0 -O3; do n=$((n+1))
+  mkdir -p build/rtmemo-cuda/$n
+  (cd build/rtmemo-cuda && FTLC_RTMEMO_RECORD="$PWD/$n" FTLC_NOCACHE=1 "$top/build/cuda-stage1c" $o "$top/$f" -o /dev/null); done; done
+build/mkembed-cuda --rtmemo build/rtmemo-cuda $gen
+memo="-DFTLC_CUDA_PREBUILT -DFTLC_RTMEMO_IMAGE=$(sha256sum $gen/rtmemo.inc | cut -c1-64)"
+build/cuda-stage1 $flags $cuda $memo -Isrc -I$gen src/unity.cpp -static -o build/cuda-stage2
+build/cuda-stage2 $flags $cuda $memo -Isrc -I$gen src/unity.cpp -static -o build/cuda-stage3 && cmp build/cuda-stage2 build/cuda-stage3
+```
+
+`build/cuda-stage2` is `ftlc-cuda-x64-linux` of `checksums.txt`.

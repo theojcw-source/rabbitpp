@@ -381,6 +381,7 @@ struct LexOptions {
     StringView defer_macros;
     u32 defer_line = 0;
     u8 contracts = 0;
+    bool fast_maps = false;
 };
 extern LexOptions lex_options;
 #if defined(__linux__) || defined(__APPLE__)

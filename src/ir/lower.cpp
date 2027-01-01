@@ -2307,7 +2307,7 @@ class Lowerer {
             return c->imm;
         };
         if constexpr (!target_has_x86_vector_ops) {
-            if ((n == "__builtin_ftl_vop" && !target_has_neon) || n == "__builtin_ftl_vop3" || n == "__builtin_ftl_vopk"
+            if (((n == "__builtin_ftl_vop" || n == "__builtin_ftl_vop3") && !target_has_neon) || n == "__builtin_ftl_vopk"
                 || n == "__builtin_ftl_vmload" || n == "__builtin_ftl_vmstore" || n == "__builtin_ftl_vmaskload"
                 || n == "__builtin_ftl_vmaskstore" || (n == "__builtin_ftl_vtoint" && !target_has_neon) || n == "__builtin_ftl_vgop"
                 || n == "__builtin_ftl_vtest"
