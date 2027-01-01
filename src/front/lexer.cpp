@@ -410,6 +410,13 @@ static void finish_tokens(
     toks.insert(toks.end(), res.begin(), res.end());
 }
 
+static const char* splice_before(const char* nl, const char* lo) {
+    const char* bs = nl;
+    if (bs > lo && bs[-1] == '\r') --bs;
+    while (bs > lo && (bs[-1] == ' ' || bs[-1] == '\t')) --bs;
+    return bs > lo && bs[-1] == '\\' ? bs - 1 : nullptr;
+}
+
 static Vec<const char*> chunk_starts(const char* b, const char* e, usize size, Vec<const char*>& lines) {
     Vec<const char*> r{b};
     lines.assign(1, b);
@@ -435,6 +442,7 @@ static Vec<const char*> chunk_starts(const char* b, const char* e, usize size, V
         if (!nl || nl + 1 >= e) break;
         const char* l = nl + 1;
         t = l;
+        if (splice_before(nl, b)) continue;
         while (t < e && (*t == ' ' || *t == '\t')) ++t;
         if (t >= e || !token_start(*t)) continue;
         if (const char* past = raw_end_after(l)) {
@@ -801,11 +809,9 @@ static bool splice_text(StringView src, String& out) {
         }
         return nullptr;
     };
-    auto splice_at = [&](const char* nl, const char* lo) -> const char* {
-        const char* bs = nl;
-        if (bs > lo && bs[-1] == '\r') --bs;
-        while (bs > lo && (bs[-1] == ' ' || bs[-1] == '\t')) --bs;
-        return bs > lo && bs[-1] == '\\' && !in_raw(bs - 1) ? bs - 1 : nullptr;
+    auto splice_at = [&](const char* nl, const char* lo) {
+        const char* bs = splice_before(nl, lo);
+        return bs && !in_raw(bs) ? bs : nullptr;
     };
     const char* first = next_splice(b);
     if (!first) return false;

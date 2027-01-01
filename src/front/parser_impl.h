@@ -3986,7 +3986,7 @@ class Parser : TokenCursor, ParseState, SoftState {
     int member_names_type(usize from, usize colon, u32 m);
     bool base_names_type(Type* cls, u32 name);
     bool list_is_parameter_decls(usize k);
-    bool first_arg_is_member_value(usize k);
+    bool an_arg_is_member_value(usize k);
     bool later_arg_is_value(usize k) const;
     bool later_arg_is_cast(usize k);
     void using_declaration();

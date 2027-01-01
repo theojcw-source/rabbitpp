@@ -2814,22 +2814,41 @@ bool Parser::later_arg_is_cast(usize k) {
     }
 }
 
-bool Parser::first_arg_is_member_value(usize k) {
-    if (!cxx() || peek(k).kind != Tok::Ident || peek(k + 1).kind != Tok::Lt) return false;
-    const Entry* e = lookup(peek(k).sym);
-    if (!e || !(e->kind == EntryKind::Template ? static_cast<TemplateDef*>(e->p)->is_class
-                                                : e->kind == EntryKind::Type && static_cast<Type*>(e->p)->is_class()))
-        return false;
-    usize at = pos_;
-    pos_ += k;
-    bool member = false;
-    softly([&] {
-        decl_spec();
-        member = is(Tok::ColonColon) && peek(1).kind == Tok::Ident;
-        return true;
-    });
-    pos_ = at;
-    return member;
+bool Parser::an_arg_is_member_value(usize k) {
+    if (!cxx()) return false;
+    auto member_value = [&](usize i) {
+        if (peek(i).kind != Tok::Ident) return false;
+        if (is_ident(S_decltype, i) && peek(i + 1).kind == Tok::LParen) {
+            if (peek(paren_close(i + 1) + 1).kind != Tok::ColonColon) return false;
+        } else {
+            if (peek(i + 1).kind != Tok::Lt) return false;
+            const Entry* e = lookup(peek(i).sym);
+            if (!e || !(e->kind == EntryKind::Template ? static_cast<TemplateDef*>(e->p)->is_class
+                                                        : e->kind == EntryKind::Type && static_cast<Type*>(e->p)->is_class()))
+                return false;
+        }
+        usize at = pos_;
+        pos_ += i;
+        bool member = false;
+        softly([&] {
+            decl_spec();
+            member = is(Tok::ColonColon) && peek(1).kind == Tok::Ident;
+            return true;
+        });
+        pos_ = at;
+        return member;
+    };
+    for (usize j = k;; ++j) {
+        if (member_value(j)) return true;
+        for (int d = 0, lt = 0;; ++j) {
+            Tok t = peek(j).kind;
+            if (t == Tok::Eof || t == Tok::Semi || t == Tok::LBrace) return false;
+            if (t == Tok::LParen || t == Tok::LBrack) ++d;
+            else if ((t == Tok::RParen || t == Tok::RBrack) && d-- == 0) return false;
+            else if (d == 0 && (t == Tok::Lt || t == Tok::Gt || t == Tok::Shr)) lt = max(0, lt + angle_nesting(t));
+            else if (d == 0 && lt == 0 && t == Tok::Comma) break;
+        }
+    }
 }
 
 bool Parser::base_names_type(Type* cls, u32 name) {
@@ -3993,7 +4012,7 @@ Type* Parser::declarator(Type* base, u32* name, Vec<Var*>* params, bool direct_i
         return (params && !direct) || peek(1).kind == Tok::RParen || peek(1).kind == Tok::Ellipsis
             || (is_type_start(1) && (!starts_with_functional_cast(1) || (pdecls = name && list_is_parameter_decls(1)))
                 && !later_arg_is_value(1) && !(name && ambiguous_first && !pdecls && later_arg_is_cast(1))
-                && !first_arg_is_member_value(1))
+                && !an_arg_is_member_value(1))
             || (qual_class_ && is_ident(S_this, 1));
     };
     auto fn_params_ahead = [&] {

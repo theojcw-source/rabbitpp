@@ -23,3 +23,5 @@ sources, and clang takes all of them. FTLC 0.5.9 corrected 1, 4 and 5; 0.5.10 st
 | `15-cast-function` | a C++ file calls a function that a C file converted to another type of pointer: nothing happens, and the result is 0 ([#2354](https://github.com/rysana-os/ftlc/issues/2354)) | calls it |
 | `16-methods-then-c` | on macOS, with two C files after the C++ ones and `dlsym` in the first: a call through a pointer to a member, or of a `std::bind` or `std::function` that holds one, does nothing and gives 0 (0.5.10 itself stops with an error in some of these programs) | calls the method |
 | `17-function-to-enum` | `invalid conversion from 'int' to 'strat'`, at a place of no relation: the program has a `std::function<void(int)>`, and takes the address of a C function of an `enum` | compiles |
+| `18-member-value` | `int* p(decltype(box)::ptr);` was read as a function: another number printed; fixed in 0.5.11, taken from there | `7 2 5 2 3 5` |
+| `19-quoted` | `std::quoted` refused a `std::pmr::string`; fixed in 0.6.x, taken from there | compiles |

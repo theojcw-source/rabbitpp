@@ -5912,11 +5912,20 @@ Expr* Parser::construct_impl(Type* cls, Expr* obj, Vec<Expr*>& args, SrcLoc loc,
         Vec<Expr*> full{obj};
         full.insert(full.end(), args.begin(), args.end());
         Func* c = nullptr;
-        if (cxx() && !copy && args.size() == 1 && args[0]->kind == ExprKind::InitList && !args[0]->args().empty()) {
+        auto own_object = [&](const Expr* list) {
+            if (list->args().size() != 1 || !list->args()[0]->ty) return false;
+            Type* t = list->args()[0]->ty;
+            if (t->kind == TypeKind::Ref) t = t->base;
+            return t->is_struct() && (t->sd == cls->sd || derives_from(t->sd, cls->sd));
+        };
+        if (cxx() && !copy && args.size() == 1 && args[0]->kind == ExprKind::InitList && !args[0]->args().empty() &&
+            !own_object(args[0])) {
             Vec<Func*> others = ctors;
             erase_if(others, [&](Func* m) {
                 usize first = sret_count(m) + 1;
-                if (m->ty->params.size() != first + 1) return false;
+                if (m->ty->params.size() < first + 1) return false;
+                for (usize i = 1; i < m->ty->params.size() - first; ++i)
+                    if (i >= m->defaults.size() || !m->defaults[i]) return false;
                 Type* p = m->ty->params[first];
                 if (p->kind == TypeKind::Ref) p = p->base;
                 return p->is_struct() && p->sd == cls->sd;
